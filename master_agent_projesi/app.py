@@ -1154,8 +1154,20 @@ def render_smoke_test(smoke):
         return
     icon = {"PASSED": "✅", "FAILED": "❌"}.get(smoke.get("status"), "⏭️")
     with st.expander(f"{icon} Üretilen uygulamanın duman testi · {smoke.get('status')} · {smoke.get('reason', '')}"):
+        repair = smoke.get("repair")
+        if repair:  # S5 (29 Nov): the failures went back to the backend agent once
+            outcome = {"fixed": "düzeltildi ✅", "still failing": "düzelmedi ❌"}.get(repair.get("outcome"),
+                                                                                  repair.get("outcome"))
+            st.info(f"🔁 İlk deneme başarısızdı ({repair.get('before', {}).get('reason', '')}); hatalar "
+                    f"{repair.get('agent')} ajanına geri verildi ve kod yeniden istendi: {outcome}")
+        flow = smoke.get("flow") or {}
+        if flow.get("registered") is not None or flow.get("logged_in") is not None:
+            mark = lambda v: "✅" if v else ("—" if v is None else "❌")
+            st.caption(f"Kullanıcı akışı: kayıt {mark(flow.get('registered'))} · giriş {mark(flow.get('logged_in'))}"
+                       f" · token {mark(flow.get('token'))}")
         rows = [{"Uç nokta": f"{c['method']} {c['path']}", "HTTP": c["status_code"],
-                 "Sonuç": "çalıştı" if c["ok"] else (c.get("error") or "sunucu hatası")}
+                 "Sonuç": ("çalıştı" + (f" ({c['note']})" if c.get("note") else "")) if c["ok"]
+                 else (c.get("error") or "sunucu hatası")}
                 for c in smoke.get("checks") or []]
         if rows:
             st.dataframe(rows, use_container_width=True, hide_index=True)

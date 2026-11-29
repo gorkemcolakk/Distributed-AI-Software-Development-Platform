@@ -50,6 +50,11 @@ FALLBACK_MODES = frozenset({"fallback", "safe_fallback", "template"})
 PAGE_SUFFIXES = (".html", ".htm")
 
 
+def smoke_repair_enabled() -> bool:
+    """One repair round after a failed smoke test (only when the smoke test itself is on)."""
+    return os.environ.get("MASTER_SMOKE_REPAIR", "true").strip().lower() not in ("0", "false", "no", "off")
+
+
 def _generation_mode(result: Any) -> str:
     artifacts = getattr(result, "output_artifacts", None) or {}
     return str(artifacts.get("generation_mode") or artifacts.get("synthesis_mode") or "").lower()
@@ -690,6 +695,8 @@ class MasterOrchestrator:
                               if r.get("status") == "COMPLETED"
                               and str(task_map.get(r["task_id"], {}).get("category", "")).upper().endswith("TESTING")),
                              None)
+        smoke_result = self._smoke_and_repair(workspace, decomposition.get("shared_contract"), run_id,
+                                              task_map, assignments)
         generated_tests_result = self._generated_tests(workspace)
         if generated_tests_result is not None:
             generated_tests_result["model_used"] = testing_model
@@ -712,7 +719,7 @@ class MasterOrchestrator:
             "workspace_path": str(workspace.path) if workspace else None,
             "conflicts": run_conflicts,
             # S5: does the delivered app actually answer? (opt-in, it runs model-written code)
-            "smoke_test": self._smoke_test(workspace, decomposition.get("shared_contract")),
+            "smoke_test": smoke_result,
             # S5-06: how many of the generated tests pass against the generated backend (same opt-in)
             "generated_tests": generated_tests_result,
             # S4-07: what the engine actually ran (the UI shows this instead of a second decomposition)
@@ -742,6 +749,73 @@ class MasterOrchestrator:
             result = {"status": "FAILED", "reason": f"duman testi çalıştırılamadı: {exc}", "checks": []}
         logger.info("Smoke test: %s (%s)", result["status"], result.get("reason"))
         return result
+
+    def _smoke_and_repair(self, workspace, contract, run_id: str, task_map: Dict[str, Any],
+                          assignments: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """
+        S5 (29 Nov): when the generated app fails the smoke test, the failures and the old file go back to
+        the agent that wrote the backend, once (MASTER_SMOKE_REPAIR, default on). The corrected file replaces
+        the old one and the smoke test runs again. Small models often fix a concrete error message they are
+        shown (the same idea as the Database CHECK retry and the Testing contract retry).
+        """
+        result = self._smoke_test(workspace, contract)
+        if not result or result.get("status") != "FAILED" or not smoke_repair_enabled():
+            return result
+        backend_record = next((r for r in assignments if r.get("status") == "COMPLETED"
+                               and _category_value(task_map.get(r["task_id"], {})) == "BACKEND"), None)
+        backend_path = smoke_test.find_backend(workspace.path)
+        agent = next((a for a in self.evaluator.registered_agents
+                      if backend_record and a.name == backend_record.get("assigned_agent")), None)
+        if backend_record is None or backend_path is None or agent is None:
+            return result
+        if getattr(agent.status, "value", str(agent.status)) in ("ERROR", "OFFLINE"):
+            return result
+
+        failures = [f"{c['method']} {c['path']} -> HTTP {c['status_code']}: {c.get('error') or ''}".strip()
+                    for c in result.get("checks") or [] if not c.get("ok")] or [str(result.get("reason"))]
+        relative = backend_path.relative_to(workspace.path).as_posix()
+        old_code = backend_path.read_text(encoding="utf-8", errors="replace")
+        original = dict(task_map[backend_record["task_id"]])
+        fix_task = dict(original)
+        fix_task.update({
+            # a new task id: workers cache finished (run_id, task_id) pairs and would replay the old answer
+            "task_id": f"{original['task_id']}-fix1",
+            "run_id": run_id,
+            "description": (
+                f"{original.get('description', '')}\n\n"
+                "YOUR PREVIOUS FILE FAILED THE AUTOMATIC SMOKE TEST. Return the COMPLETE corrected file "
+                "(same endpoints, same shared contract) that fixes these problems:\n- "
+                + "\n- ".join(failures[:8])
+                + f"\n\nPrevious file ({relative}):\n```python\n{old_code[:6000]}\n```"),
+            "context_artifacts": {
+                "shared_contract": contract,
+                "smoke_test_failures": failures[:8],
+                "previous_backend_file": relative,
+            },
+        })
+        repair = {"attempted": True, "agent": agent.name, "failures": failures[:8],
+                  "before": {"status": result.get("status"), "reason": result.get("reason")}}
+        try:
+            agent.status = AgentStatus.IDLE
+            answer = agent.execute_task(fix_task)
+            files = ((getattr(answer, "output_artifacts", None) or {}).get("files")) or []
+            usable = (normalize_worker_status(getattr(answer, "status", "FAILED")) == "SUCCESS" and files
+                      and _generation_mode(answer) not in FALLBACK_MODES)
+            if not usable:
+                repair["outcome"] = "agent returned no usable file"
+                result["repair"] = repair
+                return result
+            workspace.write_files([{"filename": relative, "content": str(files[0].get("content", ""))}],
+                                  owner=original["task_id"])
+        except Exception as exc:  # a failed repair must never break the run report
+            repair["outcome"] = f"repair failed: {type(exc).__name__}: {str(exc)[:200]}"
+            result["repair"] = repair
+            return result
+        second = self._smoke_test(workspace, contract) or result
+        repair["outcome"] = "fixed" if second.get("status") == "PASSED" else "still failing"
+        second["repair"] = repair
+        logger.info("Smoke repair by %s: %s", agent.name, repair["outcome"])
+        return second
 
     @staticmethod
     def _generated_tests(workspace) -> Optional[Dict[str, Any]]:
