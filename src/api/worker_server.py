@@ -69,14 +69,12 @@ def get_auth_token(override_token: Optional[str] = None) -> str:
     """Reads configured worker authentication token from local .env or environment without hardcoding."""
     if override_token is not None:
         return override_token.strip()
-    local_env = _read_local_env()
-    token = (
-        local_env.get("WORKER_AUTH_TOKEN")
-        or local_env.get("BACKEND_AUTH_TOKEN")
-        or os.getenv("WORKER_AUTH_TOKEN")
-        or os.getenv("BACKEND_AUTH_TOKEN")
-        or ""
-    )
+    # A token given on the command line ($env:WORKER_AUTH_TOKEN) wins; the local .env is only a default,
+    # so an old token left in someone's .env cannot override the one the team agreed on (26 Nov: 401s).
+    token = os.getenv("WORKER_AUTH_TOKEN") or os.getenv("BACKEND_AUTH_TOKEN")
+    if not token:
+        local_env = _read_local_env()
+        token = local_env.get("WORKER_AUTH_TOKEN") or local_env.get("BACKEND_AUTH_TOKEN") or ""
     return token.strip()
 
 
