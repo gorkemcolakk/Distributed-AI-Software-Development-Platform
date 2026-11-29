@@ -284,4 +284,30 @@ def render_run_dashboard(st: Any, db: Any = None, current_run_id: Optional[str] 
     st.success(f"🟢 **CANLI YÜRÜTME VERİSİ** · state.db · run_id `{run_id}` · durum {run.get('system_status')}"
                f" · başlangıç {local_time(run.get('started_at'))}"
                + (" (çalışma sürüyor, sayılar değişebilir)" if live else ""))
+    render_time_split(st, getattr(db, "get_run_telemetry", None), run_id)
     _render_body(st, rows, attempts, run_summary(run, rows, attempts), demo=False)
+
+
+def time_split_rows(telemetry: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """S5-01 (Görkem): planning / execution / checks of one run, in seconds, for the bar chart."""
+    if not telemetry:
+        return []
+    parts = (("Planlama (Master modeli)", "planning_ms"), ("Görev yürütme", "execution_ms"),
+             ("Duman testi + onarım", "smoke_test_ms"), ("Üretilen testler", "generated_tests_ms"))
+    return [{"Aşama": label, "Süre (sn)": round((telemetry.get(key) or 0) / 1000, 1)} for label, key in parts]
+
+
+def render_time_split(st: Any, get_telemetry: Any, run_id: str) -> None:
+    """Where the run's time went. Runs recorded before S5-01 have no row: say so, do not guess."""
+    try:
+        telemetry = get_telemetry(run_id) if get_telemetry else None
+    except Exception:
+        telemetry = None
+    if not telemetry:
+        st.caption("Bu çalıştırma için aşama süreleri kaydı yok (S5-01 telemetrisinden önceki bir çalıştırma).")
+        return
+    total = (telemetry.get("total_ms") or 0) / 1000
+    par = telemetry.get("parallelism")
+    st.markdown(f"**Süre dağılımı** · toplam {total:.1f} sn"
+                + (f" · paralellik ×{par}" if par else ""))
+    st.bar_chart(time_split_rows(telemetry), x="Aşama", y="Süre (sn)", horizontal=True, height=180)

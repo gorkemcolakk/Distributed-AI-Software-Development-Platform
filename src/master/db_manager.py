@@ -43,7 +43,7 @@ CONFLICT_TYPES = ("PATH", "SCHEMA")
 CONFLICT_RESOLUTIONS = ("RENAMED", "DEDUPLICATED", "REPORTED")
 
 EXPECTED_TABLES = ("runs", "agents", "tasks", "attempts", "output_files", "file_conflicts",
-                   "generated_test_results")
+                   "generated_test_results", "run_telemetry")
 GENERATED_TEST_STATUSES = ("PASSED", "FAILED", "SKIPPED")
 
 
@@ -129,7 +129,7 @@ def _migrate_legacy_schema(cursor: sqlite3.Cursor):
 _ADDED_COLUMNS = {
     "runs": [("workspace_path", "TEXT"), ("owner_pid", "INTEGER")],
     "tasks": [("output_files", "TEXT DEFAULT '[]'")],
-    "attempts": [("model_used", "TEXT")],
+    "attempts": [("model_used", "TEXT"), ("started_at", "TEXT"), ("finished_at", "TEXT"), ("duration_ms", "INTEGER")],
 }
 
 
@@ -286,6 +286,9 @@ def init_db(db_path: Optional[str] = None, verbose: bool = True,
                 error_message TEXT,
                 execution_time_seconds REAL DEFAULT 0.0,
                 model_used TEXT,
+                started_at TEXT,
+                finished_at TEXT,
+                duration_ms INTEGER,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (run_id, task_id) REFERENCES tasks (run_id, task_id) ON DELETE CASCADE
             )
@@ -327,6 +330,23 @@ def init_db(db_path: Optional[str] = None, verbose: bool = True,
                 detail TEXT,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (run_id, task_id) REFERENCES tasks (run_id, task_id) ON DELETE CASCADE
+            )
+        ''')
+
+        # S5-01: telemetri; planlama / yürütme / kontrol süreleri (ms) ve görev başına başlangıç-bitiş
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS run_telemetry (
+                run_id TEXT PRIMARY KEY,
+                planning_ms INTEGER,
+                execution_ms INTEGER,
+                smoke_test_ms INTEGER,
+                generated_tests_ms INTEGER,
+                total_ms INTEGER,
+                agent_busy_ms INTEGER,
+                parallelism REAL,
+                tasks_json TEXT DEFAULT '{}',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (run_id) REFERENCES runs (run_id) ON DELETE CASCADE
             )
         ''')
 
@@ -527,12 +547,14 @@ def save_task_result(run_id: str, task: Dict[str, Any], record: Dict[str, Any],
         for i, att in enumerate(attempts or [], start=1):
             conn.execute('''
                 INSERT INTO attempts (run_id, task_id, agent_id, agent_name, attempt_no,
-                                      is_successful, error_message, execution_time_seconds, model_used)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                      is_successful, error_message, execution_time_seconds, model_used,
+                                      started_at, finished_at, duration_ms)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', (
                 run_id, task_id, att.get("agent_id"), att.get("agent_name"), i,
                 1 if att.get("is_successful") else 0, att.get("error_message"),
                 att.get("execution_time_seconds", 0.0), att.get("model_used"),
+                att.get("started_at"), att.get("finished_at"), att.get("duration_ms"),
             ))
 
         all_conflicts: List[Dict[str, Any]] = list(conflicts or [])
@@ -606,6 +628,38 @@ def update_output_file_reviews(run_id: str, status_by_path: Dict[str, str],
                 WHERE run_id = ? AND relative_path = ?
             ''', (st, run_id, rel_path))
         conn.commit()
+    finally:
+        conn.close()
+
+
+def save_run_telemetry(run_id: str, telemetry: Dict[str, Any], db_path: Optional[str] = None):
+    """S5-01: planning / execution / check timings of a run (one row per run, replaced on rerun)."""
+    conn = get_connection(db_path)
+    try:
+        conn.execute('''
+            INSERT OR REPLACE INTO run_telemetry
+                (run_id, planning_ms, execution_ms, smoke_test_ms, generated_tests_ms, total_ms,
+                 agent_busy_ms, parallelism, tasks_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ''', (
+            run_id, telemetry.get("planning_ms"), telemetry.get("execution_ms"), telemetry.get("smoke_test_ms"),
+            telemetry.get("generated_tests_ms"), telemetry.get("total_ms"), telemetry.get("agent_busy_ms"),
+            telemetry.get("parallelism"), json.dumps(telemetry.get("tasks") or {}, ensure_ascii=False),
+        ))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_run_telemetry(run_id: str, db_path: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    conn = get_connection(db_path)
+    try:
+        row = conn.execute("SELECT * FROM run_telemetry WHERE run_id = ?", (run_id,)).fetchone()
+        if not row:
+            return None
+        data = dict(row)
+        data["tasks"] = json.loads(data.pop("tasks_json") or "{}")
+        return data
     finally:
         conn.close()
 
