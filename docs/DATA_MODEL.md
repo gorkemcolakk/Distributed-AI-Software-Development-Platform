@@ -83,6 +83,8 @@ All tables are created with `CREATE TABLE IF NOT EXISTS` by `init_db()`, which i
 | `error_message` | TEXT | Sanitized exception message on failure |
 | `execution_time_seconds` | REAL | |
 | `model_used` | TEXT | S4-04: model tag used in this attempt |
+| `started_at`, `finished_at` | TEXT | S5-01: UTC ISO-8601 with milliseconds, measured by the Master around the agent call (includes the network) |
+| `duration_ms` | INTEGER | S5-01: wall-clock duration of the attempt |
 | `created_at` | TIMESTAMP | |
 
 ### `output_files` — generated file metadata (S4-04)
@@ -122,6 +124,19 @@ Actual file contents live on disk under `workspaces/{run_id}/`; SQLite stores on
 | `reason` | TEXT | Optional summary or skip reason |
 | `created_at` | TIMESTAMP | |
 
+### `run_telemetry` — where a run's time went (S5-01)
+| Column | Type | Notes |
+| :--- | :--- | :--- |
+| `run_id` | TEXT **PK, FK** → `runs.run_id` | `ON DELETE CASCADE`; one row per run |
+| `planning_ms` | INTEGER | Requirement decomposition and shared contract (Master model) |
+| `execution_ms` | INTEGER | Dispatching all tasks to the agents until the last one finished (wall clock) |
+| `smoke_test_ms`, `generated_tests_ms` | INTEGER | Checks after the run (smoke test incl. its repair round; generated pytest suite) |
+| `total_ms` | INTEGER | Whole `process_requirement` call |
+| `agent_busy_ms` | INTEGER | Sum of all attempt durations |
+| `parallelism` | REAL | `agent_busy_ms / execution_ms`; above 1 when tasks really overlapped |
+| `tasks_json` | TEXT (JSON object) | Per task: `started_at`, `finished_at`, `duration_ms`, `attempts`, `agent` |
+| `created_at` | TIMESTAMP | |
+
 ### Telemetry Queries & Repeatable CSV/JSON Export (S5-04)
 `src/master/db_manager.py` and `master_agent_projesi/run_export.py` expose deterministic read and export helpers for both the Streamlit Dashboard and the Model Comparison Report:
 * **Queries (`src/master/db_manager.py`):** `get_run_history()`, `get_agent_telemetry()` (per-agent average duration, attempt/task success rates, attempt counts, and output file counts), `get_conflict_summary()`, `get_generated_test_pass_rates()`, and `get_telemetry_snapshot()`.
@@ -159,6 +174,7 @@ erDiagram
     TASKS ||--o{ OUTPUT_FILES : "produces"
     TASKS ||--o{ FILE_CONFLICTS : "records"
     RUNS ||--o| GENERATED_TEST_RESULTS : "measured by"
+    RUNS ||--o| RUN_TELEMETRY : "timed by"
     RUNS {
         TEXT run_id PK
         TEXT system_status

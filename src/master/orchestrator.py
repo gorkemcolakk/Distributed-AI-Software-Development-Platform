@@ -9,6 +9,7 @@ import os
 import sqlite3
 import threading
 import time
+from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, Any, List, Optional
 from src.master.analyzer import RequirementsAnalyzer
@@ -48,6 +49,50 @@ CODE_CATEGORIES = frozenset({"DATABASE", "BACKEND", "FRONTEND", "TESTING"})
 # Generation modes that mean "the model did not deliver, a canned template was returned instead"
 FALLBACK_MODES = frozenset({"fallback", "safe_fallback", "template"})
 PAGE_SUFFIXES = (".html", ".htm")
+
+
+def _now_iso() -> str:
+    """UTC timestamp with milliseconds (S5-01 telemetry)."""
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def _ms(seconds: float) -> int:
+    return int(round(seconds * 1000))
+
+
+def build_run_telemetry(run_id: str, planning_ms: int, execution_ms: int, smoke_ms: int,
+                        generated_tests_ms: int, total_ms: int,
+                        attempt_logs: Dict[str, List[Dict[str, Any]]]) -> Dict[str, Any]:
+    """
+    S5-01: one run's timings. A task starts with its first attempt and ends with its last one; its
+    duration includes retries and failover. ``agent_busy_ms`` sums the attempts, so with parallel
+    dispatch it can be larger than ``execution_ms`` (the wall clock).
+    """
+    tasks = {}
+    for task_id, log in attempt_logs.items():
+        timed = [a for a in log if a.get("started_at")]
+        if not timed:
+            continue
+        tasks[task_id] = {
+            "started_at": timed[0]["started_at"],
+            "finished_at": timed[-1]["finished_at"],
+            "duration_ms": sum(int(a.get("duration_ms") or 0) for a in timed),
+            "attempts": len(timed),
+            "agent": timed[-1].get("agent_name"),
+        }
+    busy = sum(t["duration_ms"] for t in tasks.values())
+    return {
+        "run_id": run_id,
+        "planning_ms": planning_ms,
+        "execution_ms": execution_ms,
+        "smoke_test_ms": smoke_ms,
+        "generated_tests_ms": generated_tests_ms,
+        "total_ms": total_ms,
+        "agent_busy_ms": busy,
+        # > 1 means tasks really overlapped (parallel dispatch)
+        "parallelism": round(busy / execution_ms, 2) if execution_ms else None,
+        "tasks": tasks,
+    }
 
 
 def smoke_repair_enabled() -> bool:
@@ -195,7 +240,9 @@ class MasterOrchestrator:
                     attempted_agents.append(agent.name)
                     last_agent = agent
 
+                    attempt_started, attempt_t0 = _now_iso(), time.perf_counter()
                     result = agent.execute_task(dispatch_task)
+                    attempt_finished, attempt_ms = _now_iso(), _ms(time.perf_counter() - attempt_t0)
                     norm_status = normalize_worker_status(getattr(result, "status", "FAILED"))
                     if hasattr(result, "status") and norm_status == "SUCCESS":
                         result.status = "SUCCESS"
@@ -283,6 +330,10 @@ class MasterOrchestrator:
                         "error_kind": error_kind,
                         "error_code": error_code,
                         "retry_no": retry_no,
+                        # S5-01: real start / end of the attempt as the Master saw it (includes the network)
+                        "started_at": attempt_started,
+                        "finished_at": attempt_finished,
+                        "duration_ms": attempt_ms,
                     })
 
                     if is_successful or error_kind != TRANSIENT or retry_no >= self.retry_policy.max_retries:
@@ -346,8 +397,13 @@ class MasterOrchestrator:
         run_id = self.scheduler.reset()
         self.duplicate_tracker.clear()
         self.dispatched_envelopes = []
+        self._attempt_logs_by_task: Dict[str, List[Dict[str, Any]]] = {}
 
+        # S5-01 telemetry: planning, task execution and the checks after it are timed separately
+        run_t0 = time.perf_counter()
         decomposition = self.analyzer.decompose(requirement_text, project_title)
+        planning_ms = _ms(time.perf_counter() - run_t0)
+        execution_t0 = time.perf_counter()
         tasks = decomposition["tasks"]
         # Rejects the whole run (before anything is persisted or executed) if the graph is malformed
         dag_report = self.scheduler.validate_graph(tasks)
@@ -519,6 +575,7 @@ class MasterOrchestrator:
                 task_id = task["task_id"]
                 attempted_agents = outcome["attempted_agents"]
                 attempt_log = outcome["attempt_log"]
+                self._attempt_logs_by_task[task_id] = list(attempt_log)
                 task_succeeded = outcome["succeeded"]
                 last_result = outcome["last_result"]
                 last_agent = outcome["last_agent"]
@@ -695,9 +752,17 @@ class MasterOrchestrator:
                               if r.get("status") == "COMPLETED"
                               and str(task_map.get(r["task_id"], {}).get("category", "")).upper().endswith("TESTING")),
                              None)
+        execution_ms = _ms(time.perf_counter() - execution_t0)
+        checks_t0 = time.perf_counter()
         smoke_result = self._smoke_and_repair(workspace, decomposition.get("shared_contract"), run_id,
                                               task_map, assignments)
+        smoke_ms = _ms(time.perf_counter() - checks_t0)
+        tests_t0 = time.perf_counter()
         generated_tests_result = self._generated_tests(workspace)
+        generated_tests_ms = _ms(time.perf_counter() - tests_t0)
+        telemetry = build_run_telemetry(run_id, planning_ms, execution_ms, smoke_ms, generated_tests_ms,
+                                        _ms(time.perf_counter() - run_t0), self._attempt_logs_by_task)
+        self._db(db_manager.save_run_telemetry, run_id, telemetry)
         if generated_tests_result is not None:
             generated_tests_result["model_used"] = testing_model
             self._db(db_manager.save_generated_test_result, run_id, generated_tests_result, testing_model)
@@ -720,6 +785,8 @@ class MasterOrchestrator:
             "conflicts": run_conflicts,
             # S5: does the delivered app actually answer? (opt-in, it runs model-written code)
             "smoke_test": smoke_result,
+            # S5-01: where the time went (planning vs execution vs checks) and each task's start / end
+            "telemetry": telemetry,
             # S5-06: how many of the generated tests pass against the generated backend (same opt-in)
             "generated_tests": generated_tests_result,
             # S4-07: what the engine actually ran (the UI shows this instead of a second decomposition)
