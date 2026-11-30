@@ -129,15 +129,23 @@ class TestBackendContractRules(unittest.TestCase):
                           {"method": "POST", "path": "/api/auth/login", "response": "User"}]})
         responses = {ep["path"]: ep.get("response") for ep in contract["endpoints"]}
         self.assertEqual(responses["/login"], "token")
-        self.assertEqual(responses["/api/auth/login"], "token")
         self.assertEqual(responses["/register"], "User")
+        # 30 Nov: alternative auth routes are folded into the one /register + /login pair
+        self.assertNotIn("/api/auth/login", responses)
+        self.assertEqual(sorted(responses), ["/login", "/register"])
 
     def test_backend_rule_covers_the_26_nov_bugs(self):
+        # 30 Nov: the plumbing is in the Master's skeleton, the rule tells the model to keep it
         rule = CATEGORY_RULES["BACKEND"]
-        self.assertIn("Authorization: Bearer", rule)       # no fixed fake user on protected endpoints
-        self.assertIn("never Model(id=..., **item.dict())", rule)  # /register 500
-        self.assertIn("import FileResponse from fastapi.responses", rule)
-        self.assertIn('/login returns {"token": ...}', rule)
+        self.assertIn("BACKEND SKELETON", rule)
+        self.assertIn("current_user(authorization)", rule)  # no fixed fake user on protected endpoints
+        self.assertIn("No SQLAlchemy, no OAuth2 classes", rule)
+        from src.master.scaffold import backend_skeleton
+        code = backend_skeleton({"endpoints": []})
+        self.assertIn("from fastapi.middleware.cors import CORSMiddleware", code)
+        self.assertIn("from fastapi.responses import FileResponse", code)
+        self.assertIn('return {"token": token', code)
+        self.assertIn('replace("Bearer ", "")', code)
 
 
 class TestIntegrationTimeout(unittest.TestCase):

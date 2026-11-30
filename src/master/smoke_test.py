@@ -78,7 +78,10 @@ try:
             return "2026-12-01T10:00:00"
         if kind == "date" or "date" in name:
             return "2026-12-01"
-        if name.endswith("s") and name not in ("address", "status", "password", "username", "notes"):
+        if kind in ("text", "varchar", "string", "str", "char"):
+            return "smoke " + name  # a known text field is never guessed as a list ('species', 'notes')
+        if kind in ("list", "array", "json") or (not kind and name.endswith("s") and name not in (
+                "address", "status", "password", "username", "notes", "species", "class", "series")):
             return [1]
         return "smoke " + name
 

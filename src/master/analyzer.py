@@ -60,31 +60,36 @@ ID_PREFIX = {"REQUIREMENTS": "req", "DATABASE": "db", "BACKEND": "be", "FRONTEND
 # Short rules appended to every description: the worker models are small (3B-7B) and
 # these limits keep them inside their timeout and away from SQL they get wrong (#41).
 AUTH_TABLES = ("users", "user", "accounts", "members", "customers")
+AUTH_WORDS = ("register", "signup", "sign-up", "login", "signin", "sign-in", "token", "auth")
+
+
+def _is_auth_endpoint(ep: Dict[str, Any], entities: List[Dict[str, Any]]) -> bool:
+    """POST /register, /users/login, /auth/signin... or POST /users (creating a user = signing up)."""
+    if ep.get("method") != "POST":
+        return False
+    parts = [p.lower() for p in str(ep.get("path") or "").strip("/").split("/") if p]
+    if any(p in AUTH_WORDS for p in parts):
+        return True
+    return len(parts) == 1 and parts[0] in AUTH_TABLES
 INDEPENDENT_CATEGORIES = ("DATABASE", "BACKEND", "FRONTEND")
 
 CATEGORY_RULES = {
     "REQUIREMENTS": "Keep it a concise FastAPI skeleton (under 45 lines) that follows the shared contract.",
     "DATABASE": ("Use SQLite 3 with only CREATE TABLE IF NOT EXISTS and CREATE INDEX statements; "
                  "no CHECK constraints, triggers or subqueries. Use the table and column names of the shared contract."),
-    "BACKEND": ("Write one runnable FastAPI file (under 100 lines) with /health and every endpoint of the shared "
-                "contract (same method, path and request fields), using Pydantic models with the contract's field "
-                "names and an optional id field. Store data in SQLite with the standard sqlite3 module (file app.db), "
-                "not in memory. At startup, initialize tables by executing the first .sql schema file found under "
-                "Path(__file__).parent (e.g. next(Path(__file__).parent.rglob('*.sql'), None) such as "
-                "database/schema_task_db_1.sql) with conn.executescript(sql_path.read_text(encoding='utf-8')) "
-                "instead of writing your own CREATE TABLE statements (only fall back to CREATE TABLE IF NOT EXISTS "
-                "from the contract if no .sql file exists). "
-                "If the contract has /register and /login: store a hashlib.sha256 hash of the password, never the "
-                "password, and /login returns {\"token\": ...} with a random token saved for that user; endpoints that "
-                "need the user read it from the Authorization: Bearer <token> header (never a fixed fake user). "
-                "Build responses as plain dicts (never Model(id=..., **item.dict())). Add CORSMiddleware allowing "
-                "all origins, import FileResponse from fastapi.responses, and add a GET / route that returns the "
-                "first .html file next to this file."),
+    "BACKEND": ("Start from the BACKEND SKELETON in this task: it already has the imports, CORS, the SQLite "
+                "connection, schema.sql loading, every contract table, /register, /login with a token, the "
+                "current_user(authorization) lookup and GET / serving the page. Return the COMPLETE file: keep "
+                "the skeleton as it is and replace every stub that raises HTTPException(501) with real logic. Use "
+                "only the helpers insert(table, dict), query(sql, params) and current_user(authorization) (call "
+                "it in every endpoint that belongs to the logged-in user and take user_id from it). Return plain "
+                "dicts or lists of dicts. No SQLAlchemy, no OAuth2 classes, no new imports."),
     "FRONTEND": ("Write one HTML5 page in Turkish, titled with the application's name, using the Frontend agent's "
                  "ready stylesheet classes (cards, grid, tabs, alerts) that "
                  "loads and sends ALL data through the shared contract's endpoints with fetch on relative paths "
                  "(e.g. fetch('/items')), never hard-coded sample data. Use the contract's field names in forms and "
-                 "lists and show success and error messages."),
+                 "lists and show success and error messages. After POST /login save the returned token "
+                 "(localStorage) and send it as the Authorization: Bearer header on every later request."),
     "TESTING": ("Write 3 concise pytest tests (under 40 lines) for the backend endpoints of the shared contract, "
                 "using fastapi.testclient.TestClient. Call only endpoints listed in the contract, with its request "
                 "fields, and create test data through those endpoints."),
@@ -112,7 +117,9 @@ Rules:
   so they have no dependencies. TESTING depends on BACKEND.
 - If the requirement has users, accounts, sign up or log in, the contract includes POST /register and POST /login
   (request: username, password).
-- The contract is shared by every agent: 1 to 4 entities, snake_case table and field names, 3 to 8 endpoints
+- Every thing the user creates, rates, reviews, books or joins is its own entity with its own table
+  (e.g. reviews with rating and comment, enrollments with user_id and class_id). Do not drop features.
+- The contract is shared by every agent: 1 to 5 entities, snake_case table and field names, 3 to 8 endpoints
   that cover every feature in the requirement. Every entity users create or change has a POST (or PUT) endpoint,
   every list or search has a GET endpoint. "request" lists the body or query field names, "response" names what comes back.
 - Descriptions name the concrete entities, fields and endpoints. No code in the JSON.
@@ -357,19 +364,21 @@ class RequirementsAnalyzer:
         if not entities and not endpoints:
             return None
         endpoints = endpoints[:10]
-        # S5: an app with users needs real sign up / log in, not only "create user"
-        has_users = any(e["table"] in AUTH_TABLES for e in entities)
-        paths = {(ep["method"], ep["path"]) for ep in endpoints}
+        # S5: an app with users needs real sign up / log in, not only "create user". 30 Nov: the planner also
+        # wrote POST /users and /users/login next to them, so every agent picked a different one. Sign up and
+        # log in are always exactly POST /register and POST /login (the backend skeleton serves those).
+        has_users = any(e["table"] in AUTH_TABLES for e in entities) or any(_is_auth_endpoint(ep, entities)
+                                                                            for ep in endpoints)
         if has_users:
+            endpoints = [ep for ep in endpoints if not _is_auth_endpoint(ep, entities)]
             for path, desc, response in (("/register", "sign up", "User"), ("/login", "log in", "token")):
-                if ("POST", path) not in paths:
-                    endpoints.append({"method": "POST", "path": path, "description": desc,
-                                      "request": ["username", "password"], "response": response})
+                endpoints.append({"method": "POST", "path": path, "description": desc,
+                                  "request": ["username", "password"], "response": response})
         for ep in endpoints:
             # 26 Nov: the planner wrote "User" as the /login response and the backend returned the password hash
             if ep["method"] == "POST" and ep["path"].rstrip("/").endswith("/login"):
                 ep["response"] = "token"
-        return {"entities": entities[:4], "endpoints": endpoints[:12]}
+        return {"entities": entities[:5], "endpoints": endpoints[:12]}
 
     # ------------------------------------------------------------------ template
     @staticmethod

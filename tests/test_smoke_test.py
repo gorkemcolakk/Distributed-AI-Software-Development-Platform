@@ -232,8 +232,12 @@ def list_dishes():
             self.assertEqual(result["schema_tables_missing"], ["orders"])
 
     def test_backend_rule_and_prompt_instruct_executing_schema_sql(self):
-        self.assertIn("executescript", CATEGORY_RULES["BACKEND"])
-        self.assertIn("rglob('*.sql')", CATEGORY_RULES["BACKEND"])
+        # 30 Nov: the Master's backend skeleton runs schema.sql; the rule tells the model to keep it
+        from src.master.scaffold import backend_skeleton
+        self.assertIn("schema.sql loading", CATEGORY_RULES["BACKEND"])
+        code = backend_skeleton({"endpoints": []})
+        self.assertIn("executescript", code)
+        self.assertIn('rglob("*.sql")', code)
         prompt = BackendAgent(use_ollama=False)._build_prompt({
             "task_id": "task-be-1", "title": "API", "description": "Build API",
         })

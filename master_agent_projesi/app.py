@@ -1156,8 +1156,12 @@ def render_smoke_test(smoke):
     with st.expander(f"{icon} Üretilen uygulamanın duman testi · {smoke.get('status')} · {smoke.get('reason', '')}"):
         repair = smoke.get("repair")
         if repair:  # S5 (29 Nov): the failures went back to the backend agent once
-            outcome = {"fixed": "düzeltildi ✅", "still failing": "düzelmedi ❌"}.get(repair.get("outcome"),
-                                                                                  repair.get("outcome"))
+            outcome = {"fixed": "düzeltildi ✅", "improved": "kısmen iyileşti ⚠️",
+                       "still failing": "düzelmedi ❌"}.get(repair.get("outcome"), repair.get("outcome"))
+            rounds = repair.get("rounds") or []
+            if rounds:
+                outcome += f" ({len(rounds)} tur; kötüleşen tur geri alındı)" if any(
+                    "reverted" in str(r.get("outcome")) for r in rounds) else f" ({len(rounds)} tur)"
             st.info(f"🔁 İlk deneme başarısızdı ({repair.get('before', {}).get('reason', '')}); hatalar "
                     f"{repair.get('agent')} ajanına geri verildi ve kod yeniden istendi: {outcome}")
         flow = smoke.get("flow") or {}

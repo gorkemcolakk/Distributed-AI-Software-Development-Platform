@@ -124,8 +124,8 @@ class TestModelPlan(unittest.TestCase):
         self.assertEqual(contract["entities"][0]["fields"][1], {"name": "full_name", "type": "text"})
         self.assertEqual([f["name"] for f in contract["entities"][1]["fields"]], ["id", "title", "author"])
         self.assertEqual([(e["method"], e["path"]) for e in contract["endpoints"]],
-                         [("POST", "/members"), ("GET", "/books/search"),
-                          ("POST", "/register"), ("POST", "/login")])  # S5: members -> sign up / log in
+                         [("GET", "/books/search"),
+                          ("POST", "/register"), ("POST", "/login")])  # POST /members is signing up: folded into /register
 
 
 class TestOneTaskPerRole(unittest.TestCase):
