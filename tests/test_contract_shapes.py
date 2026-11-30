@@ -43,7 +43,7 @@ class TestContractShapes(unittest.TestCase):
 
     def test_testing_rule_limits_tests_to_contract_endpoints(self):
         self.assertIn("only endpoints listed in the contract", CATEGORY_RULES["TESTING"])
-        self.assertIn("every endpoint of the shared contract", CATEGORY_RULES["BACKEND"])
+        self.assertIn("replace every stub", CATEGORY_RULES["BACKEND"])  # 30 Nov: skeleton has every endpoint
 
 
 if __name__ == "__main__":

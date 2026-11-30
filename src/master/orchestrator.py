@@ -35,7 +35,7 @@ from src.contracts import (
     normalize_worker_status,
     validate_master_tasks,
 )
-from src.master import db_manager, generated_tests, smoke_test
+from src.master import db_manager, generated_tests, scaffold, smoke_test
 from src.security.error_classification import classify_task_result, ErrorKind
 from src.security.input_validation import validate_requirement_text
 from src.security.output_sanitizer import redact_secrets, safe_log_message
@@ -93,6 +93,30 @@ def build_run_telemetry(run_id: str, planning_ms: int, execution_ms: int, smoke_
         "parallelism": round(busy / execution_ms, 2) if execution_ms else None,
         "tasks": tasks,
     }
+
+
+def smoke_repair_rounds() -> int:
+    try:
+        return max(1, min(3, int(os.environ.get("MASTER_SMOKE_REPAIR_ROUNDS", "2"))))
+    except ValueError:
+        return 2
+
+
+def _smoke_score(result: Optional[Dict[str, Any]]) -> int:
+    """How good a smoke result is: passed checks; an app that does not even start scores -1."""
+    if not result or str(result.get("reason") or "").startswith("uygulama başlamadı"):
+        return -1
+    return sum(1 for c in result.get("checks") or [] if c.get("ok"))
+
+
+def _smoke_failures(result: Dict[str, Any]) -> List[str]:
+    """What to show the model: the start-up error first (it hides everything else), then failed calls."""
+    failures = [f"{c['method']} {c['path']} -> HTTP {c['status_code']}: {c.get('error') or ''}".strip()
+                for c in result.get("checks") or [] if not c.get("ok")]
+    reason = str(result.get("reason") or "")
+    if reason.startswith("uygulama başlamadı") or not failures:
+        failures.insert(0, reason)
+    return failures[:8]
 
 
 def smoke_repair_enabled() -> bool:
@@ -552,6 +576,11 @@ class MasterOrchestrator:
                     timeout_seconds=float(task.get("timeout_seconds", self.task_timeout)),
                 )
                 dispatch_task = envelope.model_dump()
+                if category == TaskCategory.BACKEND and project_context.get("shared_contract"):
+                    # S5 (30 Nov): the Master writes the plumbing, the model writes the endpoint logic
+                    dispatch_task["description"] = (
+                        f"{dispatch_task.get('description', '')}\n\nBACKEND SKELETON (complete it, keep the plumbing):\n"
+                        f"```python\n{scaffold.backend_skeleton(project_context['shared_contract'])}\n```")
                 # Preserve any extra custom keys from task dict
                 for k, v in task.items():
                     if k not in dispatch_task:
@@ -820,10 +849,11 @@ class MasterOrchestrator:
     def _smoke_and_repair(self, workspace, contract, run_id: str, task_map: Dict[str, Any],
                           assignments: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         """
-        S5 (29 Nov): when the generated app fails the smoke test, the failures and the old file go back to
-        the agent that wrote the backend, once (MASTER_SMOKE_REPAIR, default on). The corrected file replaces
-        the old one and the smoke test runs again. Small models often fix a concrete error message they are
-        shown (the same idea as the Database CHECK retry and the Testing contract retry).
+        S5: when the generated app fails the smoke test, the failures and the current file go back to the
+        agent that wrote the backend (MASTER_SMOKE_REPAIR, default on) for up to MASTER_SMOKE_REPAIR_ROUNDS
+        rounds (default 2). 30 Nov: a repair can make things worse (it added a missing import and the app
+        stopped starting), so after every round the BEST version so far is kept on disk and the next round
+        starts from it; the report lists every round.
         """
         result = self._smoke_test(workspace, contract)
         if not result or result.get("status") != "FAILED" or not smoke_repair_enabled():
@@ -838,51 +868,65 @@ class MasterOrchestrator:
         if getattr(agent.status, "value", str(agent.status)) in ("ERROR", "OFFLINE"):
             return result
 
-        failures = [f"{c['method']} {c['path']} -> HTTP {c['status_code']}: {c.get('error') or ''}".strip()
-                    for c in result.get("checks") or [] if not c.get("ok")] or [str(result.get("reason"))]
         relative = backend_path.relative_to(workspace.path).as_posix()
-        old_code = backend_path.read_text(encoding="utf-8", errors="replace")
         original = dict(task_map[backend_record["task_id"]])
-        fix_task = dict(original)
-        fix_task.update({
-            # a new task id: workers cache finished (run_id, task_id) pairs and would replay the old answer
-            "task_id": f"{original['task_id']}-fix1",
-            "run_id": run_id,
-            "description": (
-                f"{original.get('description', '')}\n\n"
-                "YOUR PREVIOUS FILE FAILED THE AUTOMATIC SMOKE TEST. Return the COMPLETE corrected file "
-                "(same endpoints, same shared contract) that fixes these problems:\n- "
-                + "\n- ".join(failures[:8])
-                + f"\n\nPrevious file ({relative}):\n```python\n{old_code[:6000]}\n```"),
-            "context_artifacts": {
-                "shared_contract": contract,
-                "smoke_test_failures": failures[:8],
-                "previous_backend_file": relative,
-            },
-        })
-        repair = {"attempted": True, "agent": agent.name, "failures": failures[:8],
-                  "before": {"status": result.get("status"), "reason": result.get("reason")}}
-        try:
-            agent.status = AgentStatus.IDLE
-            answer = agent.execute_task(fix_task)
-            files = ((getattr(answer, "output_artifacts", None) or {}).get("files")) or []
-            usable = (normalize_worker_status(getattr(answer, "status", "FAILED")) == "SUCCESS" and files
-                      and _generation_mode(answer) not in FALLBACK_MODES)
-            if not usable:
-                repair["outcome"] = "agent returned no usable file"
-                result["repair"] = repair
-                return result
-            workspace.write_files([{"filename": relative, "content": str(files[0].get("content", ""))}],
-                                  owner=original["task_id"])
-        except Exception as exc:  # a failed repair must never break the run report
-            repair["outcome"] = f"repair failed: {type(exc).__name__}: {str(exc)[:200]}"
-            result["repair"] = repair
-            return result
-        second = self._smoke_test(workspace, contract) or result
-        repair["outcome"] = "fixed" if second.get("status") == "PASSED" else "still failing"
-        second["repair"] = repair
-        logger.info("Smoke repair by %s: %s", agent.name, repair["outcome"])
-        return second
+        best_code = backend_path.read_text(encoding="utf-8", errors="replace")
+        best, best_score = result, _smoke_score(result)
+        repair = {"attempted": True, "agent": agent.name, "failures": _smoke_failures(result),
+                  "before": {"status": result.get("status"), "reason": result.get("reason")}, "rounds": []}
+        for round_no in range(1, smoke_repair_rounds() + 1):
+            failures = _smoke_failures(best)
+            fix_task = dict(original)
+            fix_task.update({
+                # a new task id per round: workers cache finished (run_id, task_id) pairs and replay them
+                "task_id": f"{original['task_id']}-fix{round_no}",
+                "run_id": run_id,
+                "description": (
+                    f"{original.get('description', '')}\n\n"
+                    "YOUR FILE FAILED THE AUTOMATIC SMOKE TEST (a real client registered, logged in and called "
+                    "every endpoint). Return the COMPLETE corrected file. Keep the Master's plumbing (imports, "
+                    "CORS, database setup, /register, /login, current_user, GET /) exactly as it is and fix:\n- "
+                    + "\n- ".join(failures)
+                    + f"\n\nCurrent file ({relative}):\n```python\n{best_code[:7000]}\n```"),
+                "context_artifacts": {"shared_contract": contract, "smoke_test_failures": failures,
+                                      "previous_backend_file": relative},
+            })
+            step = {"round": round_no}
+            try:
+                agent.status = AgentStatus.IDLE
+                answer = agent.execute_task(fix_task)
+                files = ((getattr(answer, "output_artifacts", None) or {}).get("files")) or []
+                usable = (normalize_worker_status(getattr(answer, "status", "FAILED")) == "SUCCESS" and files
+                          and _generation_mode(answer) not in FALLBACK_MODES)
+                if not usable:
+                    step["outcome"] = "agent returned no usable file"
+                    repair["rounds"].append(step)
+                    continue
+                candidate = str(files[0].get("content", ""))
+                workspace.write_files([{"filename": relative, "content": candidate}], owner=original["task_id"])
+                trial = self._smoke_test(workspace, contract) or {"status": "FAILED", "checks": []}
+            except Exception as exc:  # a failed repair must never break the run report
+                step["outcome"] = f"repair failed: {type(exc).__name__}: {str(exc)[:200]}"
+                repair["rounds"].append(step)
+                workspace.write_files([{"filename": relative, "content": best_code}], owner=original["task_id"])
+                continue
+            score = _smoke_score(trial)
+            step.update({"status": trial.get("status"), "reason": trial.get("reason")})
+            if score > best_score:
+                best, best_score, best_code = trial, score, candidate
+                step["outcome"] = "kept (better)"
+            else:
+                workspace.write_files([{"filename": relative, "content": best_code}], owner=original["task_id"])
+                step["outcome"] = "reverted (not better)"
+            repair["rounds"].append(step)
+            if best.get("status") == "PASSED":
+                break
+        repair["outcome"] = ("fixed" if best.get("status") == "PASSED"
+                             else "improved" if best is not result else "still failing")
+        best = dict(best)
+        best["repair"] = repair
+        logger.info("Smoke repair by %s: %s after %d round(s)", agent.name, repair["outcome"], len(repair["rounds"]))
+        return best
 
     @staticmethod
     def _generated_tests(workspace) -> Optional[Dict[str, Any]]:
