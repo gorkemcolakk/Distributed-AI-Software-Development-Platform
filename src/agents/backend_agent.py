@@ -133,9 +133,21 @@ def validate_backend_code(code: str) -> Tuple[int, List[str]]:
     except SyntaxError as exc:
         raise ModelOutputError(f"Model çıktısı geçerli Python değil (satır {exc.lineno}: {exc.msg}).") from exc
 
+    # Only real imports/usages count; a comment such as "# no SQLAlchemy" must not throw the code away.
     forbidden = ("OAuth2PasswordRequestForm", "OAuth2PasswordBearer", "sqlalchemy")
+    used = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            used.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            used.add((node.module or "").split(".")[0])
+            used.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.Name):
+            used.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            used.add(node.attr)
     for token in forbidden:
-        if token in code:
+        if token in used:
             raise ModelOutputError(
                 f"Yasaklı bağımlılık/sınıf kullanıldı: '{token}' (JSON Pydantic login ve sqlite3 kullanılmalıdır)."
             )
@@ -309,8 +321,8 @@ class BackendAgent(BaseAgent):
                 f"Requirements & Skeleton:\n{description}\n\n"
                 f"Architecture Context:\n{context_text}\n\n"
                 "STRICT SKELETON RULES (MUST FOLLOW EVERY RULE):\n"
-                "1. KEEP THE MASTER'S SKELETON INTACT: Do NOT remove, rewrite, or alter the existing imports, `CORSMiddleware`, `sqlite3` database setup, tables (`users`, `tokens`, and domain tables), `/register`, `/login`, `current_user`, or `GET /` plumbing.\n"
-                "2. FILL ONLY THE STUBS: Replace ONLY the `raise HTTPException(status_code=501, ...)` endpoint stubs with working `sqlite3` business logic matching the requirements and `shared_contract`.\n"
+                "1. KEEP THE MASTER'S SKELETON INTACT: Do NOT remove, rewrite, or alter the existing imports, `CORSMiddleware`, `sqlite3` database setup, tables (`users` with its `token` column, and the domain tables), `/register`, `/login`, `current_user`, `insert`, `query`, or `GET /` plumbing. Do NOT add a separate tokens table.\n"
+                "2. FILL ONLY THE STUBS: Replace ONLY the `raise HTTPException(501, ...)` endpoint stubs with working business logic that uses the skeleton's `insert`, `query` and `current_user` helpers, matching the requirements and `shared_contract`.\n"
                 "3. NO FORBIDDEN LIBRARIES: NEVER import SQLAlchemy, `OAuth2PasswordRequestForm`, or `OAuth2PasswordBearer`.\n"
                 "4. Output the COMPLETE runnable Python file enclosed in ```python ``` markdown fences.\n"
             )
