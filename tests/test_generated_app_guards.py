@@ -21,7 +21,7 @@ from src.agents.base_agent import AgentCapabilityProfile, AgentStatus, BaseAgent
 from src.agents.remote_agent import RemoteAgentProxy
 from src.master.analyzer import CATEGORY_RULES, RequirementsAnalyzer
 from src.master.capability_eval import CapabilityEvaluator
-from src.master.orchestrator import MasterOrchestrator
+from src.master.orchestrator import MasterOrchestrator, check_remote_database_output
 from src.master.retry_policy import RetryPolicy
 
 
@@ -117,6 +117,35 @@ class TestFrontendPageGuard(unittest.TestCase):
         fe = Worker("fe", ["frontend"], [("ollama", "pages/index.HTML")])
         _, by_id = run([fe], [task("t-fe", "FRONTEND")])
         self.assertEqual(by_id["t-fe"]["status"], "COMPLETED")
+
+
+class TestDatabaseSqlGuard(unittest.TestCase):
+    """30 Nov gym test: remote DATABASE result without a .sql file must fail / fail over."""
+
+    def test_remote_database_result_without_sql_fails_over(self):
+        wrong = Worker("be", ["database"], [("ollama", "backend_task_db_1.py")], score=95)
+        right = Worker("db", ["database"], [("ollama", "database/schema_task_db_1.sql")], score=50)
+        _, by_id = run([wrong, right], [task("t-db", "DATABASE")])
+        self.assertEqual(by_id["t-db"]["status"], "COMPLETED")
+        self.assertEqual(by_id["t-db"]["assigned_agent"], "Db")
+        self.assertEqual(by_id["t-db"]["attempted_agents"], ["Be", "Db"])
+
+        only = Worker("be", ["database"], [("ollama", "backend_task_db_1.py")])
+        report, by_id = run([only], [task("t-db", "DATABASE")])
+        self.assertEqual(by_id["t-db"]["status"], "FAILED")
+        self.assertIn("SQL şeması (.sql) üretmedi", str(by_id["t-db"]))
+        self.assertNotEqual(report["system_status"], "COMPLETED")
+
+    def test_sql_schema_is_accepted_and_local_agent_untouched(self):
+        db = Worker("db", ["database"], [("ollama", "database/SCHEMA.SQL")])
+        _, by_id = run([db], [task("t-db", "DATABASE")])
+        self.assertEqual(by_id["t-db"]["status"], "COMPLETED")
+
+        local_be = Worker("be", ["database"], [("ollama", "backend_task_db_1.py")], remote=False)
+        self.assertIsNone(check_remote_database_output("DATABASE", local_be, [{"filename": "x.py"}]))
+        remote_be = Worker("be", ["database"], [("ollama", "backend_task_db_1.py")], remote=True)
+        self.assertIn("CONTRACT_VIOLATION", check_remote_database_output("DATABASE", remote_be, [{"filename": "x.py"}]))
+        self.assertIsNone(check_remote_database_output("BACKEND", remote_be, [{"filename": "x.py"}]))
 
 
 class TestBackendContractRules(unittest.TestCase):

@@ -269,6 +269,77 @@ CREATE TABLE IF NOT EXISTS orders (
         self.assertEqual(len(calls), 2)
         self.assertEqual(result.output_artifacts["validation_retries"], 1)
 
+    def test_no_such_column_error_shows_failing_statement_and_tables_then_retries(self):
+        gym_bad_sql = """```sql
+CREATE TABLE IF NOT EXISTS members (
+    id INTEGER PRIMARY KEY,
+    full_name TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS memberships (
+    id INTEGER PRIMARY KEY,
+    member_id INTEGER NOT NULL REFERENCES members(id),
+    plan_name TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_memberships_user ON memberships(user_id);
+```"""
+        gym_fixed_sql = """```sql
+CREATE TABLE IF NOT EXISTS members (
+    id INTEGER PRIMARY KEY,
+    full_name TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS memberships (
+    id INTEGER PRIMARY KEY,
+    member_id INTEGER NOT NULL REFERENCES members(id),
+    plan_name TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_memberships_member ON memberships(member_id);
+```"""
+        replies = iter([gym_bad_sql, gym_fixed_sql])
+        calls = []
+
+        def sequence_client(prompt: str) -> str:
+            calls.append(prompt)
+            return next(replies)
+
+        agent = DatabaseAgent(use_ollama=True, llm_client=sequence_client, max_validation_retries=2)
+        result = agent.execute_task(SAMPLE_DB_TASK)
+
+        self.assertEqual(result.status, "SUCCESS")
+        self.assertEqual(len(calls), 2)
+        self.assertIn("no such column: user_id", calls[1])
+        self.assertIn("idx_memberships_user", calls[1])
+        self.assertIn("memberships(id, member_id, plan_name)", calls[1])
+        self.assertIn("CREATE INDEX or FOREIGN KEY", calls[1])
+        self.assertEqual(result.output_artifacts["validation_retries"], 1)
+        self.assertIn("idx_memberships_member", result.output_artifacts["indexes_created"])
+
+    def test_no_such_table_error_is_shown_and_retried_until_valid(self):
+        bad_table_sql = """```sql
+CREATE TABLE IF NOT EXISTS members (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_ghost ON ghost_table(member_id);
+```"""
+        replies = iter([bad_table_sql, VALID_SQL_REPLY])
+        calls = []
+
+        def sequence_client(prompt: str) -> str:
+            calls.append(prompt)
+            return next(replies)
+
+        agent = DatabaseAgent(use_ollama=True, llm_client=sequence_client, max_validation_retries=2)
+        result = agent.execute_task(SAMPLE_DB_TASK)
+
+        self.assertEqual(result.status, "SUCCESS")
+        self.assertEqual(len(calls), 2)
+        self.assertIn("no such table", calls[1])
+        self.assertIn("ghost_table", calls[1])
+        self.assertIn("idx_ghost", calls[1])
+        self.assertIn("members(id, name)", calls[1])
+        self.assertEqual(result.output_artifacts["validation_retries"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
