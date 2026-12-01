@@ -49,6 +49,25 @@ CODE_CATEGORIES = frozenset({"DATABASE", "BACKEND", "FRONTEND", "TESTING"})
 # Generation modes that mean "the model did not deliver, a canned template was returned instead"
 FALLBACK_MODES = frozenset({"fallback", "safe_fallback", "template"})
 PAGE_SUFFIXES = (".html", ".htm")
+SQL_SUFFIXES = (".sql",)
+
+
+def check_remote_database_output(category: str, agent: Any, raw_files: List[Any]) -> Optional[str]:
+    """
+    S5 (30 Nov): mirrors the #63 FRONTEND .html guard for DATABASE tasks.
+    When a remote worker answers a DATABASE task without any .sql file (e.g. DATABASE failed over
+    to the remote backend worker, which wrote a .py file instead of a schema), reject the result
+    as CONTRACT_VIOLATION so it fails over or fails honestly instead of being marked COMPLETED.
+    """
+    if category != "DATABASE" or not raw_files or not getattr(agent, "endpoint_url", None):
+        return None
+    has_sql = any(
+        str(f.get("filename") or f.get("path") or "").lower().endswith(SQL_SUFFIXES)
+        for f in raw_files if isinstance(f, dict)
+    )
+    if has_sql:
+        return None
+    return f"[{WorkerErrorCode.CONTRACT_VIOLATION.value}] {agent.name} veritabanı görevinde SQL şeması (.sql) üretmedi"
 
 
 def _now_iso() -> str:
@@ -278,6 +297,11 @@ class MasterOrchestrator:
                         is_successful = False
                         error_message = (f"[{WorkerErrorCode.CONTRACT_VIOLATION.value}] {agent.name} arayüz görevinde "
                                          f"HTML sayfası üretmedi")
+                    if is_successful:
+                        db_output_err = check_remote_database_output(category, agent, raw_files)
+                        if db_output_err is not None:
+                            is_successful = False
+                            error_message = db_output_err
                     if is_successful and workspace is not None:
                         try:
                             with self._workspace_lock:  # conflict detection keeps a per-run index

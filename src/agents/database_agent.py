@@ -108,6 +108,101 @@ def _deny_dangerous(action, arg1, arg2, db_name, trigger):
     return sqlite3.SQLITE_OK
 
 
+def _split_sql_statements(sql: str) -> List[str]:
+    """Splits a SQL script on semicolons outside quotes and comments, skipping empty chunks."""
+    statements: List[str] = []
+    buf: List[str] = []
+    i, n = 0, len(sql)
+    while i < n:
+        ch = sql[i]
+        nxt = sql[i + 1] if i + 1 < n else ""
+        if ch == "-" and nxt == "-":
+            end = sql.find("\n", i + 2)
+            if end == -1:
+                buf.append(sql[i:])
+                break
+            buf.append(sql[i:end + 1])
+            i = end + 1
+        elif ch == "/" and nxt == "*":
+            end = sql.find("*/", i + 2)
+            if end == -1:
+                buf.append(sql[i:])
+                break
+            buf.append(sql[i:end + 2])
+            i = end + 2
+        elif ch in ("'", '"'):
+            quote = ch
+            j = i + 1
+            while j < n:
+                if sql[j] == quote:
+                    if j + 1 < n and sql[j + 1] == quote:
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            buf.append(sql[i:j])
+            i = j
+        elif ch == ";":
+            chunk = "".join(buf).strip()
+            if chunk and _SQL_COMMENT.sub("", chunk).strip():
+                statements.append(chunk)
+            buf = []
+            i += 1
+        else:
+            buf.append(ch)
+            i += 1
+    tail = "".join(buf).strip()
+    if tail and _SQL_COMMENT.sub("", tail).strip():
+        statements.append(tail)
+    return statements
+
+
+def _describe_created_tables(conn: sqlite3.Connection) -> str:
+    """Returns a compact summary like ``users(id, email), bookings(id, member_id)`` for error feedback."""
+    conn.set_authorizer(None)
+    conn.set_progress_handler(None, 0)
+    tables = [
+        r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        ).fetchall()
+    ]
+    parts = []
+    for tbl in tables:
+        quoted = tbl.replace('"', '""')
+        cols = [r[1] for r in conn.execute(f'PRAGMA table_info("{quoted}")').fetchall()]
+        parts.append(f"{tbl}({', '.join(cols)})")
+    return ", ".join(parts)
+
+
+def _sql_repair_guidance(error: str) -> str:
+    """Returns concrete, error-specific repair instructions for the retry prompt."""
+    low = (error or "").lower()
+    if "no such column" in low:
+        return (
+            "Every column referenced in CREATE INDEX or FOREIGN KEY(...) MUST exist in that table's "
+            "CREATE TABLE definition. Either add the missing column to the CREATE TABLE statement or "
+            "fix the index / foreign key column name to match an existing column shown above."
+        )
+    if "no such table" in low:
+        return (
+            "Define every table with CREATE TABLE IF NOT EXISTS BEFORE referencing it in any "
+            "CREATE INDEX or FOREIGN KEY statement, and check table name spelling."
+        )
+    if "duplicate column" in low:
+        return "Remove duplicate column names inside the same CREATE TABLE definition."
+    if "check" in low:
+        return "Remove every CHECK(...) constraint completely from the SQL."
+    if "syntax error" in low:
+        return (
+            "Fix the SQLite 3 syntax error (check commas, parentheses, and remove non-SQLite keywords "
+            "like SERIAL, AUTO_INCREMENT, UNSIGNED, ENUM, or ENGINE)."
+        )
+    if "hiçbir tablo oluşturmuyor" in low or "create table" in low:
+        return "Include at least one valid CREATE TABLE IF NOT EXISTS statement matching the project entities."
+    return "Fix the exact SQLite validation error above so every statement executes cleanly in SQLite 3."
+
+
 def validate_sql_schema(sql: str, *, allow_check: bool = False) -> Dict[str, List[str]]:
     """
     Executes the script in an isolated in-memory SQLite database and returns the
@@ -126,17 +221,33 @@ def validate_sql_schema(sql: str, *, allow_check: bool = False) -> Dict[str, Lis
 
     conn = sqlite3.connect(":memory:")
     deadline = time.monotonic() + SQL_VALIDATION_TIMEOUT_SECONDS
+    use_executescript = bool(re.search(r"\bBEGIN\b", code_only, re.IGNORECASE))
+    statements = [] if use_executescript else _split_sql_statements(sql)
+    current_stmt = ""
     try:
         conn.set_authorizer(_deny_dangerous)
         # Abort runaway scripts (e.g. an endless WITH RECURSIVE) instead of hanging the agent
         conn.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 10_000)
         try:
-            conn.executescript(sql)
+            if use_executescript or not statements:
+                conn.executescript(sql)
+            else:
+                for stmt in statements:
+                    current_stmt = stmt
+                    conn.execute(stmt)
         except sqlite3.Error as exc:
             if time.monotonic() > deadline:
                 raise ModelOutputError(
                     f"SQL doğrulaması {SQL_VALIDATION_TIMEOUT_SECONDS} saniyede tamamlanamadı.") from exc
-            raise ModelOutputError(f"Model çıktısı geçerli SQLite SQL değil: {exc}") from exc
+            detail = f"Model çıktısı geçerli SQLite SQL değil: {exc}"
+            if current_stmt:
+                compact = " ".join(current_stmt.split())[:220]
+                detail += f" | Hatalı ifade: {compact}"
+            if any(k in str(exc).lower() for k in ("no such column", "no such table")):
+                existing = _describe_created_tables(conn)
+                if existing:
+                    detail += f" | Mevcut tablolar: {existing}"
+            raise ModelOutputError(detail) from exc
         conn.set_authorizer(None)
         conn.set_progress_handler(None, 0)
         rows = conn.execute(
@@ -202,41 +313,45 @@ class DatabaseAgent(BaseAgent):
         prompt = self.build_prompt(task)
         total_attempts = 1 + self.max_validation_retries
 
-        for attempt in range(1, total_attempts + 1):
-            if attempt == 1:
-                logs.append(f"[{self.name}] Sending schema prompt to local Ollama model '{self.model_name}' at {self.ollama_host}...")
-            try:
-                raw = self.llm_client(prompt)
-            except OllamaCallError as exc:
-                if not self.fallback_enabled:
-                    logs.append(f"[{self.name}] Ollama call failed and fallback is disabled: {exc}")
+        try:
+            for attempt in range(1, total_attempts + 1):
+                self._current_attempt = attempt
+                if attempt == 1:
+                    logs.append(f"[{self.name}] Sending schema prompt to local Ollama model '{self.model_name}' at {self.ollama_host}...")
+                try:
+                    raw = self.llm_client(prompt)
+                except OllamaCallError as exc:
+                    if not self.fallback_enabled:
+                        logs.append(f"[{self.name}] Ollama call failed and fallback is disabled: {exc}")
+                        raise
+                    logs.append(f"[{self.name}] [FALLBACK] Ollama unavailable ({exc.error_type}): {exc}. Using labelled fallback schema.")
+                    return self._build_result(task, self._fallback_schema(task), filename,
+                                              generation_mode="fallback", model_used=None, fallback_reason=exc.error_type)
+
+                sql = None
+                try:
+                    sql = extract_sql(raw)
+                    objects = validate_sql_schema(sql, allow_check=False)
+                except ModelOutputError as exc:
+                    if attempt < total_attempts:
+                        logs.append(
+                            f"[{self.name}] SQL doğrulama hatası (deneme {attempt}/{total_attempts}): {exc} "
+                            f"Düzeltilmiş SQL '{self.model_name}' modelinden yeniden isteniyor..."
+                        )
+                        prompt = self.build_retry_prompt(task, sql or raw or "", str(exc))
+                        continue
+                    logs.append(f"[{self.name}] SQL doğrulaması {total_attempts} deneme sonunda başarısız oldu: {exc}")
                     raise
-                logs.append(f"[{self.name}] [FALLBACK] Ollama unavailable ({exc.error_type}): {exc}. Using labelled fallback schema.")
-                return self._build_result(task, self._fallback_schema(task), filename,
-                                          generation_mode="fallback", model_used=None, fallback_reason=exc.error_type)
 
-            sql = None
-            try:
-                sql = extract_sql(raw)
-                objects = validate_sql_schema(sql, allow_check=False)
-            except ModelOutputError as exc:
-                if attempt < total_attempts:
-                    logs.append(
-                        f"[{self.name}] SQL doğrulama hatası (deneme {attempt}/{total_attempts}): {exc} "
-                        f"Düzeltilmiş SQL '{self.model_name}' modelinden yeniden isteniyor..."
-                    )
-                    prompt = self.build_retry_prompt(task, sql or raw or "", str(exc))
-                    continue
-                logs.append(f"[{self.name}] SQL doğrulaması {total_attempts} deneme sonunda başarısız oldu: {exc}")
-                raise
-
-            logs.append(
-                f"[{self.name}] Model SQL validated in in-memory SQLite "
-                f"(attempt {attempt}/{total_attempts}): {len(objects['tables'])} tables, {len(objects['indexes'])} indexes."
-            )
-            return self._build_result(task, sql, filename, generation_mode="ollama",
-                                      model_used=self.model_name, objects=objects,
-                                      validation_retries=attempt - 1)
+                logs.append(
+                    f"[{self.name}] Model SQL validated in in-memory SQLite "
+                    f"(attempt {attempt}/{total_attempts}): {len(objects['tables'])} tables, {len(objects['indexes'])} indexes."
+                )
+                return self._build_result(task, sql, filename, generation_mode="ollama",
+                                          model_used=self.model_name, objects=objects,
+                                          validation_retries=attempt - 1)
+        finally:
+            self._current_attempt = 1
 
         raise ModelOutputError("SQL üretimi tamamlanamadı.")
 
@@ -253,8 +368,9 @@ class DatabaseAgent(BaseAgent):
             "- The SQL must run unchanged on SQLite 3 (no SERIAL, no ENUM, no schema names).\n"
             "- Use ONLY CREATE TABLE IF NOT EXISTS and CREATE INDEX IF NOT EXISTS statements,\n"
             "  with INTEGER PRIMARY KEY, NOT NULL, UNIQUE, and FOREIGN KEY ... REFERENCES constraints.\n"
+            "- Every column referenced in CREATE INDEX or FOREIGN KEY MUST be declared in that table's CREATE TABLE.\n"
             "- Do NOT use CHECK constraints, triggers, subqueries, PRAGMA, ATTACH, DETACH, or VACUUM.\n"
-            "- Add CREATE INDEX IF NOT EXISTS statements for foreign keys and frequently searched columns.\n"
+            "- Add CREATE INDEX IF NOT EXISTS statements only for columns that exist in the table.\n"
             "- If project context includes a shared_contract, use its exact table and column names.\n\n"
             f"Task title: {task.get('title', '')}\n"
             f"Task description: {task.get('description', '')}\n"
@@ -262,16 +378,20 @@ class DatabaseAgent(BaseAgent):
         )
 
     def build_retry_prompt(self, task: Dict[str, Any], previous_output: str, error: str) -> str:
-        """Builds a follow-up prompt asking the model to fix a validation failure (e.g. CHECK constraint)."""
+        """Builds a targeted repair prompt showing the exact SQLite validation error and rejected SQL."""
         snippet = (previous_output or "").strip()[:2500]
+        guidance = _sql_repair_guidance(error)
         return (
-            f"{self.build_prompt(task)}\n"
-            "IMPORTANT — Your previous SQL reply was REJECTED during validation:\n"
-            f"- Rejection reason: {error}\n"
-            "- Rewrite the complete corrected SQLite 3 schema inside exactly one ```sql block.\n"
-            "- Do NOT include ANY CHECK(...) constraints anywhere in the SQL.\n"
-            "- Use only simple CREATE TABLE IF NOT EXISTS and CREATE INDEX IF NOT EXISTS statements.\n"
-            f"Previous rejected output:\n```sql\n{snippet}\n```\n"
+            "IMPORTANT — Your previous SQLite schema FAILED validation and was REJECTED.\n"
+            f"Validation error: {error}\n"
+            f"How to fix: {guidance}\n"
+            "Rules for your corrected reply:\n"
+            "- Return the FULL corrected SQLite 3 schema inside exactly one ```sql code block and nothing else.\n"
+            "- Do NOT use ANY CHECK(...) constraints, triggers, subqueries, PRAGMA, ATTACH, DETACH, or VACUUM.\n"
+            "- Double-check that every table and column referenced in CREATE INDEX and FOREIGN KEY exists in CREATE TABLE.\n\n"
+            f"Previous rejected SQL:\n```sql\n{snippet}\n```\n\n"
+            "Original task reference:\n"
+            f"{self.build_prompt(task)}"
         )
 
     def _build_result(self, task: Dict[str, Any], sql: str, filename: str, generation_mode: str,
@@ -335,11 +455,12 @@ CREATE INDEX IF NOT EXISTS idx_audit_log_user ON audit_log (user_id);
         if not _is_ollama_reachable(self.ollama_host, timeout=1.0):
             raise OllamaCallError(f"Ollama sunucusuna bağlanılamadı ({self.ollama_host}).",
                                   error_type="CONNECTION_REFUSED")
+        seed = 42 + max(0, getattr(self, "_current_attempt", 1) - 1)
         body = json.dumps({
             "model": self.model_name,
             "prompt": prompt,
             "stream": False,
-            "options": {"temperature": 0.1, "seed": 42, "num_predict": 1536}
+            "options": {"temperature": 0.1, "seed": seed, "num_predict": 1536}
         }).encode("utf-8")
         req = urllib.request.Request(f"{self.ollama_host}/api/generate", data=body,
                                      headers={"Content-Type": "application/json"})
