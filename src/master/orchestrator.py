@@ -70,6 +70,27 @@ def check_remote_database_output(category: str, agent: Any, raw_files: List[Any]
     return f"[{WorkerErrorCode.CONTRACT_VIOLATION.value}] {agent.name} veritabanı görevinde SQL şeması (.sql) üretmedi"
 
 
+def check_remote_backend_output(category: str, agent: Any, raw_files: List[Any]) -> Optional[str]:
+    """
+    S5 (1 Dec): same structure as the #63 FRONTEND .html guard and check_remote_database_output, for BACKEND tasks.
+    When a remote worker answers a BACKEND task without a FastAPI application (a .py file that contains
+    "FastAPI(" and whose name does not start with "test"), e.g. the task failed over to the remote testing
+    worker, which only wrote a test file, reject the result as CONTRACT_VIOLATION so it fails over or fails
+    honestly instead of being marked COMPLETED (book-club run: the task went to the testing worker, which wrote
+    a test file, and it was accepted).
+    """
+    if category != "BACKEND" or not raw_files or not getattr(agent, "endpoint_url", None):
+        return None
+    for f in raw_files:
+        if not isinstance(f, dict):
+            continue
+        path = str(f.get("filename") or f.get("path") or "").replace("\\", "/")
+        name = os.path.basename(path).lower()
+        if name.endswith(".py") and not name.startswith("test") and "FastAPI(" in str(f.get("content") or ""):
+            return None
+    return f"[{WorkerErrorCode.CONTRACT_VIOLATION.value}] {agent.name} arka uç görevinde FastAPI uygulaması (.py) üretmedi"
+
+
 def _now_iso() -> str:
     """UTC timestamp with milliseconds (S5-01 telemetry)."""
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
@@ -326,6 +347,11 @@ class MasterOrchestrator:
                         if db_output_err is not None:
                             is_successful = False
                             error_message = db_output_err
+                    if is_successful:
+                        be_output_err = check_remote_backend_output(category, agent, raw_files)
+                        if be_output_err is not None:
+                            is_successful = False
+                            error_message = be_output_err
                     if is_successful and workspace is not None:
                         try:
                             with self._workspace_lock:  # conflict detection keeps a per-run index

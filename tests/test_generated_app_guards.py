@@ -42,7 +42,8 @@ class Worker(BaseAgent):
         mode, filename = self.answers[min(self.calls, len(self.answers) - 1)]
         self.calls += 1
         self.status = AgentStatus.IDLE
-        artifacts = {"files": [{"filename": filename, "content": "x = 1"}], "generation_mode": mode}
+        content = "from fastapi import FastAPI\napp = FastAPI()\n" if filename.endswith(".py") else "x = 1"
+        artifacts = {"files": [{"filename": filename, "content": content}], "generation_mode": mode}
         if mode != "ollama":
             artifacts["fallback_reason"] = "MODEL_OUTPUT_ERROR"
         return TaskResult(task_id=task["task_id"], agent_id=self.agent_id, status="SUCCESS",
