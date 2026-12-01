@@ -23,6 +23,8 @@ from src.agents.frontend_agent import (
     check_fetch_against_contract,
     find_english_labels,
     find_fetch_calls,
+    list_endpoints,
+    missing_list_loads,
     ModelOutputError,
     OllamaCallError,
     extract_html_code,
@@ -326,7 +328,7 @@ class TestTagBalance(unittest.TestCase):
         result = FrontendAgent(use_ollama=True, llm_client=client).execute_task(FE_TASK)
         self.assertEqual(result.status, "FAILED")
         self.assertIn("uyumsuz etiket", result.error_message)
-        self.assertEqual(len(client.calls), 2)
+        self.assertEqual(len(client.calls), 3)  # first try + 2 corrections
 
 
 class TestAppNameAndTurkishPrompt(unittest.TestCase):
@@ -432,9 +434,54 @@ class TestFetchContractCheck(unittest.TestCase):
         client = sequence_reply(reply)
         result = FrontendAgent(use_ollama=True, llm_client=client).execute_task(CONTRACT_TASK)
         self.assertEqual(result.status, "FAILED")
-        self.assertEqual(len(client.calls), 2)
+        self.assertEqual(len(client.calls), 3)
         self.assertIn("PUT /api/v1/cart", result.error_message)
         self.assertEqual(result.output_artifacts, {})
+
+    def test_detail_call_outside_contract_gets_a_targeted_hint(self):
+        """Dec 1 (real model): after loading GET /products the page also asked for GET /products/{id}."""
+        detail = page_with(GOOD_BODY, script="fetch('/products'); fetch('/products/' + id);")
+        fixed = page_with(GOOD_BODY, script="fetch('/products');")
+        client = sequence_reply(detail, fixed)
+        result = FrontendAgent(use_ollama=True, llm_client=client).execute_task(CONTRACT_TASK)
+        self.assertEqual(result.status, "SUCCESS")
+        self.assertIn("GET /products/{} yok", client.calls[1])
+        self.assertIn("zaten yüklenen listedeki veriyi kullanın", client.calls[1])
+
+    def test_default_is_two_corrections(self):
+        self.assertEqual(FrontendAgent().max_validation_retries, 2)
+
+    def test_list_endpoints_are_the_parameterless_gets(self):
+        endpoints = [("GET", "/books"), ("GET", "/books/{book_id}"), ("POST", "/books"), ("GET", "/health"),
+                     ("GET", "/"), ("GET", "/orders"), ("GET", "/menu/:id")]
+        self.assertEqual(list_endpoints(endpoints), ["/books", "/orders"])
+        self.assertEqual(missing_list_loads("fetch('/orders');", endpoints), ["GET /books"])
+
+    def test_page_that_never_loads_the_main_list_is_asked_again(self):
+        """Dec 1 (real model): the book club page never called GET /books, so no book was shown."""
+        no_list = page_with(GOOD_BODY, script="fetch('/login', {method: 'POST'});")
+        with_list = page_with(GOOD_BODY, script="fetch('/login', {method: 'POST'}); fetch('/products');")
+        client = sequence_reply(no_list, with_list)
+        art = FrontendAgent(use_ollama=True, llm_client=client).execute_task(CONTRACT_TASK).output_artifacts
+        self.assertEqual(len(client.calls), 2)
+        self.assertIn("listeleri hiç yüklemiyor", client.calls[1])
+        self.assertIn("GET /products", client.calls[1])
+        self.assertIn("GET /products", art["fetch_calls"])
+        self.assertEqual(art["contract_warnings"], [])
+
+    def test_still_missing_list_is_kept_with_warning(self):
+        page = page_with(GOOD_BODY, script="fetch('/login', {method: 'POST'});")
+        client = sequence_reply(page)
+        result = FrontendAgent(use_ollama=True, llm_client=client).execute_task(CONTRACT_TASK)
+        self.assertEqual(result.status, "SUCCESS")
+        self.assertEqual(len(client.calls), 3)
+        self.assertEqual(result.output_artifacts["contract_warnings"],
+                         ["Sayfa şu listeleri yüklemiyor (veriler ekranda görünmez): GET /products"])
+
+    def test_prompt_names_the_lists_to_load(self):
+        prompt = FrontendAgent(use_ollama=True).build_prompt(CONTRACT_TASK)
+        self.assertIn("MUST LOAD", prompt)
+        self.assertIn("GET /products", prompt.split("MUST LOAD", 1)[1].split("\n", 1)[0])
 
     def test_unused_endpoints_stay_a_note(self):
         script = "fetch('/products'); fetch('/login', {method: 'POST'}); fetch('/orders', {method: 'POST'});"

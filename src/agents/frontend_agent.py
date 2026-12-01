@@ -422,12 +422,47 @@ def find_fetch_calls(code: str) -> List[Tuple[str, str]]:
     return calls
 
 
+def list_endpoints(endpoints: List[Tuple[str, str]]) -> List[str]:
+    """Paths of the contract's list reads: GET without a {param} (GET /books, GET /menu), not / or /health."""
+    return [p for m, p in endpoints
+            if m == "GET" and "{" not in p and ":" not in p and p.rstrip("/") not in ("", "/health")]
+
+
+def missing_list_loads(code: str, endpoints: List[Tuple[str, str]]) -> List[str]:
+    """
+    S5-03 (Dec 1): list endpoints the page never fetches. A book club page that never calls GET /books
+    (or a restaurant page that never calls GET /menu) shows nothing the app is about.
+    """
+    calls = find_fetch_calls(code)
+    return [f"GET {p}" for p in list_endpoints(endpoints)
+            if not any(m == "GET" and path_matches(p, c) for m, c in calls)]
+
+
+def _off_contract_hints(off: List[str], endpoints: List[Tuple[str, str]]) -> str:
+    """
+    Targeted advice for the retry prompt. Dec 1 (real model): after loading GET /books the page also asked
+    for GET /books/{id}, which the contract does not have, and repeated it on the retry.
+    """
+    hints = []
+    for label in off:
+        method, _, path = label.partition(" ")
+        for base in list_endpoints(endpoints):
+            if method == "GET" and path.startswith(base.rstrip("/") + "/"):
+                hints.append(f"{label} yok: tek bir kaydın ayrıntısı için yeni istek atmayın, GET {base} ile "
+                             "zaten yüklenen listedeki veriyi kullanın.")
+                break
+    return (" ".join(hints) + " ") if hints else ""
+
+
 def check_fetch_against_contract(code: str, endpoints: List[Tuple[str, str]]) -> Dict[str, Any]:
     """Warnings, never a failure: fetch calls outside the contract and contract endpoints the page never calls."""
     calls = find_fetch_calls(code)
     warnings = [f"Sözleşmede olmayan çağrı: {label}" for label in off_contract(calls, endpoints)]
     if not calls:
         warnings.append("Sayfa sözleşmedeki hiçbir uç noktayı fetch ile çağırmıyor.")
+    missing = missing_list_loads(code, endpoints)
+    if missing and calls:
+        warnings.append("Sayfa şu listeleri yüklemiyor (veriler ekranda görünmez): " + ", ".join(missing))
     unused = [f"{m} {p}" for m, p in endpoints
               if not any(cm == m and path_matches(p, cp) for cm, cp in calls)]
     return {"fetch_calls": sorted({f"{m} {p}" for m, p in calls}), "contract_warnings": warnings,
@@ -461,7 +496,9 @@ class FrontendAgent(BaseAgent):
         self.fallback_enabled = _env_flag("FALLBACK_ENABLED", True) if fallback_enabled is None else fallback_enabled
         self.num_predict = num_predict or _env_int("FRONTEND_NUM_PREDICT", DEFAULT_NUM_PREDICT, minimum=256)
         self.num_ctx = num_ctx or _env_int("FRONTEND_NUM_CTX", DEFAULT_NUM_CTX, minimum=1024)
-        self.max_validation_retries = _env_int("FRONTEND_VALIDATION_RETRIES", 1, minimum=0)
+        # Dec 1: 2 retries (3 attempts) - the page must pass tags, app name, contract and list checks,
+        # and the 3b model sometimes needs a second correction.
+        self.max_validation_retries = _env_int("FRONTEND_VALIDATION_RETRIES", 2, minimum=0)
         # Injectable for tests; defaults to a real HTTP call to Ollama
         self.llm_client = llm_client or self._call_ollama
 
@@ -508,8 +545,18 @@ class FrontendAgent(BaseAgent):
                         raise ModelOutputError(
                             "Sayfa sözleşmede olmayan uç noktaları çağırıyor: " + ", ".join(off)
                             + ". Yalnızca şunları kullanın: " + ", ".join(f"{m} {p}" for m, p in endpoints)
-                            + ". Sözleşmede karşılığı olmayan özellikleri (ör. sepet) sunucuya göndermeyin; "
+                            + ". " + _off_contract_hints(off, endpoints)
+                            + "Sözleşmede karşılığı olmayan özellikleri (ör. sepet) sunucuya göndermeyin; "
                               "gerekiyorsa yalnızca JavaScript'te tutun.")
+                # S5-03 (Dec 1, real model): book club pages never called GET /books, so no book ever
+                # appeared. Missing list loads are asked for once more; if still missing, the page is
+                # kept with a warning (check_fetch_against_contract) instead of failing the task.
+                missing = missing_list_loads(code, endpoints) if endpoints else []
+                if missing and find_fetch_calls(code) and attempt < total_attempts:
+                    raise ModelOutputError(
+                        "Sayfa şu listeleri hiç yüklemiyor, bu yüzden uygulamanın asıl verisi ekranda görünmüyor: "
+                        + ", ".join(missing) + ". Her birini sayfa açılınca (giriş gerekiyorsa girişten hemen "
+                        "sonra) fetch ile yükleyip div.grid içinde div.card olarak gösterin.")
                 # S5-03 (Nov 27 app test): the 3b model left "// JavaScript code will be added here".
                 # A page that calls no endpoint is asked for once more; if it is still empty it is
                 # kept with a warning (check_fetch_against_contract) instead of failing the task.
@@ -622,7 +669,12 @@ class FrontendAgent(BaseAgent):
             "(replace {param} with the real id):\n"
             f"{listed}\n"
             "Do not invent other paths (/cart, /checkout, /api/v1/...) or methods. A page that calls any "
-            "other endpoint is rejected.\n\n"
+            "other endpoint is rejected.\n"
+            + ("MUST LOAD - fetch each of these lists when the page opens (or right after login) and show "
+               "them as cards; this is the app's main data: "
+               + ", ".join(f"GET {p}" for p in list_endpoints(endpoints)) + "\n"
+               if list_endpoints(endpoints) else "")
+            + "\n"
         )
 
     def build_retry_prompt(self, task: Dict[str, Any], previous_output: str, error: str) -> str:
