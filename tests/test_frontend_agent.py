@@ -334,10 +334,39 @@ class TestAppNameAndTurkishPrompt(unittest.TestCase):
 
     def test_prompt_asks_for_app_name_turkish_sections_and_css_classes(self):
         prompt = FrontendAgent(use_ollama=True).build_prompt(CONTRACT_TASK)
-        for expected in ("lang=\"tr\"", "Frontend Interface", "Giriş Yap", "Siparişlerim", "div.grid",
-                         "div.tabs", "Do NOT write a <style>", "Kafe sipariş uygulaması", "POST /orders"):
+        for expected in ("lang=\"tr\"", "Frontend Interface", "Giriş Yap", "div.grid", "div.tabs",
+                         "Do NOT write a <style>", "Kafe sipariş uygulaması", "POST /orders",
+                         "ONLY for what the contract has", "no /cart or /checkout", "is rejected"):
             self.assertIn(expected, prompt)
         self.assertNotIn("Put all CSS in one <style> block", prompt)
+        # Nov 30: the example names were copied by the 3b model ('Kütüphane' for a book club)
+        self.assertNotIn("\"Kütüphane\"", prompt)
+        self.assertNotIn("\"Kafe Sipariş\"", prompt)
+
+    def test_title_must_use_the_requirements_words(self):
+        """Nov 30: the book club page was titled 'Kütüphane'."""
+        club = dict(FE_TASK, context_artifacts={"requirement": "Bir kitap kulübü uygulaması istiyorum: üyeler "
+                                                               "kitap önerip okuma listesine ekleyebilsin."})
+        for title in ("Kütüphane", "Kütüphane Uygulaması", "Online Sistem"):
+            with self.subTest(title=title), self.assertRaises(ModelOutputError) as ctx:
+                check_app_title(page_with(GOOD_BODY, title=title), club)
+            self.assertIn("gereksinimdeki uygulamayı anlatmıyor", str(ctx.exception))
+        for title in ("Kitap Kulübü", "KİTAP KULÜBÜ", "Kitap Kulübü Uygulaması", "Okuma Listesi"):
+            with self.subTest(title=title):
+                self.assertEqual(check_app_title(page_with(GOOD_BODY, title=title), club), title)
+
+    def test_title_word_check_is_skipped_without_requirement(self):
+        self.assertEqual(check_app_title(page_with(GOOD_BODY, title="Notlar"), FE_TASK), "Notlar")
+
+    def test_wrong_app_name_triggers_retry(self):
+        club = dict(CONTRACT_TASK, context_artifacts=dict(CONTRACT_TASK["context_artifacts"],
+                                                          requirement="Kitap kulübü uygulaması"))
+        wrong = page_with(GOOD_BODY, title="Kütüphane", script="fetch('/products');")
+        right = page_with(GOOD_BODY, title="Kitap Kulübü", script="fetch('/products');")
+        client = sequence_reply(wrong, right)
+        art = FrontendAgent(use_ollama=True, llm_client=client).execute_task(club).output_artifacts
+        self.assertEqual(art["app_title"], "Kitap Kulübü")
+        self.assertIn("gereksinimdeki uygulamayı anlatmıyor", client.calls[1])
 
     def test_generic_title_is_rejected(self):
         for title in ("Frontend Interface", "Frontend UI", "Web App", ""):
@@ -363,7 +392,7 @@ class TestAppNameAndTurkishPrompt(unittest.TestCase):
 
 
 class TestFetchContractCheck(unittest.TestCase):
-    """S5-03: frontend version of the Testing agent's contract check (warnings only)."""
+    """S5-03: frontend version of the Testing agent's contract check (Nov 30: off-contract calls are rejected)."""
 
     SCRIPT = """
     const API = '';
@@ -381,15 +410,39 @@ class TestFetchContractCheck(unittest.TestCase):
         self.assertEqual(calls, [("GET", "/products"), ("POST", "/orders"), ("GET", "/orders/{}"),
                                  ("POST", "/login"), ("PUT", "/api/v1/cart")])
 
-    def test_off_contract_and_unused_endpoints_are_warnings(self):
-        reply = page_with(GOOD_BODY, script=self.SCRIPT)
-        result = FrontendAgent(use_ollama=True, llm_client=fixed_reply(reply)).execute_task(CONTRACT_TASK)
+    def test_off_contract_call_is_rejected_and_asked_again(self):
+        """Nov 30 (book club): /cart and /checkout are not in the contract -> rejected, model asked again."""
+        off = page_with(GOOD_BODY, script="fetch('/cart', {method: 'POST'}); fetch('/checkout', {method: 'POST'});"
+                                          "fetch('/products');")
+        fixed = page_with(GOOD_BODY, script="fetch('/products'); fetch('/orders', {method: 'POST'});")
+        client = sequence_reply(off, fixed)
+        result = FrontendAgent(use_ollama=True, llm_client=client).execute_task(CONTRACT_TASK)
         self.assertEqual(result.status, "SUCCESS")
+        self.assertEqual(len(client.calls), 2)
+        retry_prompt = client.calls[1]
+        self.assertIn("sözleşmede olmayan uç noktaları çağırıyor: POST /cart, POST /checkout", retry_prompt)
+        self.assertIn("GET /products", retry_prompt)
         art = result.output_artifacts
+        self.assertEqual(art["validation_retries"], 1)
+        self.assertEqual(art["fetch_calls"], ["GET /products", "POST /orders"])
+        self.assertEqual(art["contract_warnings"], [])
+
+    def test_still_off_contract_after_retry_fails_the_task(self):
+        reply = page_with(GOOD_BODY, script=self.SCRIPT)
+        client = sequence_reply(reply)
+        result = FrontendAgent(use_ollama=True, llm_client=client).execute_task(CONTRACT_TASK)
+        self.assertEqual(result.status, "FAILED")
+        self.assertEqual(len(client.calls), 2)
+        self.assertIn("PUT /api/v1/cart", result.error_message)
+        self.assertEqual(result.output_artifacts, {})
+
+    def test_unused_endpoints_stay_a_note(self):
+        script = "fetch('/products'); fetch('/login', {method: 'POST'}); fetch('/orders', {method: 'POST'});"
+        art = FrontendAgent(use_ollama=True, llm_client=fixed_reply(page_with(GOOD_BODY, script=script))
+                            ).execute_task(CONTRACT_TASK).output_artifacts
         self.assertTrue(art["contract_checked"])
-        self.assertEqual(art["contract_warnings"], ["Sözleşmede olmayan çağrı: PUT /api/v1/cart"])
-        self.assertEqual(art["unused_endpoints"], ["POST /register"])
-        self.assertTrue(any("[UYARI]" in line and "/api/v1/cart" in line for line in result.logs))
+        self.assertEqual(art["unused_endpoints"], ["POST /register", "GET /orders/{order_id}"])
+        self.assertEqual(art["contract_warnings"], [])
 
     def test_placeholder_script_is_asked_again_once(self):
         empty = page_with(GOOD_BODY, script="// JavaScript code will be added here")
