@@ -30,6 +30,10 @@ from src.contracts import (
     ArtifactManifest,
     ManifestReportContract,
 )
+from src.agents.integration_checks import (
+    check_cross_file_consistency,
+    count_html_angle_brackets,
+)
 
 
 class IntegrationAgent(BaseAgent if isinstance(BaseAgent, type) else object):
@@ -175,12 +179,39 @@ class IntegrationAgent(BaseAgent if isinstance(BaseAgent, type) else object):
             catalog_status=status,
         )
 
+    def warm_up(self, timeout: Optional[float] = None) -> bool:
+        """
+        S5: Demo/prova öncesi modeli belleğe yükler (boş prompt + keep_alive). Soğuk başlangıç
+        ~6 sn, sıcak ~1,5 sn olduğundan ilk gerçek istek timeout riskini azaltır.
+        Hata verse bile asla istisna fırlatmaz; yüklenebildiyse True döner.
+        """
+        try:
+            response = requests.post(
+                self.ollama_generate_url,
+                json={
+                    "model": self.model_name,
+                    "prompt": "",
+                    "stream": False,
+                    "keep_alive": self.ollama_keep_alive,
+                },
+                timeout=timeout if timeout is not None else min(self.ollama_timeout, 120.0),
+            )
+            return response.status_code == 200
+        except Exception:
+            return False
+
     def _is_safe_path(self, file_path: str) -> bool:
         """Dosya yolunun çalışma alanı (workspace) dışına çıkıp çıkmadığını kontrol eder."""
         if ".." in file_path.replace("\\", "/").split("/"):
             return False
         abs_target = os.path.abspath(os.path.join(self.workspace_root, file_path))
         return abs_target.startswith(self.workspace_root)
+
+    @staticmethod
+    def _html_brackets_unbalanced(text_content: str) -> bool:
+        """S5: '=>' '->' '<=' '>=' ile <script>/<style> içeriği sayıma katılmaz (ok fonksiyonu yanlış uyarısı düzeltmesi)."""
+        lt, gt = count_html_angle_brackets(text_content)
+        return lt != gt
 
     def _check_ui_syntax(self, file_path: str, text_content: str) -> List[IntegrationFinding]:
         """
@@ -200,7 +231,7 @@ class IntegrationAgent(BaseAgent if isinstance(BaseAgent, type) else object):
                         actionable_suggestion=f"'{file_path}' dosyasına geçerli HTML yapısı (<html>, <body> vb.) ekleyin.",
                     )
                 )
-            elif text_content.count("<") != text_content.count(">"):
+            elif self._html_brackets_unbalanced(text_content):
                 ui_findings.append(
                     IntegrationFinding(
                         file_path=file_path,
@@ -498,6 +529,10 @@ class IntegrationAgent(BaseAgent if isinstance(BaseAgent, type) else object):
             # UI (HTML / CSS / JS) Sözdizimi Denetimi
             elif lower_path.endswith((".html", ".htm", ".css", ".js", ".jsx", ".tsx")):
                 findings.extend(self._check_ui_syntax(file_path, text_content))
+
+        # 3b. S5: Dosyalar arası tutarlılık (yerel import, arayüz↔backend rotası, SQL tablo/sütun).
+        # Kural tabanlıdır; model bu tutarsızlıkları yakalayamadığı için modelden bağımsız çalışır.
+        findings.extend(check_cross_file_consistency(valid_files_for_llm))
 
         # 4. S4-05: Yerel Ollama Modeli (phi4-mini:3.8b) ile Kod İncelemesi
         should_call_llm = use_llm if use_llm is not None else bool(self.use_llm)

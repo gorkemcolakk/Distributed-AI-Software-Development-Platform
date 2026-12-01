@@ -189,11 +189,11 @@ python -m src.api.worker_server --agent integration --port 8005
 
 On the Master node, configure the worker URLs (e.g., Tailscale `100.x.y.z` IPs) in `.env`:
 ```env
-BACKEND_AGENT_URL=[http://100.](http://100.)x.y.1:8001
-DATABASE_AGENT_URL=[http://100.](http://100.)x.y.2:8002
-FRONTEND_AGENT_URL=[http://100.](http://100.)x.y.3:8003
-TESTING_AGENT_URL=[http://100.](http://100.)x.y.4:8004
-INTEGRATION_AGENT_URL=[http://100.](http://100.)x.y.5:8005
+BACKEND_AGENT_URL=http://100.x.y.1:8001
+DATABASE_AGENT_URL=http://100.x.y.2:8002
+FRONTEND_AGENT_URL=http://100.x.y.3:8003
+TESTING_AGENT_URL=http://100.x.y.4:8004
+INTEGRATION_AGENT_URL=http://100.x.y.5:8005
 ```
 Any worker URL left blank runs locally in-process automatically. `GET /health` is public; `POST /task` requires `Authorization: Bearer <token>`.
 
