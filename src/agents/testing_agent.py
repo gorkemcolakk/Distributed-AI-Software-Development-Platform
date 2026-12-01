@@ -18,6 +18,9 @@ S5-06 (Berat İnan):
   backend's Pydantic models when its code is in the context) and says 422 is expected only for a body
   that leaves out a required field. Status-code assertions that contradict the body actually sent
   (422 for a complete body, 200 for a body missing a field) are rejected like off-contract calls.
+- (İrem's proposal, book club run) Output follows task['category']: a BACKEND task failed over to this
+  agent gets a FastAPI backend (FRONTEND a page, DATABASE a SQL schema) written with that specialist's
+  prompt and validation on this agent's model, instead of a test file. TESTING tasks are unchanged.
 """
 
 import ast
@@ -400,6 +403,28 @@ def find_wrong_status_expectations(code: str, schemas: Dict[Tuple[str, str], Dic
     return problems
 
 
+# Categories this agent does not write tests for but delivers with the specialist's prompt (S5-06)
+DELEGATED_CATEGORIES = ("BACKEND", "FRONTEND", "DATABASE")
+
+
+def task_category(task: Dict[str, Any]) -> str:
+    """'BACKEND' for 'BACKEND', 'backend' or TaskCategory.BACKEND; '' when the task has none."""
+    category = task.get("category")
+    return str(getattr(category, "value", category) or "").strip().upper()
+
+
+def _specialist_class(category: str):
+    # Imported here: the specialist modules are only needed when a task is failed over to this agent
+    if category == "BACKEND":
+        from src.agents.backend_agent import BackendAgent
+        return BackendAgent
+    if category == "FRONTEND":
+        from src.agents.frontend_agent import FrontendAgent
+        return FrontendAgent
+    from src.agents.database_agent import DatabaseAgent
+    return DatabaseAgent
+
+
 def _safe_slug(value: str) -> str:
     slug = re.sub(r"[^a-zA-Z0-9_]+", "_", value or "").strip("_").lower()
     return slug or "generated"
@@ -432,8 +457,12 @@ class TestingAgent(BaseAgent):
             self.max_validation_retries = 1
         # Injectable for tests; defaults to a real HTTP call to Ollama
         self.llm_client = llm_client or self._call_ollama
+        self._injected_llm_client = llm_client
 
     def _process(self, task: Dict[str, Any], logs: List[str]) -> Dict[str, Any]:
+        category = task_category(task)
+        if category in DELEGATED_CATEGORIES:
+            return self._process_as_specialist(category, task, logs)
         filename = self._target_filename(task)
         if self.output_dir:
             # Fail before spending model time if the payload asks for an unsafe path
@@ -502,6 +531,33 @@ class TestingAgent(BaseAgent):
             "written_path": written_path,
             "status": "TEST_SUITE_GENERATED"
         }
+
+    def _process_as_specialist(self, category: str, task: Dict[str, Any], logs: List[str]) -> Dict[str, Any]:
+        """
+        S5-06 (İrem's proposal, book club run): a BACKEND / FRONTEND / DATABASE task that was failed over to
+        this agent gets that category's deliverable, not a test file. The specialist agent's prompt and
+        validation run on this agent's model (and its injected client in tests); the files carry
+        delegated_from so the run report shows who really wrote them.
+        """
+        specialist_cls = _specialist_class(category)
+        specialist = specialist_cls(
+            name=self.name,
+            model_name=self.model_name,
+            use_ollama=self.use_ollama,
+            ollama_host=self.ollama_host,
+            timeout=self.timeout,
+            fallback_enabled=self.fallback_enabled,
+            # an injected client (tests, benchmark) is reused; otherwise the specialist calls Ollama itself
+            # with its own limits (a backend needs more output tokens than a test file)
+            llm_client=self._injected_llm_client,
+            **({"output_dir": ""} if category == "BACKEND" else {}),
+        )
+        logs.append(f"[{self.name}] '{task.get('task_id')}' bir {category} görevi: test yerine "
+                    f"{specialist_cls.__name__} istemiyle {category.lower()} çıktısı üretiliyor ({self.model_name}).")
+        result = specialist._process(task, logs)
+        result["delegated_from"] = "TestingAgent"
+        result["task_category"] = category
+        return result
 
     def build_prompt(self, task: Dict[str, Any]) -> str:
         context = task.get("context_artifacts") or {}
