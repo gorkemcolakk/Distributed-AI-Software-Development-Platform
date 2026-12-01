@@ -297,8 +297,30 @@ GENERIC_TITLES = frozenset({
 })
 
 
+# Words that do not name an application (they appear in almost every requirement / title)
+_NAME_FILLER_STEMS = frozenset({
+    "uygu", "sist", "plat", "yöne", "sayf", "aray", "port", "pane", "proj", "web", "app", "onli", "isti",
+    "için", "bir", "olan", "olsu", "yapı", "kull", "the", "and", "with", "syst", "mana", "appl", "page",
+})
+_WORD = re.compile(r"[a-zçğıöşüâîû]+")
+
+
+def _tr_lower(text: str) -> str:
+    return str(text or "").replace("I", "ı").replace("İ", "i").lower()
+
+
+def _name_stems(text: str) -> set:
+    """First 4 letters of each meaningful word ('Kulübü' and 'kulübü' -> 'kulü'), without filler words."""
+    stems = {w[:4] for w in _WORD.findall(_tr_lower(text)) if len(w) >= 3}
+    return stems - _NAME_FILLER_STEMS
+
+
 def check_app_title(code: str, task: Dict[str, Any]) -> str:
-    """<title> (and <h1>, if any) must name the application, not 'Frontend Interface' or the task. Returns it."""
+    """
+    <title> (and <h1>, if any) must name the application: not 'Frontend Interface' or the task title, and
+    (S5-03, Nov 30) built from the requirement's own words - a book club page titled 'Kütüphane' is rejected.
+    Returns the title.
+    """
     inspector = inspect_html(code)
     task_title = " ".join(str(task.get("title") or "").split()).lower()
     for label, text in (("<title>", inspector.title_text), ("<h1>", inspector.h1_text)):
@@ -308,6 +330,15 @@ def check_app_title(code: str, task: Dict[str, Any]) -> str:
         if norm in GENERIC_TITLES or (task_title and norm == task_title) or "frontend" in norm:
             raise ModelOutputError(f"Sayfa başlığı uygulamanın adı değil ({label}: '{text or '(boş)'}'). "
                                    "Gereksinimden kısa bir Türkçe uygulama adı kullanılmalı.")
+
+    context = task.get("context_artifacts") or {}
+    source = " ".join(str(context.get(k) or "") for k in ("requirement", "project_title"))
+    source_stems = _name_stems(source)
+    if source_stems and not (_name_stems(inspector.title_text) & source_stems):
+        raise ModelOutputError(
+            f"Sayfa başlığı ('{inspector.title_text}') gereksinimdeki uygulamayı anlatmıyor; gereksinimde geçen "
+            "kelimeler başlıkta yok. Başlık, gereksinimin uygulamaya verdiği adla aynı kelimelerden oluşmalı "
+            "(daha genel ya da farklı bir kelime kullanmayın).")
     return inspector.title_text
 
 
@@ -391,12 +422,47 @@ def find_fetch_calls(code: str) -> List[Tuple[str, str]]:
     return calls
 
 
+def list_endpoints(endpoints: List[Tuple[str, str]]) -> List[str]:
+    """Paths of the contract's list reads: GET without a {param} (GET /books, GET /menu), not / or /health."""
+    return [p for m, p in endpoints
+            if m == "GET" and "{" not in p and ":" not in p and p.rstrip("/") not in ("", "/health")]
+
+
+def missing_list_loads(code: str, endpoints: List[Tuple[str, str]]) -> List[str]:
+    """
+    S5-03 (Dec 1): list endpoints the page never fetches. A book club page that never calls GET /books
+    (or a restaurant page that never calls GET /menu) shows nothing the app is about.
+    """
+    calls = find_fetch_calls(code)
+    return [f"GET {p}" for p in list_endpoints(endpoints)
+            if not any(m == "GET" and path_matches(p, c) for m, c in calls)]
+
+
+def _off_contract_hints(off: List[str], endpoints: List[Tuple[str, str]]) -> str:
+    """
+    Targeted advice for the retry prompt. Dec 1 (real model): after loading GET /books the page also asked
+    for GET /books/{id}, which the contract does not have, and repeated it on the retry.
+    """
+    hints = []
+    for label in off:
+        method, _, path = label.partition(" ")
+        for base in list_endpoints(endpoints):
+            if method == "GET" and path.startswith(base.rstrip("/") + "/"):
+                hints.append(f"{label} yok: tek bir kaydın ayrıntısı için yeni istek atmayın, GET {base} ile "
+                             "zaten yüklenen listedeki veriyi kullanın.")
+                break
+    return (" ".join(hints) + " ") if hints else ""
+
+
 def check_fetch_against_contract(code: str, endpoints: List[Tuple[str, str]]) -> Dict[str, Any]:
     """Warnings, never a failure: fetch calls outside the contract and contract endpoints the page never calls."""
     calls = find_fetch_calls(code)
     warnings = [f"Sözleşmede olmayan çağrı: {label}" for label in off_contract(calls, endpoints)]
     if not calls:
         warnings.append("Sayfa sözleşmedeki hiçbir uç noktayı fetch ile çağırmıyor.")
+    missing = missing_list_loads(code, endpoints)
+    if missing and calls:
+        warnings.append("Sayfa şu listeleri yüklemiyor (veriler ekranda görünmez): " + ", ".join(missing))
     unused = [f"{m} {p}" for m, p in endpoints
               if not any(cm == m and path_matches(p, cp) for cm, cp in calls)]
     return {"fetch_calls": sorted({f"{m} {p}" for m, p in calls}), "contract_warnings": warnings,
@@ -430,7 +496,9 @@ class FrontendAgent(BaseAgent):
         self.fallback_enabled = _env_flag("FALLBACK_ENABLED", True) if fallback_enabled is None else fallback_enabled
         self.num_predict = num_predict or _env_int("FRONTEND_NUM_PREDICT", DEFAULT_NUM_PREDICT, minimum=256)
         self.num_ctx = num_ctx or _env_int("FRONTEND_NUM_CTX", DEFAULT_NUM_CTX, minimum=1024)
-        self.max_validation_retries = _env_int("FRONTEND_VALIDATION_RETRIES", 1, minimum=0)
+        # Dec 1: 2 retries (3 attempts) - the page must pass tags, app name, contract and list checks,
+        # and the 3b model sometimes needs a second correction.
+        self.max_validation_retries = _env_int("FRONTEND_VALIDATION_RETRIES", 2, minimum=0)
         # Injectable for tests; defaults to a real HTTP call to Ollama
         self.llm_client = llm_client or self._call_ollama
 
@@ -468,6 +536,27 @@ class FrontendAgent(BaseAgent):
                 code = extract_html_code(raw)
                 element_count, components = validate_ui_code(code)
                 app_title = check_app_title(code, task)
+                # S5-03 (Nov 30 test, book club): the page called /cart, /checkout and /orders, which the
+                # contract does not have. A call outside the contract is a rejection, not a warning: the
+                # model is asked again, and if the page still calls them the task fails.
+                if endpoints:
+                    off = off_contract(find_fetch_calls(code), endpoints)
+                    if off:
+                        raise ModelOutputError(
+                            "Sayfa sözleşmede olmayan uç noktaları çağırıyor: " + ", ".join(off)
+                            + ". Yalnızca şunları kullanın: " + ", ".join(f"{m} {p}" for m, p in endpoints)
+                            + ". " + _off_contract_hints(off, endpoints)
+                            + "Sözleşmede karşılığı olmayan özellikleri (ör. sepet) sunucuya göndermeyin; "
+                              "gerekiyorsa yalnızca JavaScript'te tutun.")
+                # S5-03 (Dec 1, real model): book club pages never called GET /books, so no book ever
+                # appeared. Missing list loads are asked for once more; if still missing, the page is
+                # kept with a warning (check_fetch_against_contract) instead of failing the task.
+                missing = missing_list_loads(code, endpoints) if endpoints else []
+                if missing and find_fetch_calls(code) and attempt < total_attempts:
+                    raise ModelOutputError(
+                        "Sayfa şu listeleri hiç yüklemiyor, bu yüzden uygulamanın asıl verisi ekranda görünmüyor: "
+                        + ", ".join(missing) + ". Her birini sayfa açılınca (giriş gerekiyorsa girişten hemen "
+                        "sonra) fetch ile yükleyip div.grid içinde div.card olarak gösterin.")
                 # S5-03 (Nov 27 app test): the 3b model left "// JavaScript code will be added here".
                 # A page that calls no endpoint is asked for once more; if it is still empty it is
                 # kept with a warning (check_fetch_against_contract) instead of failing the task.
@@ -488,7 +577,8 @@ class FrontendAgent(BaseAgent):
                     f"{element_count} UI elements ({', '.join(components) or 'no component tags'}), "
                     f"app name '{app_title}'.")
 
-        # Warnings only: the page is still usable, the reviewer sees them on the task card
+        # Warnings only (no fetch at all after the retry, unused endpoints, English labels); off-contract
+        # calls never get here because they are rejected above.
         english = find_english_labels(code)
         if english:
             logs.append(f"[{self.name}] [UYARI] İngilizce etiketler: {', '.join(english)}")
@@ -532,28 +622,33 @@ class FrontendAgent(BaseAgent):
             "- Full HTML document: <!DOCTYPE html>, <html lang=\"tr\">, <head> with <meta charset=\"utf-8\">, "
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"> and <title>, then <body>, "
             "ending with </body></html>. Close every tag you open.\n"
-            "- APP NAME: pick a short Turkish name for the application from the requirement (for example "
-            "\"Kafe Sipariş\" or \"Kütüphane\"). Use it in <title> and in the <h1> of the header. Never use "
-            "\"Frontend Interface\", \"Frontend UI\", \"Web App\" or the task title.\n"
+            "- APP NAME: the application's own name, made from the words the requirement uses for the app "
+            "(2-4 words, Turkish, title case). Do not replace it with a different or more general word: if the "
+            "requirement asks for a book club, the name contains 'Kitap Kulübü', not 'Kütüphane'. Use it in "
+            "<title> and in the <h1> of the header. Never use \"Frontend Interface\", \"Frontend UI\", "
+            "\"Web App\" or the task title.\n"
             "- LANGUAGE: every visible text (headings, labels, buttons, placeholders, messages) is Turkish, "
-            "e.g. Giriş Yap, Kayıt Ol, Sepete Ekle, Sepet, Siparişi Ver, Siparişlerim, Çıkış.\n"
+            "e.g. Giriş Yap, Kayıt Ol, Ekle, Kaydet, Sil, Çıkış.\n"
             "- STYLE: the page already gets a ready stylesheet. Do NOT write a <style> block, style=\"...\" "
             "attributes, CDN links or CSS frameworks. Use ONLY these classes:\n"
             f"  {CSS_CLASS_GUIDE}.\n"
             "- LAYOUT: <header class=\"app-header\"> with <h1> and <nav>; <main class=\"container\"> with one "
-            "<section class=\"section\"> (and an <h2>) per feature:\n"
-            "  * if the API has /register or /login: one section with div.tabs (two button.tab: Giriş Yap / "
+            "<section class=\"section\"> (and a Turkish <h2>) per resource of the API contract - build sections "
+            "ONLY for what the contract has, never for features it does not have:\n"
+            "  * if the contract has /register or /login: one section with div.tabs (two button.tab: Giriş Yap / "
             "Kayıt Ol) switching between two form.form; hide the inactive form with .hidden;\n"
-            "  * every list the API returns (products, books, items...): a div.grid filled with div.card "
-            "elements built from the API data (name in h3, details in p.muted, price in span.price, an action "
-            "button.btn-primary);\n"
-            "  * if the app has orders or a basket: a 'Sepet' section (ul.list of chosen items, div.total, "
-            "a 'Siparişi Ver' button) and a 'Siparişlerim' section listing the user's orders;\n"
+            "  * every GET that returns a list: a div.grid filled with div.card elements built from the API "
+            "data (main field in h3, other fields in p.muted, an action button.btn-primary if the contract has "
+            "a matching POST/PUT/DELETE);\n"
+            "  * every POST that creates something: a form.form with the contract's request fields;\n"
+            "  * a basket ('Sepet', ul.list + div.total) only if the contract has an orders endpoint; keep the "
+            "basket in a JavaScript array and send it with that orders endpoint - there is no /cart or "
+            "/checkout unless the contract lists it;\n"
             "  * show the result of every action in a div.alert-success or div.alert-error.\n"
             "- JS: one <script> at the end of <body>. Load and send data only with fetch on relative paths "
             "(fetch('/items')), never hard-coded sample data. After login keep the token in localStorage and "
             "send it as the header Authorization: 'Bearer ' + token. Write the complete working code (tab "
-            "switching, form submit handlers, rendering cards, cart and orders) - never a placeholder comment "
+            "switching, form submit handlers, rendering cards) - never a placeholder comment "
             "like '// JavaScript code will be added here'.\n"
             "- Keep it compact (about 200 lines), no comments.\n\n"
             f"{self._contract_rules(task)}"
@@ -573,7 +668,13 @@ class FrontendAgent(BaseAgent):
             "API CONTRACT - fetch may call ONLY these endpoints, with exactly this method and path "
             "(replace {param} with the real id):\n"
             f"{listed}\n"
-            "Do not invent other paths, prefixes (/api/v1/...) or methods.\n\n"
+            "Do not invent other paths (/cart, /checkout, /api/v1/...) or methods. A page that calls any "
+            "other endpoint is rejected.\n"
+            + ("MUST LOAD - fetch each of these lists when the page opens (or right after login) and show "
+               "them as cards; this is the app's main data: "
+               + ", ".join(f"GET {p}" for p in list_endpoints(endpoints)) + "\n"
+               if list_endpoints(endpoints) else "")
+            + "\n"
         )
 
     def build_retry_prompt(self, task: Dict[str, Any], previous_output: str, error: str) -> str:
