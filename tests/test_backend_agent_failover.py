@@ -5,6 +5,7 @@ S5 (İrem Yılmaz, #74): BackendAgent with the Master skeleton and category-awar
 - Forbidden libraries are caught when they are imported or used, not when a comment names them.
 - A DATABASE / FRONTEND / TESTING task handed to the backend worker produces .sql / .html / test_*.py.
 - The skeleton prompt does not ask for a separate tokens table (the skeleton keeps the token on users).
+- Backend prompts (both skeleton and standalone) forbid hardcoded dates and require dynamic date expressions.
 Fake model client only; no Ollama, no network.
 """
 
@@ -71,6 +72,21 @@ class TestBackendAgentFailover(unittest.TestCase):
             {"task_id": "t", "category": "BACKEND", "description": "BACKEND SKELETON\n" + skeleton})
         self.assertIn("Do NOT add a separate tokens table", prompt)
         self.assertIn("`insert`, `query` and `current_user`", prompt)
+    
+    def test_prompts_forbid_hardcoded_dates_and_require_dynamic_dates(self):
+        skeleton = scaffold.backend_skeleton(CONTRACT)
+        agent = BackendAgent(use_ollama=False)
+        skeleton_prompt = agent._build_prompt(
+            {"task_id": "t-skel", "category": "BACKEND", "description": "BACKEND SKELETON\n" + skeleton}
+        )
+        standalone_prompt = agent._build_prompt(
+            {"task_id": "t-full", "category": "BACKEND", "description": "Manage pet adoption dates"}
+        )
+        for prompt in (skeleton_prompt, standalone_prompt):
+            self.assertIn("DYNAMIC DATES", prompt)
+            self.assertIn("datetime", prompt)
+            self.assertIn("timedelta", prompt)
+            self.assertIn("CURRENT_TIMESTAMP", prompt)
 
 
 if __name__ == "__main__":
