@@ -321,10 +321,11 @@ class BackendAgent(BaseAgent):
                 f"Requirements & Skeleton:\n{description}\n\n"
                 f"Architecture Context:\n{context_text}\n\n"
                 "STRICT SKELETON RULES (MUST FOLLOW EVERY RULE):\n"
-                "1. KEEP THE MASTER'S SKELETON INTACT: Do NOT remove, rewrite, or alter the existing imports, `CORSMiddleware`, `sqlite3` database setup, tables (`users` with its `token` column, and the domain tables), `/register`, `/login`, `current_user`, `insert`, `query`, or `GET /` plumbing. Do NOT add a separate tokens table.\n"
-                "2. FILL ONLY THE STUBS: Replace ONLY the `raise HTTPException(501, ...)` endpoint stubs with working business logic that uses the skeleton's `insert`, `query` and `current_user` helpers, matching the requirements and `shared_contract`.\n"
+                "1. KEEP THE MASTER'S SKELETON INTACT: Do NOT remove, rewrite, or alter the existing imports, `CORSMiddleware`, `sqlite3` database setup, tables (`users` and domain tables), `/register`, `/login`, `current_user`, `insert`, `query`, or `GET /` plumbing. Do NOT add a separate tokens table; keep token authentication on the `users.token` column as implemented in the skeleton.\n"
+                "2. FILL ONLY THE STUBS: Replace ONLY the `raise HTTPException(501, ...)` endpoint stubs using the skeleton's `insert`, `query` and `current_user` helpers with working `sqlite3` business logic matching the requirements and `shared_contract`.\n"
                 "3. NO FORBIDDEN LIBRARIES: NEVER import SQLAlchemy, `OAuth2PasswordRequestForm`, or `OAuth2PasswordBearer`.\n"
-                "4. Output the COMPLETE runnable Python file enclosed in ```python ``` markdown fences.\n"
+                "4. DYNAMIC DATES (NO HARDCODED DATES): NEVER hardcode literal date/timestamp strings (such as `'2023-12-31'`, `'2024-01-01'`, etc.) in SQL queries, default values, or business logic. The skeleton adds no new imports, so compute dates inside SQL with SQLite `CURRENT_TIMESTAMP` / `date('now', '+14 days')` (e.g. `query(\"SELECT date('now', '+14 days') AS d\")[0]['d']`); never use `datetime`, `date` or `timedelta` unless the skeleton already imports them.\n"
+                "5. Output the COMPLETE runnable Python file enclosed in ```python ``` markdown fences.\n"
             )
 
         return (
@@ -339,7 +340,8 @@ class BackendAgent(BaseAgent):
             "4. AUTH & LOGIN (CRITICAL): NEVER use `OAuth2PasswordRequestForm` or `OAuth2PasswordBearer`. Define a Pydantic `BaseModel` for `POST /login` accepting JSON `application/json`, inserting a generated token into the `tokens` table, and returning `{\"access_token\": token, \"token\": token, \"token_type\": \"bearer\", \"user\": ...}`.\n"
             "5. PROTECTED ENDPOINTS: Read `authorization: Optional[str] = Header(None)` (`Bearer <token>`), look up the user via `SELECT u.* FROM users u JOIN tokens t ON u.id = t.user_id WHERE t.token = ?` in the `tokens` table, and raise HTTP 401 if missing or invalid.\n"
             "6. HEALTH CHECK: Include a `GET /health` endpoint returning `{'status': 'HEALTHY'}`.\n"
-            "7. Output ONLY executable Python code enclosed in ```python ``` markdown fences.\n"
+            "7. DYNAMIC DATES (NO HARDCODED DATES): NEVER hardcode literal date/timestamp strings (such as `'2023-12-31'`, `'2024-01-01'`, etc.) in SQL queries, default values, or business logic. Always compute dates dynamically using Python `datetime`/`date`/`timedelta` (e.g. `datetime.now(timezone.utc).isoformat()`, `(date.today() + timedelta(days=14)).isoformat()`) or SQLite `CURRENT_TIMESTAMP` / `date('now', '+14 days')`.\n"
+            "8. Output ONLY executable Python code enclosed in ```python ``` markdown fences.\n"
         )
 
     def _call_ollama(self, prompt: str) -> str:
