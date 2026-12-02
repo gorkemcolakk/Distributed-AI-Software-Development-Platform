@@ -321,10 +321,10 @@ class BackendAgent(BaseAgent):
                 f"Requirements & Skeleton:\n{description}\n\n"
                 f"Architecture Context:\n{context_text}\n\n"
                 "STRICT SKELETON RULES (MUST FOLLOW EVERY RULE):\n"
-                "1. KEEP THE MASTER'S SKELETON INTACT: Do NOT remove, rewrite, or alter the existing imports, `CORSMiddleware`, `sqlite3` database setup, tables (`users` and domain tables), `/register`, `/login`, `current_user`, or `GET /` plumbing. Do NOT add a separate tokens table; keep token authentication on the `users.token` column as implemented in the skeleton.\n"
-                "2. FILL ONLY THE STUBS: Replace ONLY the `raise HTTPException(status_code=501, ...)` endpoint stubs using the skeleton's `insert`, `query` and `current_user` helpers with working `sqlite3` business logic matching the requirements and `shared_contract`.\n"
+                "1. KEEP THE MASTER'S SKELETON INTACT: Do NOT remove, rewrite, or alter the existing imports, `CORSMiddleware`, `sqlite3` database setup, tables (`users` and domain tables), `/register`, `/login`, `current_user`, `insert`, `query`, or `GET /` plumbing. Do NOT add a separate tokens table; keep token authentication on the `users.token` column as implemented in the skeleton.\n"
+                "2. FILL ONLY THE STUBS: Replace ONLY the `raise HTTPException(501, ...)` endpoint stubs using the skeleton's `insert`, `query` and `current_user` helpers with working `sqlite3` business logic matching the requirements and `shared_contract`.\n"
                 "3. NO FORBIDDEN LIBRARIES: NEVER import SQLAlchemy, `OAuth2PasswordRequestForm`, or `OAuth2PasswordBearer`.\n"
-                "4. DYNAMIC DATES (NO HARDCODED DATES): NEVER hardcode literal date/timestamp strings (such as `'2023-12-31'`, `'2024-01-01'`, etc.) in SQL queries, default values, or business logic. Always compute dates dynamically using Python `datetime`/`date`/`timedelta` (e.g. `datetime.now(timezone.utc).isoformat()`, `(date.today() + timedelta(days=14)).isoformat()`) or SQLite `CURRENT_TIMESTAMP` / `date('now', '+14 days')`.\n"
+                "4. DYNAMIC DATES (NO HARDCODED DATES): NEVER hardcode literal date/timestamp strings (such as `'2023-12-31'`, `'2024-01-01'`, etc.) in SQL queries, default values, or business logic. The skeleton adds no new imports, so compute dates inside SQL with SQLite `CURRENT_TIMESTAMP` / `date('now', '+14 days')` (e.g. `query(\"SELECT date('now', '+14 days') AS d\")[0]['d']`); never use `datetime`, `date` or `timedelta` unless the skeleton already imports them.\n"
                 "5. Output the COMPLETE runnable Python file enclosed in ```python ``` markdown fences.\n"
             )
 
