@@ -228,7 +228,7 @@ def login(c: Credentials):
 
 @app.get("/", response_class=HTMLResponse)
 def page():
-    html = next(BASE.glob("*.htm*"), None)
+    html = BASE / "index.html" if (BASE / "index.html").exists() else next(BASE.glob("*.htm*"), None)
     return FileResponse(str(html)) if html else HTMLResponse("<h1>API çalışıyor</h1>")
 
 
@@ -239,6 +239,27 @@ def page():
 # ---- endpoints: replace each TODO body with the real logic; use insert / query / current_user ----
 {stubs}
 '''
+
+
+MAIN_BLOCK = """
+
+if __name__ == "__main__":  # added by the Master: `python <this file>` starts the app
+    import os
+    import uvicorn
+    port = int(os.environ.get("PORT", "8000"))
+    print(f"Uygulama açılıyor: http://127.0.0.1:{port}")
+    uvicorn.run(app, host="127.0.0.1", port=port)
+"""
+
+
+def ensure_main_block(code: str) -> str:
+    """
+    3 Dec: the delivered zip had no way to start the app with `python backend.py` (the file only defined
+    `app`, so it exited silently and the team thought it was broken). The Master appends a __main__ block.
+    """
+    if "__main__" in code or "FastAPI(" not in code:
+        return code
+    return code.rstrip("\n") + "\n" + MAIN_BLOCK
 
 
 PLUMBING_START = "# ---- plumbing from the Master"

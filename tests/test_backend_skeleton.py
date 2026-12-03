@@ -187,7 +187,7 @@ class TestRepairKeepsTheBest(unittest.TestCase):
             self.assertEqual([r["outcome"] for r in repair["rounds"]], ["reverted (not better)"] * 2)
             self.assertEqual(repair["outcome"], "still failing")
             on_disk = (Path(report["workspace_path"]) / "backend_task_be_1.py").read_text(encoding="utf-8")
-            self.assertEqual(on_disk, half)  # the better first version stays
+            self.assertEqual(on_disk, scaffold.ensure_main_block(half))  # the better first version stays (+ start block)
             self.assertEqual(agent.tasks, ["task-be-1", "task-be-1-fix1", "task-be-1-fix2"])
 
     def test_second_round_can_finish_the_job(self):
