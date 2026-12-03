@@ -340,6 +340,79 @@ CREATE INDEX IF NOT EXISTS idx_ghost ON ghost_table(member_id);
         self.assertIn("members(id, name)", calls[1])
         self.assertEqual(result.output_artifacts["validation_retries"], 1)
 
+    def test_missing_contract_relation_columns_are_caught_and_retried(self):
+        contract = {
+            "entities": [
+                {"name": "User", "table": "users", "fields": [
+                    {"name": "id", "type": "integer"}, {"name": "username", "type": "text"},
+                    {"name": "password", "type": "text"},
+                ]},
+                {"name": "Recipe", "table": "recipes", "fields": [
+                    {"name": "id", "type": "integer"}, {"name": "user_id", "type": "integer"},
+                    {"name": "title", "type": "text"},
+                ]},
+                {"name": "Event", "table": "events", "fields": [
+                    {"name": "id", "type": "integer"}, {"name": "user_id", "type": "integer"},
+                    {"name": "title", "type": "text"},
+                ]},
+            ]
+        }
+        task = dict(SAMPLE_DB_TASK, context_artifacts={"project_title": "Community", "shared_contract": contract})
+        # Attempt 1 drops user_id from recipes and events (real bug from recipes/events tests)
+        missing_user_id_sql = """```sql
+CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, username TEXT NOT NULL, password_hash TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS recipes (id INTEGER PRIMARY KEY, title TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, title TEXT NOT NULL);
+```"""
+        # Attempt 2 includes user_id on both tables (and password_hash satisfies password)
+        complete_sql = """```sql
+CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, username TEXT NOT NULL, password_hash TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS recipes (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    title TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    title TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_recipes_user ON recipes(user_id);
+CREATE INDEX IF NOT EXISTS idx_events_user ON events(user_id);
+```"""
+        replies = iter([missing_user_id_sql, complete_sql])
+        calls = []
+
+        def sequence_client(prompt: str) -> str:
+            calls.append(prompt)
+            return next(replies)
+
+        agent = DatabaseAgent(use_ollama=True, llm_client=sequence_client, max_validation_retries=2)
+        result = agent.execute_task(task)
+
+        self.assertEqual(result.status, "SUCCESS")
+        self.assertEqual(len(calls), 2)
+        # First prompt explicitly lists required tables and user_id
+        self.assertIn("recipes: id (integer), user_id (integer), title (text)", calls[0])
+        # Retry prompt specifically flags missing user_id on both recipes and events
+        self.assertIn("recipes", calls[1])
+        self.assertIn("events", calls[1])
+        self.assertIn("user_id", calls[1])
+        self.assertEqual(result.output_artifacts["validation_retries"], 1)
+
+    def test_missing_contract_table_raises_validation_error(self):
+        contract = {
+            "entities": [
+                {"name": "User", "table": "users", "fields": ["id", "username"]},
+                {"name": "Event", "table": "events", "fields": ["id", "user_id", "title"]},
+            ]
+        }
+        only_users = "CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, username TEXT);"
+        with self.assertRaises(ModelOutputError) as ctx:
+            validate_sql_schema(only_users, shared_contract=contract)
+        self.assertIn("eksik tablo 'events'", str(ctx.exception))
+        self.assertIn("user_id", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

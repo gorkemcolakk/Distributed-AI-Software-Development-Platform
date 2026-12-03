@@ -158,6 +158,67 @@ def _split_sql_statements(sql: str) -> List[str]:
     return statements
 
 
+def _norm_ident(value: Any) -> str:
+    return re.sub(r"[^a-z0-9_]", "_", str(value or "").strip().lower()).strip("_")
+
+
+def extract_contract_requirements(shared_contract: Optional[Dict[str, Any]]) -> Dict[str, List[str]]:
+    """
+    Extracts ``{table_name: [column_name, ...]}`` from ``shared_contract['entities']``.
+    Preserves field order and deduplicates names; returns ``{}`` when no contract is given.
+    """
+    if not isinstance(shared_contract, dict):
+        return {}
+    requirements: Dict[str, List[str]] = {}
+    for ent in shared_contract.get("entities") or []:
+        if not isinstance(ent, dict):
+            continue
+        table = _norm_ident(ent.get("table") or ent.get("name"))
+        if not table:
+            continue
+        cols: List[str] = requirements.setdefault(table, [])
+        for field in ent.get("fields") or []:
+            raw_name = field.get("name") if isinstance(field, dict) else field
+            col = _norm_ident(raw_name)
+            if col and col not in cols:
+                cols.append(col)
+    return requirements
+
+
+def _format_contract_checklist(shared_contract: Optional[Dict[str, Any]]) -> str:
+    """Flat, readable list of required tables and columns so small models never drop fields like user_id."""
+    if not isinstance(shared_contract, dict):
+        return ""
+    lines: List[str] = []
+    for ent in shared_contract.get("entities") or []:
+        if not isinstance(ent, dict):
+            continue
+        table = _norm_ident(ent.get("table") or ent.get("name"))
+        if not table:
+            continue
+        parts: List[str] = []
+        for field in ent.get("fields") or []:
+            if isinstance(field, dict):
+                col = _norm_ident(field.get("name"))
+                ftype = str(field.get("type") or "text").strip().lower()
+                if col:
+                    parts.append(f"{col} ({ftype})")
+            else:
+                col = _norm_ident(field)
+                if col:
+                    parts.append(f"{col} (text)")
+        if parts:
+            lines.append(f"- {table}: {', '.join(parts)}")
+    if not lines:
+        return ""
+    return (
+        "Required tables and columns from shared_contract (you MUST include EVERY table and EVERY column "
+        "listed below, especially relation/foreign-key columns like user_id):\n"
+        + "\n".join(lines)
+        + "\n"
+    )
+
+
 def _describe_created_tables(conn: sqlite3.Connection) -> str:
     """Returns a compact summary like ``users(id, email), bookings(id, member_id)`` for error feedback."""
     conn.set_authorizer(None)
@@ -178,6 +239,13 @@ def _describe_created_tables(conn: sqlite3.Connection) -> str:
 def _sql_repair_guidance(error: str) -> str:
     """Returns concrete, error-specific repair instructions for the retry prompt."""
     low = (error or "").lower()
+    if "ortak sözleşmedeki" in low or "eksik sütunlar" in low or "eksik tablo" in low:
+        return (
+            "Your schema is missing required tables or columns from shared_contract. "
+            "Add EVERY missing table and EVERY missing column listed in the validation error "
+            "(especially relation columns like user_id) to the corresponding CREATE TABLE IF NOT EXISTS "
+            "statements using the exact table and column names from shared_contract."
+        )
     if "no such column" in low:
         return (
             "Every column referenced in CREATE INDEX or FOREIGN KEY(...) MUST exist in that table's "
@@ -203,12 +271,14 @@ def _sql_repair_guidance(error: str) -> str:
     return "Fix the exact SQLite validation error above so every statement executes cleanly in SQLite 3."
 
 
-def validate_sql_schema(sql: str, *, allow_check: bool = False) -> Dict[str, List[str]]:
+def validate_sql_schema(sql: str, *, allow_check: bool = False,
+                        shared_contract: Optional[Dict[str, Any]] = None) -> Dict[str, List[str]]:
     """
     Executes the script in an isolated in-memory SQLite database and returns the
     objects it created: {"tables": [...], "indexes": [...], "views": [...], "triggers": [...]}.
     Raises ModelOutputError if the script is not valid SQL, violates rules (e.g. forbidden
-    statements or CHECK constraints when ``allow_check=False``), or creates no table.
+    statements, CHECK constraints when ``allow_check=False``, or missing tables/columns from
+    ``shared_contract``), or creates no table.
     """
     if not sql or not sql.strip():
         raise ModelOutputError("SQL çıktısı boş.")
@@ -224,6 +294,8 @@ def validate_sql_schema(sql: str, *, allow_check: bool = False) -> Dict[str, Lis
     use_executescript = bool(re.search(r"\bBEGIN\b", code_only, re.IGNORECASE))
     statements = [] if use_executescript else _split_sql_statements(sql)
     current_stmt = ""
+    actual_columns: Dict[str, set] = {}
+    existing_summary = ""
     try:
         conn.set_authorizer(_deny_dangerous)
         # Abort runaway scripts (e.g. an endless WITH RECURSIVE) instead of hanging the agent
@@ -253,6 +325,13 @@ def validate_sql_schema(sql: str, *, allow_check: bool = False) -> Dict[str, Lis
         rows = conn.execute(
             "SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"
         ).fetchall()
+        for obj_type, name in rows:
+            if obj_type == "table":
+                quoted = name.replace('"', '""')
+                cols = {r[1].lower() for r in conn.execute(f'PRAGMA table_info("{quoted}")').fetchall()}
+                actual_columns[name.lower()] = cols
+        if shared_contract:
+            existing_summary = _describe_created_tables(conn)
     finally:
         conn.close()
 
@@ -263,6 +342,27 @@ def validate_sql_schema(sql: str, *, allow_check: bool = False) -> Dict[str, Lis
             objects[plural[obj_type]].append(name)
     if not objects["tables"]:
         raise ModelOutputError("SQL çıktısı hiçbir tablo oluşturmuyor (CREATE TABLE bulunamadı).")
+
+    required = extract_contract_requirements(shared_contract)
+    if required:
+        missing_parts: List[str] = []
+        for table, fields in required.items():
+            if table not in actual_columns:
+                missing_parts.append(f"eksik tablo '{table}' (gerekli sütunlar: {', '.join(fields)})")
+                continue
+            cols = actual_columns[table]
+            missing_cols = [
+                f for f in fields
+                if f not in cols and not (f == "password" and "password_hash" in cols)
+            ]
+            if missing_cols:
+                missing_parts.append(f"'{table}' tablosunda eksik sütunlar: {', '.join(missing_cols)}")
+        if missing_parts:
+            msg = "SQL şeması ortak sözleşmedeki zorunlu tablo/alanları eksik bırakmış: " + "; ".join(missing_parts)
+            if existing_summary:
+                msg += f" | Mevcut tablolar: {existing_summary}"
+            raise ModelOutputError(msg)
+
     return objects
 
 
@@ -311,6 +411,7 @@ class DatabaseAgent(BaseAgent):
                                       generation_mode="template", model_used=None)
 
         prompt = self.build_prompt(task)
+        shared_contract = (task.get("context_artifacts") or {}).get("shared_contract")
         total_attempts = 1 + self.max_validation_retries
 
         try:
@@ -331,7 +432,7 @@ class DatabaseAgent(BaseAgent):
                 sql = None
                 try:
                     sql = extract_sql(raw)
-                    objects = validate_sql_schema(sql, allow_check=False)
+                    objects = validate_sql_schema(sql, allow_check=False, shared_contract=shared_contract)
                 except ModelOutputError as exc:
                     if attempt < total_attempts:
                         logs.append(
@@ -361,6 +462,7 @@ class DatabaseAgent(BaseAgent):
     def build_prompt(self, task: Dict[str, Any]) -> str:
         context = task.get("context_artifacts") or {}
         context_text = json.dumps(context, ensure_ascii=False, indent=2)[:6000] if context else "(none)"
+        checklist = _format_contract_checklist(context.get("shared_contract"))
         return (
             "You are a senior database engineer. Design a relational database schema.\n"
             "Rules:\n"
@@ -371,7 +473,9 @@ class DatabaseAgent(BaseAgent):
             "- Every column referenced in CREATE INDEX or FOREIGN KEY MUST be declared in that table's CREATE TABLE.\n"
             "- Do NOT use CHECK constraints, triggers, subqueries, PRAGMA, ATTACH, DETACH, or VACUUM.\n"
             "- Add CREATE INDEX IF NOT EXISTS statements only for columns that exist in the table.\n"
-            "- If project context includes a shared_contract, use its exact table and column names.\n\n"
+            "- If project context includes a shared_contract, you MUST include EVERY table and EVERY column "
+            "from shared_contract (especially relation columns like user_id).\n\n"
+            f"{checklist}"
             f"Task title: {task.get('title', '')}\n"
             f"Task description: {task.get('description', '')}\n"
             f"Project context:\n{context_text}\n"
