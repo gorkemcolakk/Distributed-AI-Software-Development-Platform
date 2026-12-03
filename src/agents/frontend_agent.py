@@ -315,6 +315,21 @@ def _name_stems(text: str) -> set:
     return stems - _NAME_FILLER_STEMS
 
 
+_APP_NOUN = re.compile(r"((?:[a-zçğıöşüâîû]+\s+){1,3})(?:uygulamas[ıi]|sistemi|sitesi|platformu|portal[ıi])\b")
+
+
+def app_name_stems(requirement: str) -> set:
+    """
+    Stems of the app's own name in a Turkish requirement: up to 3 words right before 'uygulaması /
+    sistemi / sitesi / platformu' ("bir kütüphane uygulaması" -> {'kütü'}, "kafe için sipariş uygulaması"
+    -> {'kafe', 'sipa'}). Empty when the requirement does not name the app that way.
+    """
+    stems: set = set()
+    for match in _APP_NOUN.finditer(_tr_lower(requirement)):
+        stems |= _name_stems(match.group(1))
+    return stems
+
+
 def check_app_title(code: str, task: Dict[str, Any]) -> str:
     """
     <title> (and <h1>, if any) must name the application: not 'Frontend Interface' or the task title, and
@@ -333,6 +348,15 @@ def check_app_title(code: str, task: Dict[str, Any]) -> str:
 
     context = task.get("context_artifacts") or {}
     source = " ".join(str(context.get(k) or "") for k in ("requirement", "project_title"))
+    # Dec 3: a library ("kütüphane uygulaması") page was titled 'Kitap Kulübü' and passed because the
+    # requirement also says "kitapları". When the requirement names the app ("bir X Y uygulaması"),
+    # the title must share a word with that name, not with any word of the requirement.
+    named = app_name_stems(source)
+    if named and not (_name_stems(inspector.title_text) & named):
+        raise ModelOutputError(
+            f"Sayfa başlığı ('{inspector.title_text}') gereksinimdeki uygulamanın adını kullanmıyor. Başlık, "
+            "gereksinimde 'uygulaması / sistemi / sitesi' kelimesinden hemen önce gelen kelimelerden oluşmalı "
+            "(farklı ya da daha genel bir ad kullanmayın).")
     source_stems = _name_stems(source)
     if source_stems and not (_name_stems(inspector.title_text) & source_stems):
         raise ModelOutputError(
@@ -402,23 +426,156 @@ def _normalize_fetch_path(url: str, has_tail: bool) -> Optional[str]:
     return url.split("?", 1)[0].split("#", 1)[0]
 
 
+def _literal_url(arg: str) -> Optional[Tuple[str, str]]:
+    """(path, text after the URL) of a URL argument: 'x', `x`, "x", BASE + 'x' or '/x/' + id; None if dynamic."""
+    head = arg.lstrip()
+    base = _BASE_PLUS.match(head)
+    if base:
+        head = head[base.end():]
+    literal = _STRING.match(head)
+    if not literal:
+        return None
+    rest = head[literal.end():]
+    path = _normalize_fetch_path(literal.group(2), has_tail=rest.lstrip().startswith("+"))
+    return (path, rest) if path is not None else None
+
+
+def _split_args(args: str) -> List[str]:
+    """Top-level arguments of a call (commas inside strings, (), [] and {} do not split)."""
+    parts, depth, quote, start, i = [], 0, None, 0, 0
+    while i < len(args):
+        ch = args[i]
+        if quote:
+            if ch == "\\":
+                i += 1
+            elif ch == quote:
+                quote = None
+        elif ch in "'\"`":
+            quote = ch
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append(args[start:i])
+            start = i + 1
+        i += 1
+    parts.append(args[start:])
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _body_after(text: str, pos: int) -> str:
+    """Body of a function whose parameter list ends at ``pos``: a {...} block or an arrow expression."""
+    i = pos
+    while i < len(text) and text[i] in " \t\r\n":
+        i += 1
+    if text.startswith("=>", i):
+        i += 2
+        while i < len(text) and text[i] in " \t\r\n":
+            i += 1
+    if i >= len(text) or text[i] != "{":
+        end = min([e for e in (text.find("\n", i), text.find(";", i)) if e != -1] or [len(text)])
+        return text[i:end]
+    depth, j, quote = 0, i, None
+    while j < len(text):
+        ch = text[j]
+        if quote:
+            if ch == "\\":
+                j += 1
+            elif ch == quote:
+                quote = None
+        elif ch in "'\"`":
+            quote = ch
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[i:j + 1]
+        j += 1
+    return text[i:]
+
+
+# function name(a, b) { ... }  /  const name = async (a, b) => ...  /  const name = function (a) { ... }
+_FUNC_DEF = re.compile(
+    r"\bfunction\s+([A-Za-z_$][\w$]*)\s*\(([^)]*)\)"
+    r"|\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:function\s*)?\(([^)]*)\)")
+_HTTP_LITERAL = re.compile(r"""^(['"`])(GET|POST|PUT|PATCH|DELETE)\1$""", re.IGNORECASE)
+
+
+def _fetch_wrappers(code: str) -> Dict[str, Tuple[int, Optional[str], Optional[int]]]:
+    """
+    S5-03 (Dec 3, real model): the library page loaded its lists through a helper -
+    ``async function fetchData(path) { fetch(path, {headers}) }`` called as ``fetchData('/books')`` -
+    which a plain fetch('...') search does not see. Returns {name: (url_param_index, fixed_method,
+    method_param_index)} for every function that passes one of its parameters to fetch() as the URL.
+    """
+    wrappers: Dict[str, Tuple[int, Optional[str], Optional[int]]] = {}
+    for match in _FUNC_DEF.finditer(code):
+        name = match.group(1) or match.group(3)
+        raw_params = match.group(2) if match.group(1) else match.group(4)
+        params = [p.split("=")[0].strip() for p in (raw_params or "").split(",")]
+        if not name or name == "fetch" or not any(params):
+            continue
+        body = _body_after(code, match.end())
+        for call in _FETCH.finditer(body):
+            args = _split_args(_call_args(body, call.end()))
+            if not args:
+                continue
+            url = args[0]
+            base = _BASE_PLUS.match(url)
+            url_tail = url[base.end():] if base else url
+            names_in_url = re.findall(r"\$\{\s*([A-Za-z_$][\w$]*)\s*\}", url_tail) or [url_tail.split("+")[0].strip()]
+            index = next((params.index(n) for n in names_in_url if n in params), None)
+            if index is None:
+                continue
+            options = ",".join(args[1:])
+            fixed = _METHOD.search(options)
+            method_param = None
+            if not fixed:
+                ref = re.search(r"\bmethod\s*:\s*([A-Za-z_$][\w$]*)|[{,]\s*method\s*[,}]", options)
+                if ref:
+                    target = ref.group(1) or "method"
+                    method_param = params.index(target) if target in params else None
+            wrappers[name] = (index, fixed.group(2).upper() if fixed else None, method_param)
+            break
+    return wrappers
+
+
 def find_fetch_calls(code: str) -> List[Tuple[str, str]]:
-    """(METHOD, path) of every fetch() whose URL is a literal, a template string or BASE + literal."""
+    """
+    (METHOD, path) of every fetch() whose URL is a literal, a template string or BASE + literal, plus
+    calls made through small helpers that forward a URL parameter to fetch (fetchData('/books')).
+    """
     calls = []
     for match in _FETCH.finditer(code):
-        head = _call_args(code, match.end())
-        base = _BASE_PLUS.match(head)
-        if base:
-            head = head[base.end():]
-        literal = _STRING.match(head)
-        if not literal:
+        found = _literal_url(_call_args(code, match.end()))
+        if not found:
             continue
-        rest = head[literal.end():]
-        path = _normalize_fetch_path(literal.group(2), has_tail=rest.lstrip().startswith("+"))
-        if path is None:
-            continue
+        path, rest = found
         method = _METHOD.search(rest)
         calls.append(((method.group(2).upper() if method else "GET"), path))
+
+    for name, (url_index, fixed_method, method_index) in _fetch_wrappers(code).items():
+        for use in re.finditer(r"(?<![\w$.])" + re.escape(name) + r"\s*\(", code):
+            if re.search(r"function\s+$", code[max(0, use.start() - 20):use.start()]):
+                continue  # the definition itself
+            args = _split_args(_call_args(code, use.end()))
+            if url_index >= len(args):
+                continue
+            found = _literal_url(args[url_index])
+            if not found:
+                continue
+            method = fixed_method
+            if method_index is not None and method_index < len(args):
+                literal = _HTTP_LITERAL.match(args[method_index])
+                method = literal.group(2).upper() if literal else method
+            if method is None:
+                in_options = _METHOD.search(",".join(a for k, a in enumerate(args) if k != url_index))
+                literals = [_HTTP_LITERAL.match(a) for a in args]
+                method = (in_options.group(2) if in_options
+                          else next((m.group(2) for m in literals if m), "GET")).upper()
+            calls.append((method, found[0]))
     return calls
 
 
@@ -436,6 +593,45 @@ def missing_list_loads(code: str, endpoints: List[Tuple[str, str]]) -> List[str]
     calls = find_fetch_calls(code)
     return [f"GET {p}" for p in list_endpoints(endpoints)
             if not any(m == "GET" and path_matches(p, c) for m, c in calls)]
+
+
+# Sign-up / log-in are optional for the page (a restaurant customer only needs the menu); they never
+# count as the app's actions.
+_AUTH_SEGMENTS = frozenset({"register", "login", "logout", "signup", "signin", "token", "auth", "me"})
+_WRITE_METHODS = ("POST", "PUT", "PATCH", "DELETE")
+
+
+def action_endpoints(endpoints: List[Tuple[str, str]]) -> List[Tuple[str, str]]:
+    """
+    S5-03 (Dec 2): the contract's add / do endpoints (POST /loans, POST /orders, DELETE /loans/{id}),
+    i.e. every write except sign-up and log-in.
+    """
+    out = []
+    for method, path in endpoints:
+        segments = [s.lower() for s in path.strip("/").split("/") if s]
+        if method in _WRITE_METHODS and not (set(segments) & _AUTH_SEGMENTS):
+            out.append((method, path))
+    return out
+
+
+def missing_actions(code: str, endpoints: List[Tuple[str, str]]) -> List[str]:
+    """
+    S5-03 (Dec 2): action endpoints the page never calls. The library page listed books but had no
+    'Ödünç Al' button: POST /loans was never called, so the user could not do what the app is for.
+    """
+    calls = find_fetch_calls(code)
+    return [f"{m} {p}" for m, p in action_endpoints(endpoints)
+            if not any(cm == m and path_matches(p, cp) for cm, cp in calls)]
+
+
+def contract_request_fields(context: Optional[Dict[str, Any]]) -> Dict[Tuple[str, str], List[str]]:
+    """(METHOD, path) -> request field names, from the shared contract (used to tell the model what to send)."""
+    fields: Dict[Tuple[str, str], List[str]] = {}
+    for ep in ((context or {}).get("shared_contract") or {}).get("endpoints") or []:
+        if isinstance(ep, dict):
+            names = [str(f.get("name") if isinstance(f, dict) else f) for f in ep.get("request") or []]
+            fields[(str(ep.get("method") or "").upper(), str(ep.get("path") or "").strip())] = [n for n in names if n]
+    return fields
 
 
 def _off_contract_hints(off: List[str], endpoints: List[Tuple[str, str]]) -> str:
@@ -463,6 +659,9 @@ def check_fetch_against_contract(code: str, endpoints: List[Tuple[str, str]]) ->
     missing = missing_list_loads(code, endpoints)
     if missing and calls:
         warnings.append("Sayfa şu listeleri yüklemiyor (veriler ekranda görünmez): " + ", ".join(missing))
+    actions = missing_actions(code, endpoints)
+    if actions and calls:
+        warnings.append("Sayfa şu işlemleri sunmuyor (kullanıcı bunları yapamaz): " + ", ".join(actions))
     unused = [f"{m} {p}" for m, p in endpoints
               if not any(cm == m and path_matches(p, cp) for cm, cp in calls)]
     return {"fetch_calls": sorted({f"{m} {p}" for m, p in calls}), "contract_warnings": warnings,
@@ -517,6 +716,7 @@ class FrontendAgent(BaseAgent):
         endpoints = contract_endpoints(task.get("context_artifacts"))
         prompt = self.build_prompt(task)
         total_attempts = 1 + self.max_validation_retries
+        last_usable = None  # newest page that passed every hard check (only lists / actions were missing)
         logs.append(f"[{self.name}] Sending UI prompt to local Ollama model '{self.model_name}' at {self.ollama_host} "
                     f"(num_predict={self.num_predict}, num_ctx={self.num_ctx})...")
         for attempt in range(1, total_attempts + 1):
@@ -548,15 +748,33 @@ class FrontendAgent(BaseAgent):
                             + ". " + _off_contract_hints(off, endpoints)
                             + "Sözleşmede karşılığı olmayan özellikleri (ör. sepet) sunucuya göndermeyin; "
                               "gerekiyorsa yalnızca JavaScript'te tutun.")
+                # The page passed every hard check; what follows only asks for a better version. Keep it in
+                # case a later correction comes back broken (Dec 3: the third library page was truncated
+                # and the whole task failed although the first two pages were usable).
+                last_usable = (code, element_count, components, app_title, attempt)
                 # S5-03 (Dec 1, real model): book club pages never called GET /books, so no book ever
                 # appeared. Missing list loads are asked for once more; if still missing, the page is
                 # kept with a warning (check_fetch_against_contract) instead of failing the task.
+                # S5-03 (Dec 2, library): the page listed books but never called POST /loans, so there
+                # was no way to borrow. Missing actions are asked for the same way as missing lists,
+                # in one message so a single correction can fix both.
                 missing = missing_list_loads(code, endpoints) if endpoints else []
-                if missing and find_fetch_calls(code) and attempt < total_attempts:
-                    raise ModelOutputError(
-                        "Sayfa şu listeleri hiç yüklemiyor, bu yüzden uygulamanın asıl verisi ekranda görünmüyor: "
-                        + ", ".join(missing) + ". Her birini sayfa açılınca (giriş gerekiyorsa girişten hemen "
-                        "sonra) fetch ile yükleyip div.grid içinde div.card olarak gösterin.")
+                actions = missing_actions(code, endpoints) if endpoints else []
+                if (missing or actions) and find_fetch_calls(code) and attempt < total_attempts:
+                    problems = []
+                    if missing:
+                        problems.append(
+                            "Sayfa şu listeleri hiç yüklemiyor, bu yüzden uygulamanın asıl verisi ekranda "
+                            "görünmüyor: " + ", ".join(missing) + ". Her birini sayfa açılınca (giriş "
+                            "gerekiyorsa girişten hemen sonra) fetch ile yükleyip div.grid içinde div.card "
+                            "olarak gösterin.")
+                    if actions:
+                        problems.append(
+                            "Sayfa şu işlemleri hiç kullanmıyor, kullanıcı uygulamanın asıl işini yapamıyor: "
+                            + self._describe_actions(task, actions) + ". Her biri için bir buton ya da form "
+                            "ekleyin (ör. listedeki her kartta bir işlem butonu) ve tıklanınca bu uç noktayı "
+                            "fetch ile, gövdede sözleşmedeki alanlarla çağırın.")
+                    raise ModelOutputError(" ".join(problems))
                 # S5-03 (Nov 27 app test): the 3b model left "// JavaScript code will be added here".
                 # A page that calls no endpoint is asked for once more; if it is still empty it is
                 # kept with a warning (check_fetch_against_contract) instead of failing the task.
@@ -571,7 +789,11 @@ class FrontendAgent(BaseAgent):
                                 "Düzeltilmiş sayfa yeniden isteniyor...")
                     prompt = self.build_retry_prompt(task, code or raw or "", str(exc))
                     continue
-                raise
+                if last_usable is None:
+                    raise
+                code, element_count, components, app_title, kept = last_usable
+                logs.append(f"[{self.name}] [UYARI] Son düzeltme kullanılamadı ({exc}); deneme {kept}'deki "
+                            "geçerli sayfa uyarılarla kullanılıyor.")
             break
         logs.append(f"[{self.name}] Model output validated: {len(code.splitlines())} lines, "
                     f"{element_count} UI elements ({', '.join(components) or 'no component tags'}), "
@@ -623,10 +845,10 @@ class FrontendAgent(BaseAgent):
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"> and <title>, then <body>, "
             "ending with </body></html>. Close every tag you open.\n"
             "- APP NAME: the application's own name, made from the words the requirement uses for the app "
-            "(2-4 words, Turkish, title case). Do not replace it with a different or more general word: if the "
-            "requirement asks for a book club, the name contains 'Kitap Kulübü', not 'Kütüphane'. Use it in "
-            "<title> and in the <h1> of the header. Never use \"Frontend Interface\", \"Frontend UI\", "
-            "\"Web App\" or the task title.\n"
+            "(2-4 words, Turkish, title case): take the words that come right before 'uygulaması', 'sistemi' "
+            "or 'sitesi' in the requirement. Do not replace them with a different, more general or related "
+            "word, and do not take a name from these instructions. Use it in <title> and in the <h1> of the "
+            "header. Never use \"Frontend Interface\", \"Frontend UI\", \"Web App\" or the task title.\n"
             "- LANGUAGE: every visible text (headings, labels, buttons, placeholders, messages) is Turkish, "
             "e.g. Giriş Yap, Kayıt Ol, Ekle, Kaydet, Sil, Çıkış.\n"
             "- STYLE: the page already gets a ready stylesheet. Do NOT write a <style> block, style=\"...\" "
@@ -674,8 +896,23 @@ class FrontendAgent(BaseAgent):
                "them as cards; this is the app's main data: "
                + ", ".join(f"GET {p}" for p in list_endpoints(endpoints)) + "\n"
                if list_endpoints(endpoints) else "")
+            + ("MUST USE - give the user a button or form for each of these actions and call it with fetch "
+               "(e.g. an action button on each card); this is what the app is for: "
+               + FrontendAgent._describe_actions(task, [f"{m} {p}" for m, p in action_endpoints(endpoints)])
+               + "\n" if action_endpoints(endpoints) else "")
             + "\n"
         )
+
+    @staticmethod
+    def _describe_actions(task: Dict[str, Any], actions: List[str]) -> str:
+        """'POST /loans (alanlar: book_id), DELETE /loans/{loan_id}' - request fields from the contract."""
+        fields = contract_request_fields(task.get("context_artifacts"))
+        parts = []
+        for label in actions:
+            method, _, path = label.partition(" ")
+            names = fields.get((method, path)) or []
+            parts.append(f"{label} (alanlar: {', '.join(names)})" if names else label)
+        return ", ".join(parts)
 
     def build_retry_prompt(self, task: Dict[str, Any], previous_output: str, error: str) -> str:
         """Follow-up prompt asking the model to fix a rejected page (unclosed tags, generic title...)."""
