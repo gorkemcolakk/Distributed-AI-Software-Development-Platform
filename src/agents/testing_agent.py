@@ -21,6 +21,11 @@ S5-06 (Berat İnan):
 - (İrem's proposal, book club run) Output follows task['category']: a BACKEND task failed over to this
   agent gets a FastAPI backend (FRONTEND a page, DATABASE a SQL schema) written with that specialist's
   prompt and validation on this agent's model, instead of a test file. TESTING tasks are unchanged.
+- (3 Dec, recipe 1/6 and event 1/7 runs) With /register and /login in the contract the prompt gives an
+  auth_headers() helper (unique user per test, sign-up 201, log-in token, Authorization: Bearer) and
+  rejects tests that call protected endpoints without a token, never log in or register, expect exactly
+  200 from sign-up or register one username in several tests. Body schemas of the Master's skeleton are
+  rebuilt from the contract (its fields are optional, so a missing field answers 200, not 422).
 """
 
 import ast
@@ -180,6 +185,8 @@ def find_off_contract_calls(code: str, endpoints: List[Tuple[str, str]]) -> List
 # every status-code assertion against the body that was actually sent.
 # --------------------------------------------------------------------------------------------------
 BODY_METHODS = ("POST", "PUT", "PATCH")
+# Line of the Master's backend skeleton (src/master/scaffold.py) that is inside the code excerpt
+SKELETON_MARKER = "plumbing from the Master"
 _MODEL_RE = re.compile(r"^class\s+(\w+)\s*\(\s*(?:pydantic\.)?BaseModel\s*\)\s*:[ \t]*\n((?:[ \t]+[^\n]*\n?|[ \t]*\n)*)", re.M)
 _FIELD_RE = re.compile(r"^[ \t]+(\w+)\s*:\s*([^=\n#]+?)\s*(=[^\n#]*)?[ \t]*(?:#[^\n]*)?$", re.M)
 _ROUTE_RE = re.compile(
@@ -244,6 +251,13 @@ def endpoint_body_schemas(context: Optional[Dict[str, Any]]) -> Dict[Tuple[str, 
     code = "\n".join(str(v) for v in (context.get("code_under_test") or {}).values())
     from_code = parse_body_models(code)
     contract = context.get("shared_contract") or {}
+    if SKELETON_MARKER in code and contract:
+        # The backend was built on the Master's skeleton (src/master/scaffold.py). Its request models come
+        # after the plumbing, beyond the 1500-character excerpt, so they are rebuilt from the same contract:
+        # every body field is Optional there, so a missing field answers 200, not 422.
+        from src.master import scaffold
+        for key, schema in parse_body_models(scaffold.backend_skeleton(contract)).items():
+            from_code.setdefault(key, schema)
     schemas: Dict[Tuple[str, str], Dict[str, Any]] = {}
     for ep in contract.get("endpoints") or []:
         if not isinstance(ep, dict):
@@ -328,7 +342,37 @@ def _call_info(call: ast.Call) -> Optional[Dict[str, Any]]:
                         for k, v in zip(kw.value.keys, kw.value.values)}
             else:
                 body = _UNKNOWN
-    return {"method": method, "path": path, "body": body}
+    has_headers = any(kw.arg == "headers" for kw in call.keywords)
+    return {"method": method, "path": path, "body": body, "has_headers": has_headers}
+
+
+def _status_assertions(func: ast.AST):
+    """(call info, expected codes) for every `resp.status_code == X` / `client.x(...).status_code in (...)` in a test."""
+    responses: Dict[str, Dict[str, Any]] = {}
+    nodes = sorted((n for n in ast.walk(func) if hasattr(n, "lineno")), key=lambda n: (n.lineno, n.col_offset))
+    for node in nodes:
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+            info = _call_info(node.value)
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    if info:
+                        responses[target.id] = info
+                    else:
+                        responses.pop(target.id, None)
+        if not isinstance(node, ast.Compare):
+            continue
+        left = node.left
+        if not (isinstance(left, ast.Attribute) and left.attr == "status_code"):
+            continue
+        if isinstance(left.value, ast.Name):
+            info = responses.get(left.value.id)
+        elif isinstance(left.value, ast.Call):
+            info = _call_info(left.value)
+        else:
+            info = None
+        codes = _expected_codes(node)
+        if info and codes:
+            yield info, codes
 
 
 def _expected_codes(compare: ast.Compare) -> Optional[set]:
@@ -344,11 +388,13 @@ def _expected_codes(compare: ast.Compare) -> Optional[set]:
     return None
 
 
-def find_wrong_status_expectations(code: str, schemas: Dict[Tuple[str, str], Dict[str, Any]]) -> List[str]:
+def find_wrong_status_expectations(code: str, schemas: Dict[Tuple[str, str], Dict[str, Any]],
+                                   auth: bool = False) -> List[str]:
     """
     Status-code assertions that cannot hold for the body the test sends:
     - 4xx expected although every required field is sent with a valid type (the backend answers 200);
     - 2xx expected although a required field is missing or has the wrong type (FastAPI answers 422).
+    With auth=True a 401/403 expectation is about the token, not the body, so it is not judged here.
     Calls whose body is not a dict literal, or endpoints without a known schema, are not judged.
     """
     if not schemas:
@@ -358,31 +404,10 @@ def find_wrong_status_expectations(code: str, schemas: Dict[Tuple[str, str], Dic
     for func in ast.walk(tree):
         if not (isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)) and func.name.startswith("test")):
             continue
-        responses: Dict[str, Dict[str, Any]] = {}
-        nodes = sorted((n for n in ast.walk(func) if hasattr(n, "lineno")),
-                       key=lambda n: (n.lineno, n.col_offset))
-        for node in nodes:
-            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
-                info = _call_info(node.value)
-                for target in node.targets:
-                    if isinstance(target, ast.Name):
-                        if info:
-                            responses[target.id] = info
-                        else:
-                            responses.pop(target.id, None)
-            if not isinstance(node, ast.Compare):
+        for info, codes in _status_assertions(func):
+            if info["method"] not in BODY_METHODS or info["body"] is _UNKNOWN:
                 continue
-            left = node.left
-            if not (isinstance(left, ast.Attribute) and left.attr == "status_code"):
-                continue
-            if isinstance(left.value, ast.Name):
-                info = responses.get(left.value.id)
-            elif isinstance(left.value, ast.Call):
-                info = _call_info(left.value)
-            else:
-                info = None
-            codes = _expected_codes(node)
-            if not info or not codes or info["method"] not in BODY_METHODS or info["body"] is _UNKNOWN:
+            if auth and codes <= {401, 403}:
                 continue
             schema = next((s for (m, p), s in schemas.items()
                            if m == info["method"] and path_matches(p, info["path"])), None)
@@ -395,11 +420,99 @@ def find_wrong_status_expectations(code: str, schemas: Dict[Tuple[str, str], Dic
             label = f"{func.name}: {info['method']} {info['path']}"
             expected = "/".join(str(c) for c in sorted(codes))
             if all(400 <= c < 500 for c in codes) and not missing and not wrong_type:
+                hint = ("geçersiz istek için zorunlu bir alanı çıkar" if schema["required"] else
+                        "bu uçta tüm alanlar opsiyonel, eksik alan da 200 döner; 422 için sayı beklenen alana metin gönder")
                 problems.append(f"{label} tüm zorunlu alanları geçerli tiple gönderiyor, uç nokta 200 döner "
-                                f"ama test {expected} bekliyor (geçersiz istek için zorunlu bir alanı çıkar)")
+                                f"ama test {expected} bekliyor ({hint})")
             elif all(200 <= c < 300 for c in codes) and (missing or wrong_type):
                 why = ", ".join([f"eksik alan '{f}'" for f in missing] + [f"'{f}' alanının tipi yanlış" for f in wrong_type])
                 problems.append(f"{label} için {why}: FastAPI 422 döner ama test {expected} bekliyor")
+    return problems
+
+
+# --------------------------------------------------------------------------------------------------
+# S5-06 (3 Dec finding): protected endpoints must be called with a token. In the recipe (1/6) and event
+# (1/7) runs the tests called the endpoints without logging in, and the backend (Master skeleton,
+# current_user) answered 401. With /register and /login in the contract, every other call needs
+# register -> login -> Authorization: Bearer <token>, each test with its own user.
+# --------------------------------------------------------------------------------------------------
+REGISTER_SUFFIXES = ("/register", "/signup", "/sign-up")
+LOGIN_SUFFIXES = ("/login", "/signin", "/sign-in", "/token")
+PUBLIC_PATHS = ("/health", "/")
+_GLOBAL_HEADERS_RE = re.compile(r"\.headers\s*(?:\.update\s*\(|\[|=)|TestClient\([^)]*headers\s*=")
+
+
+def auth_paths(endpoints: List[Tuple[str, str]]) -> Optional[Tuple[str, str]]:
+    """(register path, login path) when the contract has both as POST endpoints, else None."""
+    register = next((p for m, p in endpoints if m == "POST" and p.rstrip("/").lower().endswith(REGISTER_SUFFIXES)), None)
+    login = next((p for m, p in endpoints if m == "POST" and p.rstrip("/").lower().endswith(LOGIN_SUFFIXES)), None)
+    return (register, login) if register and login else None
+
+
+def _is_auth_or_public(path: str, paths: Tuple[str, str]) -> bool:
+    return any(path_matches(p, path) for p in paths) or path in PUBLIC_PATHS
+
+
+def find_auth_problems(code: str, endpoints: List[Tuple[str, str]]) -> List[str]:
+    """
+    For a contract with sign-up and log-in: protected calls without an Authorization header (unless that
+    test checks for 401/403), a token used without logging in or without registering first, a sign-up
+    expected to answer exactly 200 (it answers 201) and one constant username registered by several tests
+    (the second sign-up answers 409).
+    """
+    paths = auth_paths(endpoints)
+    if not paths:
+        return []
+    register_path, login_path = paths
+    tree = ast.parse(code)
+    global_headers = bool(_GLOBAL_HEADERS_RE.search(code))
+    problems: List[str] = []
+
+    all_calls = [info for node in ast.walk(tree) if isinstance(node, ast.Call) for info in [_call_info(node)] if info]
+    registers = any(i["method"] == "POST" and path_matches(register_path, i["path"]) for i in all_calls)
+    logs_in = any(i["method"] == "POST" and path_matches(login_path, i["path"]) for i in all_calls)
+    protected = [i for i in all_calls if not _is_auth_or_public(i["path"], paths)]
+    if protected and not logs_in:
+        problems.append(f"korumalı uçlar çağrılıyor ama hiçbir test giriş yapmıyor (POST {login_path}); "
+                        f"token girişten alınmalı")
+    if logs_in and not registers:
+        problems.append(f"giriş yapılıyor ama kullanıcı önce kaydedilmiyor (POST {register_path}); "
+                        f"kayıtsız kullanıcının girişi 401 döner")
+
+    usernames: Dict[str, List[str]] = {}
+    for func in ast.walk(tree):
+        if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        is_test = func.name.startswith("test")
+        checks_401 = any(codes <= {401, 403} for _, codes in _status_assertions(func))
+        for node in ast.walk(func):
+            info = _call_info(node) if isinstance(node, ast.Call) else None
+            if not info:
+                continue
+            if (is_test and not info["has_headers"] and not global_headers and not checks_401
+                    and not _is_auth_or_public(info["path"], paths)):
+                problems.append(f"{func.name}: {info['method']} {info['path']} token olmadan çağrılıyor "
+                                f"(headers={{'Authorization': 'Bearer ' + token}} gönder)")
+            body = info["body"] if isinstance(info["body"], dict) else {}
+            name = body.get("username")
+            if info["method"] == "POST" and path_matches(register_path, info["path"]) and isinstance(name, str):
+                usernames.setdefault(name, []).append(func.name)
+        if is_test:
+            for info, codes in _status_assertions(func):
+                if (info["method"] == "POST" and path_matches(register_path, info["path"])
+                        and all(200 <= c < 300 for c in codes) and 201 not in codes):
+                    problems.append(f"{func.name}: POST {register_path} 201 döner ama test "
+                                    f"{'/'.join(str(c) for c in sorted(codes))} bekliyor (in (200, 201) kullan)")
+
+    test_names = {f.name for f in ast.walk(tree) if isinstance(f, ast.FunctionDef) and f.name.startswith("test")}
+    for name, funcs in usernames.items():
+        users = set(funcs) & test_names
+        helpers = set(funcs) - test_names
+        callers = {t.name for t in ast.walk(tree) if isinstance(t, ast.FunctionDef) and t.name in test_names
+                   for n in ast.walk(t) if isinstance(n, ast.Name) and n.id in helpers}
+        if len(users | callers) > 1:
+            problems.append(f"'{name}' kullanıcı adı birden fazla testte kaydediliyor; ikinci kayıt 409 döner "
+                            f"(her test için uuid ile benzersiz kullanıcı adı üret)")
     return problems
 
 
@@ -495,10 +608,14 @@ class TestingAgent(BaseAgent):
                     if off_contract:
                         raise ModelOutputError(
                             "Testler sözleşmede olmayan uç noktaları çağırıyor: " + ", ".join(off_contract))
-                    wrong_expectations = find_wrong_status_expectations(code, schemas)
+                    wrong_expectations = find_wrong_status_expectations(code, schemas, auth=bool(auth_paths(endpoints)))
                     if wrong_expectations:
                         raise ModelOutputError(
                             "Testlerin durum kodu beklentisi sözleşmeye uymuyor: " + "; ".join(wrong_expectations))
+                    auth_problems = find_auth_problems(code, endpoints)
+                    if auth_problems:
+                        raise ModelOutputError(
+                            "Testler giriş akışına uymuyor (kayıt -> giriş -> Bearer token): " + "; ".join(auth_problems))
             except ModelOutputError as exc:
                 if attempt < total_attempts:
                     logs.append(f"[{self.name}] Test doğrulama hatası (deneme {attempt}/{total_attempts}): {exc} "
@@ -596,16 +713,44 @@ class TestingAgent(BaseAgent):
             + "\n".join(lines) + "\n"
             "Do not invent other paths, versions (/api/v1/...) or methods.\n"
         )
+        paths = auth_paths(endpoints)
+        domain = {k: s for k, s in schemas.items() if not (paths and _is_auth_or_public(k[1], paths))}
         if schemas:
             rules += (
                 "STATUS CODES:\n"
                 "- A valid request sends EVERY field of the valid body above with the same value types;\n"
                 "  assert r.status_code in (200, 201).\n"
-                "- The only invalid request the contract defines is a body that LEAVES OUT a required field\n"
-                "  (or sends a text where a number is expected); FastAPI answers it with 422:\n"
-                "  assert r.status_code == 422.\n"
+            )
+            if any(s["required"] for s in domain.values()) or not domain:
+                rules += (
+                    "- The only invalid request the contract defines is a body that LEAVES OUT a required field\n"
+                    "  (or sends a text where a number is expected); FastAPI answers it with 422:\n"
+                    "  assert r.status_code == 422.\n"
+                )
+            else:
+                rules += (
+                    "- Every body field of these endpoints is optional: leaving a field out still answers 200.\n"
+                    "  The only body that answers 422 is a text where a number is expected.\n"
+                )
+            rules += (
                 "- Never expect 400/422 for empty strings, negative numbers, past dates or unknown ids:\n"
                 "  the contract does not forbid them, so the backend answers 200.\n"
+            )
+        if paths:
+            register_path, login_path = paths
+            rules += (
+                "AUTH — this API needs a logged-in user. Every endpoint except "
+                f"{register_path}, {login_path} and /health answers 401 without a token.\n"
+                "Put this helper at the top of the file and call it in every test that uses those endpoints:\n"
+                "    import uuid\n"
+                "    def auth_headers():\n"
+                "        username = 'user_' + uuid.uuid4().hex[:8]  # a new user per test: a second sign-up answers 409\n"
+                f"        r = client.post('{register_path}', json={{'username': username, 'password': 'secret123'}})\n"
+                "        assert r.status_code in (200, 201)  # sign-up answers 201\n"
+                f"        data = client.post('{login_path}', json={{'username': username, 'password': 'secret123'}}).json()\n"
+                "        return {'Authorization': 'Bearer ' + (data.get('token') or data.get('access_token'))}\n"
+                "- Send headers=headers (headers = auth_headers()) on EVERY other request.\n"
+                "- The only auth error test: the same request without headers answers 401.\n"
             )
         return rules
 
