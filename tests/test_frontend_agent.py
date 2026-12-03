@@ -23,7 +23,10 @@ from src.agents.frontend_agent import (
     check_fetch_against_contract,
     find_english_labels,
     find_fetch_calls,
+    action_endpoints,
+    app_name_stems,
     list_endpoints,
+    missing_actions,
     missing_list_loads,
     ModelOutputError,
     OllamaCallError,
@@ -352,10 +355,41 @@ class TestAppNameAndTurkishPrompt(unittest.TestCase):
         for title in ("Kütüphane", "Kütüphane Uygulaması", "Online Sistem"):
             with self.subTest(title=title), self.assertRaises(ModelOutputError) as ctx:
                 check_app_title(page_with(GOOD_BODY, title=title), club)
-            self.assertIn("gereksinimdeki uygulamayı anlatmıyor", str(ctx.exception))
-        for title in ("Kitap Kulübü", "KİTAP KULÜBÜ", "Kitap Kulübü Uygulaması", "Okuma Listesi"):
+            self.assertIn("uygulamanın adını kullanmıyor", str(ctx.exception))
+        for title in ("Kitap Kulübü", "KİTAP KULÜBÜ", "Kitap Kulübü Uygulaması"):
             with self.subTest(title=title):
                 self.assertEqual(check_app_title(page_with(GOOD_BODY, title=title), club), title)
+
+    def test_title_must_use_the_apps_own_name(self):
+        """Dec 3 (real model): a library page was titled 'Kitap Kulübü' (copied from the prompt example)."""
+        library = dict(FE_TASK, context_artifacts={"requirement": "Bir kütüphane uygulaması istiyorum. Üyeler "
+                                                                  "kitapları görebilsin ve ödünç alabilsin."})
+        for title in ("Kitap Kulübü", "Kitaplar", "Okuma Listesi"):
+            with self.subTest(title=title), self.assertRaises(ModelOutputError) as ctx:
+                check_app_title(page_with(GOOD_BODY, title=title), library)
+            self.assertIn("uygulamanın adını kullanmıyor", str(ctx.exception))
+        for title in ("Kütüphane", "Kütüphane Uygulaması", "KÜTÜPHANE"):
+            with self.subTest(title=title):
+                self.assertEqual(check_app_title(page_with(GOOD_BODY, title=title), library), title)
+
+    def test_app_name_stems(self):
+        self.assertEqual(app_name_stems("Bir kütüphane uygulaması istiyorum."), {"kütü"})
+        self.assertEqual(app_name_stems("Bir kafe için sipariş uygulaması istiyorum"), {"kafe", "sipa"})
+        self.assertEqual(app_name_stems("Bir restoran sipariş sistemi istiyorum"), {"rest", "sipa"})
+        self.assertEqual(app_name_stems("Notlarımı tutabileceğim bir sayfa"), set())
+
+    def test_without_an_app_name_any_requirement_word_is_enough(self):
+        notes = dict(FE_TASK, context_artifacts={"requirement": "Notlarımı tutabileceğim ve silebileceğim bir sayfa"})
+        self.assertEqual(check_app_title(page_with(GOOD_BODY, title="Notlarım"), notes), "Notlarım")
+        with self.assertRaises(ModelOutputError) as ctx:
+            check_app_title(page_with(GOOD_BODY, title="Kütüphane"), notes)
+        self.assertIn("gereksinimdeki uygulamayı anlatmıyor", str(ctx.exception))
+
+    def test_prompt_has_no_name_to_copy(self):
+        prompt = FrontendAgent(use_ollama=True).build_prompt(CONTRACT_TASK)
+        app_name_rule = prompt.split("APP NAME", 1)[1].split("\n", 1)[0]
+        for name in ("Kitap Kulübü", "Kütüphane", "Kafe Sipariş"):
+            self.assertNotIn(name, app_name_rule)
 
     def test_title_word_check_is_skipped_without_requirement(self):
         self.assertEqual(check_app_title(page_with(GOOD_BODY, title="Notlar"), FE_TASK), "Notlar")
@@ -368,7 +402,7 @@ class TestAppNameAndTurkishPrompt(unittest.TestCase):
         client = sequence_reply(wrong, right)
         art = FrontendAgent(use_ollama=True, llm_client=client).execute_task(club).output_artifacts
         self.assertEqual(art["app_title"], "Kitap Kulübü")
-        self.assertIn("gereksinimdeki uygulamayı anlatmıyor", client.calls[1])
+        self.assertIn("uygulamanın adını kullanmıyor", client.calls[1])
 
     def test_generic_title_is_rejected(self):
         for title in ("Frontend Interface", "Frontend UI", "Web App", ""):
@@ -406,6 +440,34 @@ class TestFetchContractCheck(unittest.TestCase):
     fetch('/api/v1/cart', {method: 'PUT'});
     fetch(url);
     """
+
+    def test_calls_through_helper_functions_are_seen(self):
+        """Dec 3 (real model): lists were loaded with fetchData('/books') -> fetch(path)."""
+        script = """
+        const API = '';
+        async function fetchData(path) {
+          const response = await fetch(path, { headers });
+          return response.json();
+        }
+        const api = async (url, options = {}) => (await fetch(API + url, options)).json();
+        function request(method, path, body) { return fetch(`${API}${path}`, { method, body }); }
+        async function returnBook(loanId) { await fetch(`/loans/${loanId}`, {method: 'DELETE'}); }
+        const books = await fetchData('/books');
+        await api('/loans', { method: 'POST', body: JSON.stringify({ book_id }) });
+        await request('PUT', '/books/' + id, data);
+        await returnBook(loan.id);
+        """
+        self.assertEqual(sorted(set(find_fetch_calls(script))),
+                         [("DELETE", "/loans/{}"), ("GET", "/books"), ("POST", "/loans"), ("PUT", "/books/{}")])
+
+    def test_helper_calls_count_for_lists_and_actions(self):
+        script = ("async function fetchData(path) { return (await fetch(path)).json(); }"
+                  "fetchData('/products'); fetch('/orders', {method: 'POST'});")
+        art = FrontendAgent(use_ollama=True, llm_client=fixed_reply(page_with(GOOD_BODY, script=script))
+                            ).execute_task(CONTRACT_TASK).output_artifacts
+        self.assertEqual(art["validation_retries"], 0)
+        self.assertEqual(art["contract_warnings"], [])
+        self.assertIn("GET /products", art["fetch_calls"])
 
     def test_fetch_calls_are_extracted(self):
         calls = find_fetch_calls(self.SCRIPT)
@@ -460,7 +522,8 @@ class TestFetchContractCheck(unittest.TestCase):
     def test_page_that_never_loads_the_main_list_is_asked_again(self):
         """Dec 1 (real model): the book club page never called GET /books, so no book was shown."""
         no_list = page_with(GOOD_BODY, script="fetch('/login', {method: 'POST'});")
-        with_list = page_with(GOOD_BODY, script="fetch('/login', {method: 'POST'}); fetch('/products');")
+        with_list = page_with(GOOD_BODY, script="fetch('/login', {method: 'POST'}); fetch('/products');"
+                                                "fetch('/orders', {method: 'POST'});")
         client = sequence_reply(no_list, with_list)
         art = FrontendAgent(use_ollama=True, llm_client=client).execute_task(CONTRACT_TASK).output_artifacts
         self.assertEqual(len(client.calls), 2)
@@ -476,7 +539,92 @@ class TestFetchContractCheck(unittest.TestCase):
         self.assertEqual(result.status, "SUCCESS")
         self.assertEqual(len(client.calls), 3)
         self.assertEqual(result.output_artifacts["contract_warnings"],
-                         ["Sayfa şu listeleri yüklemiyor (veriler ekranda görünmez): GET /products"])
+                         ["Sayfa şu listeleri yüklemiyor (veriler ekranda görünmez): GET /products",
+                          "Sayfa şu işlemleri sunmuyor (kullanıcı bunları yapamaz): POST /orders"])
+
+    LIBRARY_TASK = dict(FE_TASK, context_artifacts={
+        "requirement": "Kütüphane uygulaması: üyeler kitapları görsün ve ödünç alsın.",
+        "shared_contract": {"endpoints": [
+            {"method": "POST", "path": "/register", "request": ["username", "password"]},
+            {"method": "POST", "path": "/login", "request": ["username", "password"]},
+            {"method": "GET", "path": "/books"},
+            {"method": "POST", "path": "/loans", "request": ["book_id"]},
+            {"method": "DELETE", "path": "/loans/{loan_id}"},
+        ]},
+    })
+
+    def test_action_endpoints_skip_sign_up_and_log_in(self):
+        endpoints = [("POST", "/register"), ("POST", "/login"), ("POST", "/auth/token"), ("GET", "/books"),
+                     ("POST", "/loans"), ("DELETE", "/loans/{loan_id}"), ("PUT", "/books/{id}")]
+        self.assertEqual(action_endpoints(endpoints),
+                         [("POST", "/loans"), ("DELETE", "/loans/{loan_id}"), ("PUT", "/books/{id}")])
+        self.assertEqual(missing_actions("fetch('/loans/' + id, {method: 'DELETE'});", endpoints),
+                         ["POST /loans", "PUT /books/{id}"])
+
+    def test_page_without_the_borrow_action_is_asked_again(self):
+        """Dec 2 (library): books were listed but there was no 'Ödünç Al'; POST /loans was never called."""
+        no_borrow = page_with(GOOD_BODY, title="Kütüphane", script="fetch('/books');")
+        borrow = page_with(GOOD_BODY, title="Kütüphane",
+                           script="fetch('/books'); fetch('/loans', {method: 'POST', body: JSON.stringify({book_id})});"
+                                  "fetch('/loans/' + loanId, {method: 'DELETE'});")
+        client = sequence_reply(no_borrow, borrow)
+        result = FrontendAgent(use_ollama=True, llm_client=client).execute_task(self.LIBRARY_TASK)
+        self.assertEqual(result.status, "SUCCESS")
+        self.assertEqual(len(client.calls), 2)
+        retry = client.calls[1]
+        self.assertIn("işlemleri hiç kullanmıyor", retry)
+        self.assertIn("POST /loans (alanlar: book_id)", retry)
+        self.assertIn("DELETE /loans/{loan_id}", retry)
+        self.assertEqual(result.output_artifacts["contract_warnings"], [])
+        # sign-up / log-in were never called and that is fine (a note, not a retry)
+        self.assertEqual(result.output_artifacts["unused_endpoints"], ["POST /register", "POST /login"])
+
+    def test_missing_action_after_corrections_is_a_warning(self):
+        page = page_with(GOOD_BODY, title="Kütüphane", script="fetch('/books');")
+        client = sequence_reply(page)
+        result = FrontendAgent(use_ollama=True, llm_client=client).execute_task(self.LIBRARY_TASK)
+        self.assertEqual(result.status, "SUCCESS")
+        self.assertEqual(len(client.calls), 3)
+        self.assertEqual(result.output_artifacts["contract_warnings"],
+                         ["Sayfa şu işlemleri sunmuyor (kullanıcı bunları yapamaz): POST /loans, "
+                          "DELETE /loans/{loan_id}"])
+
+    def test_broken_last_correction_keeps_the_earlier_usable_page(self):
+        """Dec 3 (real model): pages 1-2 only missed the return button, page 3 came back truncated."""
+        usable = page_with(GOOD_BODY, title="Kütüphane", script="fetch('/books'); fetch('/loans', {method: 'POST'});")
+        truncated = "```html\n" + usable.split("<script>")[0] + "<script>fetch('/books'"
+        client = sequence_reply(usable, usable, truncated)
+        result = FrontendAgent(use_ollama=True, llm_client=client).execute_task(self.LIBRARY_TASK)
+        self.assertEqual(result.status, "SUCCESS")
+        self.assertEqual(len(client.calls), 3)
+        art = result.output_artifacts
+        self.assertIn("fetch('/loans'", art["files"][0]["content"])
+        self.assertEqual(art["contract_warnings"],
+                         ["Sayfa şu işlemleri sunmuyor (kullanıcı bunları yapamaz): DELETE /loans/{loan_id}"])
+        self.assertTrue(any("deneme 2'deki geçerli sayfa" in line for line in result.logs))
+
+    def test_broken_pages_only_still_fail(self):
+        broken = "```html\n<div>yarım"
+        result = FrontendAgent(use_ollama=True, llm_client=sequence_reply(broken)).execute_task(self.LIBRARY_TASK)
+        self.assertEqual(result.status, "FAILED")
+
+    def test_list_and_action_are_asked_in_one_message(self):
+        page = page_with(GOOD_BODY, title="Kütüphane", script="fetch('/login', {method: 'POST'});")
+        fixed = page_with(GOOD_BODY, title="Kütüphane",
+                          script="fetch('/books'); fetch('/loans', {method: 'POST'}); fetch('/loans/1', {method: 'DELETE'});")
+        client = sequence_reply(page, fixed)
+        FrontendAgent(use_ollama=True, llm_client=client).execute_task(self.LIBRARY_TASK)
+        self.assertEqual(len(client.calls), 2)
+        self.assertIn("listeleri hiç yüklemiyor", client.calls[1])
+        self.assertIn("işlemleri hiç kullanmıyor", client.calls[1])
+
+    def test_prompt_names_the_actions_to_offer(self):
+        prompt = FrontendAgent(use_ollama=True).build_prompt(self.LIBRARY_TASK)
+        line = prompt.split("MUST USE", 1)[1].split("\n", 1)[0]
+        self.assertIn("POST /loans (alanlar: book_id)", line)
+        self.assertIn("DELETE /loans/{loan_id}", line)
+        self.assertNotIn("/register", line)
+        self.assertNotIn("/login", line)
 
     def test_prompt_names_the_lists_to_load(self):
         prompt = FrontendAgent(use_ollama=True).build_prompt(CONTRACT_TASK)
@@ -493,12 +641,13 @@ class TestFetchContractCheck(unittest.TestCase):
 
     def test_placeholder_script_is_asked_again_once(self):
         empty = page_with(GOOD_BODY, script="// JavaScript code will be added here")
-        working = page_with(GOOD_BODY, script="fetch('/products').then(r => r.json());")
+        working = page_with(GOOD_BODY, script="fetch('/products').then(r => r.json());"
+                                              "fetch('/orders', {method: 'POST'});")
         client = sequence_reply(empty, working)
         art = FrontendAgent(use_ollama=True, llm_client=client).execute_task(CONTRACT_TASK).output_artifacts
         self.assertEqual(len(client.calls), 2)
         self.assertIn("fetch ile çağırmıyor", client.calls[1])
-        self.assertEqual(art["fetch_calls"], ["GET /products"])
+        self.assertEqual(art["fetch_calls"], ["GET /products", "POST /orders"])
         self.assertEqual(art["validation_retries"], 1)
 
     def test_page_without_any_fetch_gets_warning(self):
