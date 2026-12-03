@@ -43,6 +43,21 @@ DEFAULT_TASKS = {
     "TESTING": ("API tests", "Test the main endpoints of the shared contract."),
 }
 DEFAULT_MODEL = "qwen2.5:7b"
+# S5 (3 Dec): an attached project document can be long. The planner reads up to this many characters of
+# the requirement (MASTER_ANALYZER_MAX_CHARS) and asks Ollama for a context window that fits the prompt
+# and the answer; a short typed requirement keeps Ollama's default window, so the loaded model is reused.
+DEFAULT_MAX_REQUIREMENT_CHARS = 16000
+PLANNER_NUM_PREDICT = 1500
+OLLAMA_DEFAULT_CTX = 4096
+MAX_PLANNER_CTX = 16384
+# On the Master PC (GTX 1650, 4 GB: qwen2.5:7b runs half on the CPU, ~5 tokens/s) a 4.7k-character brief
+# took 174 s and a 2-page scanned brief hit the 180 s default timeout (3 Dec). A prompt with an attached
+# document, or one that needs a larger window, gets at least this long.
+LONG_PROMPT_TIMEOUT = 420
+DOCUMENT_MARKER = "--- Ekli belge:"
+DOCUMENT_HINT = ("(The requirement contains attached document text between '--- Ekli belge' and '--- Belge sonu' "
+                 "lines. Plan only the software the document asks for; ignore cover pages, course details, "
+                 "deadlines, grading and report-format instructions.)")
 
 CATEGORY_ALIASES = {
     "REQUIREMENTS": "REQUIREMENTS", "ARCHITECTURE": "REQUIREMENTS", "DESIGN": "REQUIREMENTS",
@@ -159,6 +174,23 @@ def _short(text: Any, limit: int) -> str:
     return " ".join(str(text or "").split())[:limit]
 
 
+def max_requirement_chars() -> int:
+    try:
+        value = int(os.getenv("MASTER_ANALYZER_MAX_CHARS") or DEFAULT_MAX_REQUIREMENT_CHARS)
+    except ValueError:
+        value = DEFAULT_MAX_REQUIREMENT_CHARS
+    return max(1000, value)
+
+
+def planner_num_ctx(prompt: str) -> Optional[int]:
+    """Context window for the planner prompt, or None when Ollama's default already fits it.
+    About 2 characters per token keeps Turkish text on the safe side."""
+    needed = len(prompt) // 2 + PLANNER_NUM_PREDICT + 256
+    if needed <= OLLAMA_DEFAULT_CTX:
+        return None
+    return min(MAX_PLANNER_CTX, -(-needed // 2048) * 2048)
+
+
 def _snake(text: Any) -> str:
     return re.sub(r"[^a-z0-9_]", "", re.sub(r"[\s\-]+", "_", str(text or "").strip().lower()))[:40]
 
@@ -208,8 +240,10 @@ class RequirementsAnalyzer:
 
     # ------------------------------------------------------------------ model
     def _plan_with_model(self, requirement_text: str, project_title: str) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
-        prompt = PROMPT.format(max_tasks=MAX_LLM_TASKS, title=_short(project_title, 120),
-                               requirement=str(requirement_text or "")[:4000])
+        requirement = str(requirement_text or "")[:max_requirement_chars()]
+        if DOCUMENT_MARKER in requirement:
+            requirement = f"{DOCUMENT_HINT}\n{requirement}"
+        prompt = PROMPT.format(max_tasks=MAX_LLM_TASKS, title=_short(project_title, 120), requirement=requirement)
         raw = self._llm_client(prompt) if self._llm_client else self._call_ollama(prompt)
         data = self._parse_json(raw)
         tasks = self.normalize_tasks(data.get("tasks"))
@@ -217,13 +251,18 @@ class RequirementsAnalyzer:
         return tasks, contract
 
     def _call_ollama(self, prompt: str) -> str:
+        options = {"temperature": 0.1, "seed": 42, "num_predict": PLANNER_NUM_PREDICT}
+        num_ctx = planner_num_ctx(prompt)
+        if num_ctx:
+            options["num_ctx"] = num_ctx
         body = json.dumps({"model": self.model, "prompt": prompt, "stream": False, "format": "json",
-                           "keep_alive": "30m",
-                           "options": {"temperature": 0.1, "seed": 42, "num_predict": 1500}}).encode("utf-8")
+                           "keep_alive": "30m", "options": options}).encode("utf-8")
         req = urllib.request.Request(f"{self.host}/api/generate", data=body,
                                      headers={"Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            long_prompt = bool(num_ctx) or DOCUMENT_MARKER in prompt
+            timeout = max(self.timeout, LONG_PROMPT_TIMEOUT) if long_prompt else self.timeout
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode("utf-8")).get("response", "")
         except urllib.error.HTTPError as exc:
             raise DecompositionError(f"HTTP_{exc.code}") from exc

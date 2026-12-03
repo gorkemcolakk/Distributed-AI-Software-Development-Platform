@@ -92,6 +92,24 @@ def check_remote_backend_output(category: str, agent: Any, raw_files: List[Any])
 
 
 SKELETON_HEADER = "BACKEND SKELETON (complete it, keep the plumbing):"
+# S5 (3 Dec): an attached document can make the requirement tens of thousands of characters long. The
+# planner reads all of it; the agents get its beginning only, because they cut their whole context to
+# 4000-6000 characters and the shared contract comes after the requirement there.
+AGENT_REQUIREMENT_CHARS = 1500
+AGENT_REQUIREMENT_CUT = ("[...] (long requirement shortened: the Master planner read all of it, "
+                         "follow the shared_contract)")
+
+
+def requirement_for_agents(requirement_text: str) -> str:
+    """The requirement as the agents see it: unchanged when short, otherwise its beginning plus a note."""
+    text = str(requirement_text or "")
+    if len(text) <= AGENT_REQUIREMENT_CHARS:
+        return text
+    head = text[:AGENT_REQUIREMENT_CHARS]
+    space = max(head.rfind(" "), head.rfind("\n"))
+    if space > AGENT_REQUIREMENT_CHARS // 2:
+        head = head[:space]
+    return f"{head.rstrip()}\n{AGENT_REQUIREMENT_CUT}"
 
 
 def restore_backend_plumbing(dispatch_task: Dict[str, Any], raw_files: List[Any],
@@ -548,7 +566,7 @@ class MasterOrchestrator:
         assignment_by_id = {}
         agent_ids = self._agent_ids()
         workspace = RunWorkspace(run_id, root=self.workspace_root) if self.write_artifacts else None
-        project_context = {"project_title": project_title, "requirement": requirement_text}
+        project_context = {"project_title": project_title, "requirement": requirement_for_agents(requirement_text)}
         # S4-07: every agent gets the same entity / field / endpoint names from the Master model
         if decomposition.get("shared_contract"):
             project_context["shared_contract"] = decomposition["shared_contract"]

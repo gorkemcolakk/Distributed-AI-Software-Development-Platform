@@ -2,6 +2,7 @@ import os
 import json
 import time
 import html
+import inspect
 import urllib.request
 import urllib.error
 import socket
@@ -291,6 +292,13 @@ try:
     ENGINE_ERROR = None
 except Exception as _e:  # motor yüklenemezse arayüz DEMO VERİSİ moduna düşer
     ENGINE_ERROR = _e
+
+try:  # S5: gereksinime proje belgesi eklenebilir (PDF, Word, TXT/MD, görsel)
+    from src.master import document_reader
+    from src.master.analyzer import max_requirement_chars
+    DOCS_ERROR = None
+except Exception as _e:  # belge okuyucu yoksa ek alanı gösterilmez, metin girişi aynen çalışır
+    document_reader, DOCS_ERROR = None, _e
 
 # config'teki agent_id -> motor sınıfı. Puanlar/model/ad sınıftan değil config'ten alınır.
 AGENT_CLASSES = ({
@@ -586,6 +594,19 @@ st.markdown("""
 
     .char-count { text-align: right; color: #6B7280; font-size: .8rem; margin-top: -6px; }
     .char-count.warn { color: #FBBF24; }
+
+    /* S5: gereksinime eklenen belgeler (sohbet eki gibi) */
+    .att { display: flex; align-items: flex-start; gap: 10px; background: #0F1524; border: 1px solid #1F2A40;
+        border-radius: 10px; padding: 9px 12px; margin: 6px 0; }
+    .att .ico { font-size: 1.25rem; line-height: 1.4; }
+    .att .body { flex: 1; min-width: 0; }
+    .att .name { color: #F3F4F6; font-weight: 600; overflow-wrap: anywhere; }
+    .att .meta { color: #9CA3AF; font-size: .82rem; }
+    .att .badge { display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: .72rem; font-weight: 700;
+        margin-left: 6px; background: rgba(79,172,254,.15); color: #4FACFE; vertical-align: 1px; }
+    .att .note { color: #FBBF24; font-size: .82rem; margin-top: 3px; }
+    .att.bad { border-color: rgba(248,113,113,.45); }
+    .att.bad .note { color: #F87171; }
     .task-card:hover { border-color: #2A3B5F; }
     .task-card .task-reason { margin: -6px 0 14px 0; padding: 8px 12px; border-radius: 8px; font-size: .9rem;
         background: color-mix(in srgb, var(--sc) 10%, transparent); color: var(--sc); }
@@ -994,8 +1015,9 @@ def a2a_label(ag):
     return " · /task (A2A kartı yok)"
 
 
-def run_engine(requirement, live):
-    """Gerçek MasterOrchestrator'ı çalıştırır; sonucu session_state'e yazar."""
+def run_engine(requirement, live, title=None):
+    """Gerçek MasterOrchestrator'ı çalıştırır; sonucu session_state'e yazar.
+    title: proje adı (belge eklendiğinde not ya da dosya adından gelir); yoksa gereksinimin başı."""
     agents, skipped = build_agents()
     for ag in agents:  # uzak işçiler: görev dağıtılmadan önce /health, rol ve token kontrolü
         if isinstance(ag, RemoteAgentProxy):
@@ -1043,7 +1065,7 @@ def run_engine(requirement, live):
                 live.write(f"↳ Başarısız: {res.error_message}")
 
         ag.execute_task = wrapped
-    title = " ".join(requirement.split())[:60] or "Generated Software System"
+    title = title or " ".join(requirement.split())[:60] or "Generated Software System"
     # S4-07: görevleri Master modeli (qwen2.5:7b) böler; MASTER_ANALYZER_USE_OLLAMA=false ise sabit şablon
     use_llm = os.getenv("MASTER_ANALYZER_USE_OLLAMA", "true").strip().lower() not in ("0", "false", "no", "off")
     live.write(f"🧠 Master Agent ({OLLAMA_MODEL}) gereksinimi görevlere bölüyor..." if use_llm
@@ -1384,26 +1406,94 @@ def _use_example():
     st.session_state["req_example"] = None
 
 
+ATTACHMENT_ICONS = {"PDF": "📕", "Word": "📘", "Metin": "📄", "Görsel": "🖼️"}
+
+
+@st.cache_data(show_spinner=False, max_entries=24)
+def read_attachment(name, data):
+    """Eklenen belgenin metni (OCR yavaş olabilir: aynı dosya her etkileşimde yeniden okunmaz)."""
+    return document_reader.read_document(name, data)
+
+
+def _fmt(n):
+    return f"{n:,}".replace(",", ".")
+
+
+def attachment_html(doc):
+    """Eklenen belge satırı: ad, tür, sayfa, okunan karakter, OCR rozeti, uyarılar."""
+    if doc.error:
+        meta, notes, cls = doc.kind, [doc.error], " bad"
+    else:
+        parts = [doc.kind] + ([f"{doc.pages} sayfa"] if doc.pages else []) + (
+            [f"{_fmt(len(doc.text))} karakter okundu"] if doc.text else ["metin okunamadı"])
+        meta, notes, cls = " · ".join(parts), list(doc.notes), "" if doc.ok else " bad"
+    badge = f'<span class="badge">OCR · {doc.ocr_pages} sayfa</span>' if doc.ocr_pages else ""
+    note_html = "".join(f'<div class="note">⚠️ {html.escape(n)}</div>' for n in notes)
+    return (f'<div class="att{cls}"><div class="ico">{ATTACHMENT_ICONS.get(doc.kind, "📎")}</div>'
+            f'<div class="body"><div class="name">{html.escape(doc.name)}{badge}</div>'
+            f'<div class="meta">{html.escape(meta)}</div>{note_html}</div></div>')
+
+
 st.markdown('<div class="section-title">📝 Gereksinim</div>', unsafe_allow_html=True)
-st.markdown('<div class="section-hint">Ne inşa etmek istediğinizi düz bir dille yazın; Master Agent bunu görevlere bölüp '
-            'uygun ajanlara dağıtır. Hızlı başlamak için bir örnek seçebilirsiniz.</div>', unsafe_allow_html=True)
+st.markdown('<div class="section-hint">Ne inşa etmek istediğinizi düz bir dille yazın ya da proje tanımını belge olarak '
+            'ekleyin; Master Agent bunu görevlere bölüp uygun ajanlara dağıtır. Hızlı başlamak için bir örnek '
+            'seçebilirsiniz.</div>', unsafe_allow_html=True)
 st.pills("Örnek gereksinimler", list(EXAMPLE_REQUIREMENTS), key="req_example", on_change=_use_example,
          label_visibility="collapsed")
 requirement_input = st.text_area(
     "Gereksinim:", height=150, label_visibility="collapsed", key="req_text",
-    placeholder="Örnek: Kullanıcıların hesap açabileceği, kitap arayabileceği bir kütüphane altyapısı istiyorum...")
-_n = len(requirement_input or "")
-st.markdown(f'<div class="char-count{" warn" if _n > REQ_MAX else ""}">'
-            f'{_n:,} / {REQ_MAX:,} karakter</div>'.replace(",", "."), unsafe_allow_html=True)
+    placeholder="Örnek: Kullanıcıların hesap açabileceği, kitap arayabileceği bir kütüphane altyapısı istiyorum... "
+                "(Belge eklerseniz buraya kısa bir not yazabilir ya da boş bırakabilirsiniz.)")
+
+attachments = []
+if document_reader is not None:
+    # Yükleme sınırı okuyucunun sınırıyla aynı; max_upload_size eski Streamlit sürümlerinde yok
+    _size_arg = ({"max_upload_size": document_reader.MAX_FILE_BYTES // (1024 * 1024)}
+                 if "max_upload_size" in inspect.signature(st.file_uploader).parameters else {})
+    uploads = st.file_uploader(
+        "📎 Proje belgesi ekle (isteğe bağlı)", type=[s.lstrip(".") for s in document_reader.SUPPORTED_SUFFIXES],
+        accept_multiple_files=True, key="req_files", **_size_arg,
+        help="PDF, Word (.docx), TXT, MD ya da PNG/JPG. Belgenin metni gereksinim olarak Master Agent'a gider; "
+             "taranmış (resim) sayfalar Tesseract OCR kuruluysa okunur.")
+    for _up in uploads or []:
+        with st.spinner(f"{_up.name} okunuyor..."):
+            attachments.append(read_attachment(_up.name, _up.getvalue()))
+    for _doc in attachments:
+        st.markdown(attachment_html(_doc), unsafe_allow_html=True)
+_readable = [d for d in attachments if d.ok]
+if _readable:
+    with st.expander("Belgelerden okunan metin", expanded=False):
+        for _doc in _readable:
+            st.caption(_doc.name)
+            st.text(_doc.text[:4000] + ("\n[...]" if len(_doc.text) > 4000 else ""))
+
+_note_n = len(requirement_input or "")
+_doc_n = sum(len(d.text) for d in _readable)
+if _readable:
+    _limit = max_requirement_chars()
+    _total = len(document_reader.compose_requirement(requirement_input or "", _readable, limit=10 ** 9))
+    _count = (f'{_fmt(_note_n)} karakter not · {len(_readable)} belge, {_fmt(_doc_n)} karakter'
+              + (f' · uzun: planlayıcı ilk {_fmt(_limit)} karakteri okur' if _total > _limit else ''))
+    _warn = _total > _limit
+else:
+    _count, _warn = f'{_fmt(_note_n)} / {_fmt(REQ_MAX)} karakter', _note_n > REQ_MAX
+st.markdown(f'<div class="char-count{" warn" if _warn else ""}">{_count}</div>', unsafe_allow_html=True)
 
 if ENGINE_ERROR is not None:
     st.warning(f"Master Agent motoru yüklenemedi ({ENGINE_ERROR}). Sonuçlar DEMO VERİSİ olarak gösterilecek.")
 
 if st.button("🚀 Analiz et ve ajanlara dağıt", use_container_width=True, type="primary"):
+    run_title = None
+    if _readable:  # belge(ler) eklendi: not + belge metni tek gereksinim olur
+        run_title = document_reader.requirement_title(requirement_input or "", _readable)
+        requirement_input = document_reader.compose_requirement(requirement_input or "", _readable)
+    elif attachments and not (requirement_input or "").strip():
+        st.warning("📎 Eklenen belgeden metin okunamadı; belgenin altındaki uyarıya bakın ya da gereksinimi yazın.")
+        st.stop()
     try:
         cleaned_req = validate_requirement_text(requirement_input) if ENGINE_ERROR is None else requirement_input.strip()
         if not cleaned_req:
-            st.warning("✍️ Analiz için önce bir gereksinim metni girin ya da yukarıdan bir örnek seçin.")
+            st.warning("✍️ Analiz için önce bir gereksinim metni girin, bir belge ekleyin ya da yukarıdan bir örnek seçin.")
             st.stop()
     except InputValidationError as val_err:
         st.warning(f"⚠️ {val_err.reason}")
@@ -1421,8 +1511,11 @@ if st.button("🚀 Analiz et ve ajanlara dağıt", use_container_width=True, typ
             state.decomp_demo, state.decomp_label = d_demo, d_label
     if ENGINE_ERROR is None:
         live = st.status("Master Agent motoru çalışıyor...", expanded=True)
+        for _doc in _readable:
+            live.write(f"📎 Ekli belge: {_doc.name} ({_fmt(len(_doc.text))} karakter"
+                       + (f", {_doc.ocr_pages} sayfa OCR" if _doc.ocr_pages else "") + ")")
         try:
-            run_engine(cleaned_req, live)
+            run_engine(cleaned_req, live, title=run_title)
         except Exception as e:
             live.update(label="Motor hata verdi", state="error")
             safe_err = redact_secrets(f"{type(e).__name__}: {e}") if ENGINE_ERROR is None else f"{type(e).__name__}: {e}"

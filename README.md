@@ -171,6 +171,12 @@ streamlit run master_agent_projesi/app.py
 ```
 Open the browser interface, enter a software requirement (or load `docs/model_tests/sample_requirement.md`), and click **"🚀 Analiz et ve ajanlara dağıt"**. Generated project files are written under `workspaces/{run_id}/`.
 
+**Attaching a project document.** Instead of (or next to) the typed requirement you can attach the project brief with **"📎 Proje belgesi ekle"**: PDF, Word (`.docx`), TXT, MD, PNG or JPG, up to 15 MB each. The text is read on the Master (`src/master/document_reader.py`) and planned from in full; the agents only get its beginning, since they work from the shared contract. Scanned PDFs and photos need [Tesseract OCR](https://github.com/UB-Mannheim/tesseract/wiki) on the Master machine, with the Turkish language data:
+```powershell
+winget install --id UB-Mannheim.TesseractOCR -i   # tick "Additional language data" > Turkish
+```
+Tesseract is found in its default folder, on `PATH` or through `TESSERACT_CMD`; without it the UI says which pages could not be read. `MASTER_ANALYZER_MAX_CHARS` (default 16000) limits how much of a long document the planner reads. Sample briefs to try it with are in `docs/ornek_belgeler/` (a Word file and a scanned PDF of the same library brief).
+
 ### 4. Run Distributed Worker HTTP Nodes (Multi-Machine / Tailscale)
 Each team member can start their specialized worker node on a dedicated port with Bearer Token protection:
 

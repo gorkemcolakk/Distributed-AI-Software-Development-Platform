@@ -9,3 +9,6 @@ fastapi
 httpx
 uvicorn
 pytest
+# Requirement documents attached in the UI: PDF text, and rendering scanned pages for Tesseract OCR
+pypdf>=5.0.0
+pypdfium2>=4.30.0
