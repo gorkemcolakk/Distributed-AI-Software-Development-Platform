@@ -1177,6 +1177,13 @@ def render_smoke_test(smoke):
             st.dataframe(rows, use_container_width=True, hide_index=True)
         if smoke.get("backend_file"):
             st.caption(f"Denenen dosya: {smoke['backend_file']} (çalışma alanının geçici kopyasında)")
+        page = smoke.get("page") or {}
+        if page.get("source") == "master":  # 3 Dec: the agent's page was not usable
+            st.warning("🖥️ Ajanın sayfası kullanılamıyordu (" + "; ".join(page.get("problems") or []) + "). "
+                       f"Master'ın çalışan sayfası {page.get('served')} olarak yazıldı; ajanın sayfası "
+                       f"{page.get('agent_page')} olarak klasörde duruyor.")
+        elif page.get("source") == "agent" and not page.get("problems"):
+            st.caption(f"🖥️ Sayfa kontrolü: {page.get('served')} kullanılabilir (kayıt, giriş, token, listeler, işlemler).")
 
 
 def render_generated_tests(result):
@@ -1514,8 +1521,10 @@ if state.report:
     if state.mode == "engine":
         with tabs["📁 Üretilen dosyalar"]:
             if file_rows:
+                # 3 Dec: zip what is on disk (repaired backend, Master page, run note), not the first answers
+                zip_rows = run_export.workspace_files(report.get("workspace_path")) or file_rows
                 zip_name, zip_bytes, zip_count = run_export.build_run_zip(
-                    report.get("project_title"), file_rows, fallback_name=str(report.get("run_id") or "proje"))
+                    report.get("project_title"), zip_rows, fallback_name=str(report.get("run_id") or "proje"))
                 c1, c2 = st.columns([3, 2], vertical_alignment="center")
                 c1.markdown(f"**{len(file_rows)} dosya üretildi**")
                 if report.get("workspace_path"):

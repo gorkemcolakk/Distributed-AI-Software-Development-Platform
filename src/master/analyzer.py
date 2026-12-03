@@ -120,9 +120,15 @@ Rules:
 - Every thing the user creates, rates, reviews, books or joins is its own entity with its own table
   (e.g. reviews with rating and comment, enrollments with user_id and class_id). Do not drop features.
 - Every action verb in the requirement (borrow, return, join, attend, book, cancel, rate, comment...) is its own
-  endpoint, e.g. POST /events/{{id}}/attend or POST /loans. Before writing the contract, list the requirement's
-  actions to yourself and check that each one has an endpoint.
-- Tables of things a logged-in user creates or joins have a user_id field.
+  endpoint, e.g. POST /events/{{id}}/attend or POST /loans. Undo actions count too: return / iade
+  (POST /loans/{{id}}/return), cancel / iptal (POST /orders/{{id}}/cancel). Before writing the contract, list the
+  requirement's verbs to yourself (Turkish: al, ver, iade et, katıl, iptal et, puanla, yorum yap...) and check
+  that each one has an endpoint.
+- Joining / borrowing / attending / ordering links the user to a thing: store it in its own table with user_id
+  and the thing's id (attendances: user_id, event_id; loans: user_id, book_id) and add a GET endpoint that lists
+  the logged-in user's own rows (GET /attendances, GET /loans). "I can see what I joined / borrowed" needs it.
+- Tables of things a logged-in user creates or joins have a user_id field. The users table has no user_id.
+  user_id is never a request field: the backend takes it from the login token.
 - The contract is shared by every agent: 1 to 5 entities, snake_case table and field names, 3 to 10 endpoints
   that cover every feature in the requirement. Every entity users create or change has a POST (or PUT) endpoint,
   every list or search has a GET endpoint. "request" lists the body or query field names, "response" names what comes back.
@@ -349,6 +355,8 @@ class RequirementsAnalyzer:
                     fields.append({"name": _snake(f.get("name")), "type": _short(f.get("type") or "text", 20).lower()})
                 elif isinstance(f, str) and _snake(f):
                     fields.append({"name": _snake(f), "type": "text"})
+            if table in AUTH_TABLES:  # 3 Dec: the planner gave users a user_id field
+                fields = [f for f in fields if f["name"] != "user_id"]
             if name and table and fields:
                 entities.append({"name": name, "table": table, "fields": fields[:10]})
         endpoints = []
@@ -359,7 +367,9 @@ class RequirementsAnalyzer:
             path = str(ep.get("path") or "").strip()
             if method in ("GET", "POST", "PUT", "PATCH", "DELETE") and path.startswith("/"):
                 entry = {"method": method, "path": path[:80], "description": _short(ep.get("description"), 120)}
-                request = [_snake(f) for f in (ep.get("request") or []) if isinstance(f, str) and _snake(f)]
+                # 3 Dec: the planner listed user_id as a request field; it comes from the login token
+                request = [_snake(f) for f in (ep.get("request") or []) if isinstance(f, str) and _snake(f)
+                           and _snake(f) != "user_id"]
                 if request:  # S5: request/response shape so tests call what the backend really serves
                     entry["request"] = request[:10]
                 if ep.get("response"):

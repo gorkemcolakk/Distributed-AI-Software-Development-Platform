@@ -67,6 +67,32 @@ def build_run_zip(project_title: Optional[str], files: Iterable[Dict], fallback_
     return f"{name}.zip", buffer.getvalue(), count
 
 
+SKIP_SUFFIXES = (".db", ".db-wal", ".db-shm", ".db-journal", ".pyc", ".sqlite", ".sqlite3")
+SKIP_DIRS = {"__pycache__", ".pytest_cache"}
+
+
+def workspace_files(workspace_path) -> list:
+    """
+    S5 (3 Dec, Görkem): the files of a run as they are ON DISK. The zip used the agents' first answers,
+    so the backend the Master repaired after the smoke test, the Master's page and the run note were missing.
+    Runtime files (app.db, caches) are skipped. Returns [] when the folder does not exist.
+    """
+    root = Path(workspace_path) if workspace_path else None
+    if root is None or not root.is_dir():
+        return []
+    rows = []
+    for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root)
+        if (not path.is_file() or any(part in SKIP_DIRS for part in rel.parts)
+                or path.name.lower().endswith(SKIP_SUFFIXES)):
+            continue
+        try:
+            rows.append({"file": rel.as_posix(), "content": path.read_text(encoding="utf-8")})
+        except (OSError, UnicodeDecodeError):
+            continue
+    return rows
+
+
 def build_telemetry_json_export(project_title: Optional[str] = None,
                                 db_path: Optional[str] = None,
                                 run_id: Optional[str] = None) -> Tuple[str, bytes, int]:

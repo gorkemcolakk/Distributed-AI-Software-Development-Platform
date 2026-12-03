@@ -283,7 +283,9 @@ class TestPipelineOutputsAreValid(unittest.TestCase):
 
             self.assertEqual(report["system_status"], "COMPLETED")
             run_dir = Path(report["workspace_path"])
-            written = sorted(p for p in run_dir.rglob("*") if p.is_file())
+            # 3 Dec: the Master adds its own run note (and index.html when the agent's page is unusable)
+            written = sorted(p for p in run_dir.rglob("*") if p.is_file()
+                             and p.name not in ("NASIL_CALISTIRILIR.md", "index.html"))
             self.assertTrue(written, "pipeline wrote no files")
             suffixes = {p.suffix for p in written}
             self.assertTrue({".py", ".sql", ".html"} <= suffixes, suffixes)

@@ -35,7 +35,7 @@ from src.contracts import (
     normalize_worker_status,
     validate_master_tasks,
 )
-from src.master import db_manager, generated_tests, scaffold, smoke_test
+from src.master import db_manager, generated_tests, page_scaffold, scaffold, smoke_test
 from src.security.error_classification import classify_task_result, ErrorKind
 from src.security.input_validation import validate_requirement_text
 from src.security.output_sanitizer import redact_secrets, safe_log_message
@@ -117,7 +117,31 @@ def restore_backend_plumbing(dispatch_task: Dict[str, Any], raw_files: List[Any]
         if restored is not None:
             entry["content"] = restored
             fixed.append(str(entry.get("filename") or entry.get("path")))
+        entry["content"] = scaffold.ensure_main_block(str(entry.get("content") or ""))
     return fixed
+
+
+RUN_NOTE = "NASIL_CALISTIRILIR.md"
+
+
+def run_note(project_title: str, backend: Optional[str], tests: List[str]) -> str:
+    """3 Dec: how to start the delivered app (the team opened the HTML file directly and saw errors)."""
+    lines = [f"# {project_title}", "",
+             "Bu klasör Distributed AI Software Development Platform tarafından üretildi.", "",
+             "## Çalıştırma", "",
+             "1. Python 3.10 ya da üstü kurulu olmalı.",
+             "2. Bu klasörde bir terminal açıp gerekli paketleri kurun:", "",
+             "   ```", "   pip install fastapi uvicorn", "   ```", ""]
+    if backend:
+        lines += ["3. Uygulamayı başlatın:", "", "   ```", f"   python {backend}", "   ```", "",
+                  "4. Tarayıcıda http://127.0.0.1:8000 adresini açın. Kayıt olun, giriş yapın ve uygulamayı kullanın.",
+                  "", "8000 portu doluysa başka port verin (PowerShell): `$env:PORT=8080; python " + backend + "`", "", "HTML dosyasını çift tıklayarak açmayın: sayfa verileri sunucudan alır, sunucu olmadan çalışmaz.", ""]
+    else:
+        lines += ["Bu çalıştırmada backend dosyası üretilemedi.", ""]
+    if tests:
+        lines += ["## Testler", "", "   ```", "   pip install pytest httpx", "   python -m pytest " + " ".join(tests),
+                  "   ```", ""]
+    return "\n".join(lines)
 
 
 def _now_iso() -> str:
@@ -866,8 +890,11 @@ class MasterOrchestrator:
                              None)
         execution_ms = _ms(time.perf_counter() - execution_t0)
         checks_t0 = time.perf_counter()
+        page_result = self._ensure_page(workspace, decomposition.get("shared_contract"), project_title)
         smoke_result = self._smoke_and_repair(workspace, decomposition.get("shared_contract"), run_id,
                                               task_map, assignments)
+        if smoke_result is not None and page_result is not None:
+            smoke_result = dict(smoke_result, page=page_result)
         smoke_ms = _ms(time.perf_counter() - checks_t0)
         tests_t0 = time.perf_counter()
         generated_tests_result = self._generated_tests(workspace)
@@ -897,6 +924,8 @@ class MasterOrchestrator:
             "conflicts": run_conflicts,
             # S5: does the delivered app actually answer? (opt-in, it runs model-written code)
             "smoke_test": smoke_result,
+            # S5 (3 Dec): is the page usable, and which page GET / serves (the agent's or the Master's)
+            "page_check": page_result,
             # S5-01: where the time went (planning vs execution vs checks) and each task's start / end
             "telemetry": telemetry,
             # S5-06: how many of the generated tests pass against the generated backend (same opt-in)
@@ -989,6 +1018,7 @@ class MasterOrchestrator:
                 if contract:
                     candidate = (scaffold.restore_plumbing(candidate, scaffold.backend_skeleton(contract))
                                  or candidate)
+                candidate = scaffold.ensure_main_block(candidate)
                 workspace.write_files([{"filename": relative, "content": candidate}], owner=original["task_id"])
                 trial = self._smoke_test(workspace, contract) or {"status": "FAILED", "checks": []}
             except Exception as exc:  # a failed repair must never break the run report
@@ -1013,6 +1043,48 @@ class MasterOrchestrator:
         best["repair"] = repair
         logger.info("Smoke repair by %s: %s after %d round(s)", agent.name, repair["outcome"], len(repair["rounds"]))
         return best
+
+    @staticmethod
+    def _ensure_page(workspace, contract, project_title: str) -> Optional[Dict[str, Any]]:
+        """
+        S5 (3 Dec): the library run's page could not sign up (wrong body keys) and loaded its list without the
+        token. When the Frontend agent's page has such problems (page_scaffold.check_page), the Master's
+        working page is written as index.html (GET / serves it); the agent's page stays in the folder.
+        Also writes the run note. Never breaks the run report.
+        """
+        if workspace is None:
+            return None
+        try:
+            root = workspace.path
+            backend = smoke_test.find_backend(root)
+            # The page is only reachable when the backend serves GET / (the Master's skeleton always does)
+            serves_page = bool(backend) and '@app.get("/"' in backend.read_text(encoding="utf-8", errors="replace")
+            pages = sorted(root.rglob("*.htm*"), key=lambda p: (p.name == page_scaffold.INDEX_PAGE, str(p)))
+            agent_page = pages[0] if pages else None
+            text = agent_page.read_text(encoding="utf-8", errors="replace") if agent_page else None
+            problems = page_scaffold.check_page(text, contract) if contract else []
+            result = {"agent_page": agent_page.relative_to(root).as_posix() if agent_page else None,
+                      "problems": problems, "served": None}
+            if problems and contract and serves_page:
+                index = root / page_scaffold.INDEX_PAGE
+                if index.exists():  # the agent named its page index.html: keep it under another name
+                    workspace.write_files([{"filename": "agent_index.html", "content": text or ""}], owner="master-page")
+                    result["agent_page"] = "agent_index.html"
+                index.write_text(page_scaffold.page_skeleton(contract, project_title), encoding="utf-8")
+                result["served"] = page_scaffold.INDEX_PAGE
+                result["source"] = "master"
+                logger.info("Frontend page not usable (%s); Master page written as index.html", "; ".join(problems))
+            else:
+                result["served"], result["source"] = result["agent_page"], "agent" if agent_page else None
+            tests = sorted(p.relative_to(root).as_posix() for p in root.rglob("test_*.py"))
+            workspace.write_files([{"filename": RUN_NOTE,
+                                    "content": run_note(project_title,
+                                                        backend.relative_to(root).as_posix() if backend else None,
+                                                        tests)}], owner="master-note")
+            return result
+        except Exception as exc:  # the page check must never break the run report
+            logger.warning("Page check failed: %s", exc)
+            return {"problems": [f"sayfa kontrolü çalışmadı: {exc}"], "served": None, "source": None}
 
     @staticmethod
     def _generated_tests(workspace) -> Optional[Dict[str, Any]]:
