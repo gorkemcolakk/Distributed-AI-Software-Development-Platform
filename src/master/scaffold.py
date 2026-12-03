@@ -15,6 +15,7 @@ call; the model still writes everything that is specific to the requirement.
 
 from __future__ import annotations
 
+import ast
 import re
 from typing import Any, Dict, List, Optional
 
@@ -22,6 +23,7 @@ AUTH_PATHS = ("/register", "/login")
 TYPE_MAP = {"integer": "INTEGER", "int": "INTEGER", "real": "REAL", "float": "REAL", "decimal": "REAL",
             "numeric": "REAL", "number": "REAL", "boolean": "INTEGER", "bool": "INTEGER"}
 PY_TYPES = {"INTEGER": "int", "REAL": "float"}
+AUTH_TABLES = ("users", "user", "accounts")
 
 
 def _ident(name: Any) -> str:
@@ -43,6 +45,27 @@ def _table_sql(entity: Dict[str, Any]) -> str:
         kind = TYPE_MAP.get(str(field.get("type") if isinstance(field, dict) else "").lower(), "TEXT")
         cols.append(f"{name} {kind}")
     return f"CREATE TABLE IF NOT EXISTS {table} ({', '.join(cols)})"
+
+
+def _contract_columns(contract: Dict[str, Any]) -> Dict[str, Dict[str, str]]:
+    """
+    2 Dec: the Database agent's schema.sql runs first, so CREATE TABLE IF NOT EXISTS does not touch a table it
+    already made; a contract field it left out (recipes and events without user_id) made every query on it fail
+    with 500. Every contract column, plus user_id on every domain table (current_user gives the endpoints a user
+    id to store), is added with ALTER TABLE when it is missing.
+    """
+    columns: Dict[str, Dict[str, str]] = {}
+    for entity in contract.get("entities") or []:
+        table = _ident(entity.get("table") or entity.get("name"))
+        cols = columns.setdefault(table, {})
+        for field in entity.get("fields") or []:
+            name = _ident(field.get("name") if isinstance(field, dict) else field)
+            if name != "id":
+                kind = str(field.get("type") if isinstance(field, dict) else "").lower()
+                cols.setdefault(name, TYPE_MAP.get(kind, "TEXT"))
+        if table not in AUTH_TABLES:
+            cols.setdefault("user_id", "INTEGER")
+    return columns
 
 
 def _field_types(contract: Dict[str, Any]) -> Dict[str, str]:
@@ -67,6 +90,7 @@ def backend_skeleton(contract: Optional[Dict[str, Any]]) -> str:
     contract = contract or {}
     types = _field_types(contract)
     tables = "\n".join(f'    db.execute("{_table_sql(e)}")' for e in contract.get("entities") or []) or "    pass"
+    columns = repr(_contract_columns(contract))
     models, stubs = [], []
     for ep in contract.get("endpoints") or []:
         method, path = str(ep.get("method") or "GET").upper(), str(ep.get("path") or "/")
@@ -90,13 +114,14 @@ def backend_skeleton(contract: Optional[Dict[str, Any]]) -> str:
             f"    # TODO: {ep.get('description') or method + ' ' + path}"
             f"{' -> ' + str(ep['response']) if ep.get('response') else ''}\n"
             f"    raise HTTPException(501, \"not implemented\")\n")
-    return _TEMPLATE.format(tables=tables, models="\n\n\n".join(models) or "# (no request bodies)",
+    return _TEMPLATE.format(tables=tables, columns=columns, models="\n\n\n".join(models) or "# (no request bodies)",
                             stubs="\n\n".join(stubs) or "# (no endpoints besides sign up / log in)")
 
 
 _TEMPLATE = '''import hashlib
 import secrets
 import sqlite3
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -111,6 +136,7 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], all
 BASE = Path(__file__).parent
 db = sqlite3.connect(str(BASE / "app.db"), check_same_thread=False)
 db.row_factory = sqlite3.Row
+CONTRACT_COLUMNS = {columns}
 
 
 def _init_db():
@@ -121,6 +147,14 @@ def _init_db():
         except sqlite3.Error:
             pass  # the tables below still exist
 {tables}
+    for table, columns in CONTRACT_COLUMNS.items():  # contract fields schema.sql left out
+        existing = _columns(table)
+        for column, kind in columns.items():
+            if existing and column not in existing:
+                try:
+                    db.execute(f"ALTER TABLE {{table}} ADD COLUMN {{column}} {{kind}}")
+                except sqlite3.Error:
+                    pass
     db.execute("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE)")
     for column in ("password_hash", "token"):
         if column not in _columns("users"):
@@ -205,3 +239,59 @@ def page():
 # ---- endpoints: replace each TODO body with the real logic; use insert / query / current_user ----
 {stubs}
 '''
+
+
+PLUMBING_START = "# ---- plumbing from the Master"
+PLUMBING_END = "# ---- request bodies"
+
+
+def _top_level_defs(code: str) -> Dict[str, str]:
+    """Source of each top-level function / class in a code segment (empty when it does not parse)."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return {}
+    lines = code.split("\n")
+    out = {}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            start = min([d.lineno for d in node.decorator_list] + [node.lineno]) - 1
+            out[node.name] = "\n".join(lines[start:node.end_lineno])
+    return out
+
+
+def restore_plumbing(code: str, skeleton: str) -> Optional[str]:
+    """
+    2 Dec: the model kept the skeleton but edited its plumbing (it dropped "password": hashed from /register while
+    the Database agent's users.password was NOT NULL, so sign up answered 500). When the model's file still has
+    the skeleton's section markers and the plumbing between them changed, the Master's plumbing is written back.
+    Imports the model added and helpers it defined in that section are kept, skeleton imports it removed come back.
+    Returns the corrected file, or None when nothing changed or it cannot be done safely (markers missing, the
+    result does not parse).
+    """
+    text, skel = code.replace("\r\n", "\n"), skeleton.replace("\r\n", "\n")
+    try:
+        s0, s1 = skel.index(PLUMBING_START), skel.index(PLUMBING_END)
+        c0, c1 = text.index(PLUMBING_START), text.index(PLUMBING_END)
+    except ValueError:
+        return None
+    skel_plumbing, model_plumbing = skel[s0:s1], text[c0:c1]
+    if c1 < c0 or skel_plumbing.strip() == model_plumbing.strip():
+        return None
+    header = [line for line in text[:c0].split("\n") if line.strip()]
+    have = {line.strip() for line in header}
+    header += [line for line in skel[:s0].split("\n") if line.strip() and line.strip() not in have]
+    have = {line.strip() for line in header} | {line.strip() for line in skel_plumbing.split("\n")}
+    header += [line for line in model_plumbing.split("\n")
+               if line.startswith(("import ", "from ")) and line.strip() not in have]
+    skel_defs = _top_level_defs(skel_plumbing)
+    extra = [src for name, src in _top_level_defs(model_plumbing).items() if name not in skel_defs]
+    restored = "\n".join(header) + "\n\n" + skel_plumbing.rstrip("\n") + "\n\n\n"
+    if extra:
+        restored += "\n\n\n".join(extra) + "\n\n\n"
+    restored += text[c1:]
+    try:
+        ast.parse(restored)
+    except SyntaxError:
+        return None
+    return restored

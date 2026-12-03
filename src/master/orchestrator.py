@@ -91,6 +91,35 @@ def check_remote_backend_output(category: str, agent: Any, raw_files: List[Any])
     return f"[{WorkerErrorCode.CONTRACT_VIOLATION.value}] {agent.name} arka uç görevinde FastAPI uygulaması (.py) üretmedi"
 
 
+SKELETON_HEADER = "BACKEND SKELETON (complete it, keep the plumbing):"
+
+
+def restore_backend_plumbing(dispatch_task: Dict[str, Any], raw_files: List[Any],
+                             skeleton: Optional[str] = None) -> List[str]:
+    """
+    2 Dec: write the Master's skeleton plumbing back into the BACKEND file when the model edited it (see
+    scaffold.restore_plumbing). The skeleton is taken from the task description the Master sent, unless given.
+    Changes raw_files in place; returns the names of the files that were corrected.
+    """
+    if skeleton is None:
+        description = str(dispatch_task.get("description") or "")
+        if SKELETON_HEADER not in description:
+            return []
+        block = description.split(SKELETON_HEADER, 1)[1]
+        if "```python\n" not in block:
+            return []
+        skeleton = block.split("```python\n", 1)[1].rsplit("```", 1)[0]
+    fixed = []
+    for entry in raw_files:
+        if not isinstance(entry, dict) or not str(entry.get("filename") or entry.get("path") or "").endswith(".py"):
+            continue
+        restored = scaffold.restore_plumbing(str(entry.get("content") or ""), skeleton)
+        if restored is not None:
+            entry["content"] = restored
+            fixed.append(str(entry.get("filename") or entry.get("path")))
+    return fixed
+
+
 def _now_iso() -> str:
     """UTC timestamp with milliseconds (S5-01 telemetry)."""
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
@@ -352,6 +381,10 @@ class MasterOrchestrator:
                         if be_output_err is not None:
                             is_successful = False
                             error_message = be_output_err
+                    if is_successful and category == "BACKEND":
+                        restored = restore_backend_plumbing(dispatch_task, raw_files)
+                        if restored:
+                            logger.info("Task %s: Master plumbing written back into %s", task_id, restored)
                     if is_successful and workspace is not None:
                         try:
                             with self._workspace_lock:  # conflict detection keeps a per-run index
@@ -629,7 +662,7 @@ class MasterOrchestrator:
                 if category == TaskCategory.BACKEND and project_context.get("shared_contract"):
                     # S5 (30 Nov): the Master writes the plumbing, the model writes the endpoint logic
                     dispatch_task["description"] = (
-                        f"{dispatch_task.get('description', '')}\n\nBACKEND SKELETON (complete it, keep the plumbing):\n"
+                        f"{dispatch_task.get('description', '')}\n\n{SKELETON_HEADER}\n"
                         f"```python\n{scaffold.backend_skeleton(project_context['shared_contract'])}\n```")
                 # Preserve any extra custom keys from task dict
                 for k, v in task.items():
@@ -953,6 +986,9 @@ class MasterOrchestrator:
                     repair["rounds"].append(step)
                     continue
                 candidate = str(files[0].get("content", ""))
+                if contract:
+                    candidate = (scaffold.restore_plumbing(candidate, scaffold.backend_skeleton(contract))
+                                 or candidate)
                 workspace.write_files([{"filename": relative, "content": candidate}], owner=original["task_id"])
                 trial = self._smoke_test(workspace, contract) or {"status": "FAILED", "checks": []}
             except Exception as exc:  # a failed repair must never break the run report
