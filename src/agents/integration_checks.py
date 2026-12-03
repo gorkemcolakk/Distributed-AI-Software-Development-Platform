@@ -283,6 +283,14 @@ _SQL_START = re.compile(
 _SQL_TABLE_REF = re.compile(r"\b(?:FROM|JOIN|INTO|UPDATE)\s+[\"`\[]?([A-Za-z_]\w*)", re.I)
 _INSERT_COLS = re.compile(r"INSERT\s+(?:OR\s+\w+\s+)?INTO\s+[\"`\[]?(\w+)[\"`\]]?\s*\(([^)]*)\)", re.I)
 _UPDATE_SET = re.compile(r"UPDATE\s+[\"`\[]?(\w+)[\"`\]]?\s+SET\s+(.*?)(?:\bWHERE\b|$)", re.I | re.S)
+# Çalışırken eklenen sütunlar: iskelet/init kodu `ALTER TABLE t ADD COLUMN c` ile sonradan ekler,
+# bu yüzden CREATE TABLE metninde görünmezler. ALTER ifadeleri taranır (aşağıda); ALTER kodu pakette
+# yoksa (iskelet dışarıdan geliyorsa) şu küme yedek olarak her tabloda geçerli sayılır.
+_ALTER_ADD_COLUMN = re.compile(
+    r"ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?[\"`\[]?(\w+)[\"`\]]?\s+ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?[\"`\[]?(\w+)",
+    re.I,
+)
+RUNTIME_ADDED_COLUMNS: Set[str] = {"token"}
 _CONSTRAINT_WORDS = {"primary", "foreign", "unique", "check", "constraint", "key", "index"}
 _SQL_RESERVED = {"select", "set", "values", "where", "on", "as", "table", "date", "time", "timestamp", "datetime"}
 _SYSTEM_TABLES = {"sqlite_master", "sqlite_sequence", "sqlite_schema", "dual"}
@@ -339,20 +347,32 @@ def _sql_strings(code: str) -> List[str]:
 
 def check_sql_consistency(files: Dict[str, str]) -> List[IntegrationFinding]:
     defined: Dict[str, Set[str]] = {}
+    altered: List[Tuple[str, str]] = []  # (tablo, sütun) — ALTER TABLE ... ADD COLUMN
     sources: List[str] = []
     for path, code in files.items():
         low = path.lower()
         if low.endswith(".sql"):
             defined.update(_parse_create_tables(code))
+            altered.extend((t.lower(), c.lower()) for t, c in _ALTER_ADD_COLUMN.findall(code))
         elif low.endswith(".py"):
             for s in _sql_strings(code):
                 if _CREATE_TABLE.search(s):
                     defined.update(_parse_create_tables(s))
+                altered.extend((t.lower(), c.lower()) for t, c in _ALTER_ADD_COLUMN.findall(s))
             for m in _TABLENAME_ATTR.finditer(code):
                 defined.setdefault(m.group(1).lower(), set())
             sources.append(path)
     if not defined:
         return []  # şema pakette yok: karşılaştırma yapılamaz
+
+    # Çalışırken eklenen sütunları şemaya kat (CREATE/ALTER sırası dosya sırasına bağlı kalmasın diye sonda).
+    # Sütunu boş olan tablolara dokunulmaz: boş küme "sütunlar bilinmiyor" anlamına gelir, kontrol atlanır.
+    for table, col in altered:
+        if defined.get(table):
+            defined[table].add(col)
+    for cols in defined.values():
+        if cols:
+            cols |= RUNTIME_ADDED_COLUMNS
 
     findings: List[IntegrationFinding] = []
     seen: Set[Tuple[str, str]] = set()
