@@ -183,6 +183,20 @@ class SqlTests(unittest.TestCase):
                  "db.py": '"""Update from users table is documented here."""\n# select from x\nx = "from books to members"'}
         self.assertEqual(check_sql_consistency(files), [])
 
+    def test_token_column_added_at_runtime_is_not_reported(self):
+        # 2 Dec: the skeleton adds users.token with ALTER TABLE, so it is never in schema.sql
+        files = {"schema.sql": "CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT, password TEXT);",
+                 "main.py": 'db.execute("UPDATE users SET token = ? WHERE id = ?", (t, 1))'}
+        self.assertEqual(check_sql_consistency(files), [])
+
+    def test_alter_table_add_column_counts_as_defined(self):
+        files = {"schema.sql": "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT);\n"
+                               "ALTER TABLE books ADD COLUMN user_id INTEGER;",
+                 "main.py": 'db.execute("INSERT INTO books (title, user_id) VALUES (?, ?)", ("a", 1))'}
+        self.assertEqual(check_sql_consistency(files), [])
+        files["main.py"] = files["main.py"].replace("user_id)", "yazar)")
+        self.assertTrue(any("'yazar'" in f.issue for f in check_sql_consistency(files)))
+
     def test_sqlalchemy_tablename_counts_as_defined(self):
         files = {"models.py": 'class B:\n    __tablename__ = "books"',
                  "db.py": 'c.execute("SELECT * FROM books")'}
