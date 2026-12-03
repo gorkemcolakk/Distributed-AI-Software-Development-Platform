@@ -119,7 +119,11 @@ Rules:
   (request: username, password).
 - Every thing the user creates, rates, reviews, books or joins is its own entity with its own table
   (e.g. reviews with rating and comment, enrollments with user_id and class_id). Do not drop features.
-- The contract is shared by every agent: 1 to 5 entities, snake_case table and field names, 3 to 8 endpoints
+- Every action verb in the requirement (borrow, return, join, attend, book, cancel, rate, comment...) is its own
+  endpoint, e.g. POST /events/{{id}}/attend or POST /loans. Before writing the contract, list the requirement's
+  actions to yourself and check that each one has an endpoint.
+- Tables of things a logged-in user creates or joins have a user_id field.
+- The contract is shared by every agent: 1 to 5 entities, snake_case table and field names, 3 to 10 endpoints
   that cover every feature in the requirement. Every entity users create or change has a POST (or PUT) endpoint,
   every list or search has a GET endpoint. "request" lists the body or query field names, "response" names what comes back.
 - Descriptions name the concrete entities, fields and endpoints. No code in the JSON.
