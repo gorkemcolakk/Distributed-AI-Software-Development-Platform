@@ -96,7 +96,9 @@ class TestIntegrationAgentManifest(unittest.TestCase):
             use_llm=True,
         )
 
-        self.assertEqual(report.status, "APPROVED")
+        # çökmez; sözleşme verilmediği için tek bulgu sözleşme uyarısıdır (5 Ara: sözleşmesiz paket onaylanmaz)
+        self.assertEqual(report.status, "REVIEW_REQUIRED")
+        self.assertEqual([f.file_path for f in report.findings], ["GENERAL"])
         self.assertIn("statik analiz uygulandı", report.llm_review_summary)
 
     def test_s4_05_python_sql_ui_checks_and_package_path_only_when_created(self):
@@ -129,6 +131,7 @@ class TestIntegrationAgentManifest(unittest.TestCase):
                 run_id="run_ok_pkg",
                 create_package_dir=pkg_target,
                 use_llm=False,
+                shared_contract={"entities": [{"name": "Item", "table": "items", "fields": ["id"]}]},
             )
             self.assertEqual(ok_report.status, "APPROVED")
             self.assertIsNotNone(ok_report.package_path)
@@ -163,7 +166,8 @@ class TestReviewModeIsVisible(unittest.TestCase):
         report = IntegrationAgent(use_llm=True).inspect_artifacts(self.FILES, run_id="r2")
         self.assertEqual((report.review_mode, report.model_used, report.fallback_reason),
                          ("fallback", None, "CONNECTION_ERROR"))
-        self.assertEqual(report.status, "APPROVED")
+        self.assertEqual(report.status, "REVIEW_REQUIRED")  # 5 Ara: sözleşme verilmedi
+        self.assertEqual([f.file_path for f in report.findings], ["GENERAL"])
 
     @patch("src.agents.integration_agent.requests.post")
     def test_http_error_is_labelled_fallback(self, mock_post):

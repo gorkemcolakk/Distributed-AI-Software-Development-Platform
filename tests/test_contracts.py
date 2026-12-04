@@ -89,10 +89,16 @@ class TestContracts(unittest.TestCase):
     def test_integration_agent_syntax_and_conflict_checks(self):
         agent = IntegrationAgent(use_llm=False)
 
-        # 1. Geçerli Python kodu -> APPROVED
-        ok_report = agent.inspect_artifacts({"app.py": "def hello():\n    return 42\n"})
+        # 1. Geçerli Python kodu + ona uyan ortak sözleşme -> APPROVED
+        app_py = 'from fastapi import FastAPI\napp = FastAPI()\n@app.get("/hello")\ndef hello():\n    return 42\n'
+        ok_report = agent.inspect_artifacts(
+            {"app.py": app_py}, shared_contract={"endpoints": [{"method": "GET", "path": "/hello"}]})
         self.assertEqual(ok_report.status, "APPROVED")
         self.assertIsNone(ok_report.package_path)
+        # 1b. 5 Ara: sözleşme yoksa paket doğrulanamaz, APPROVED dönmez (tek bulgu sözleşme uyarısı)
+        no_contract = agent.inspect_artifacts({"app.py": app_py})
+        self.assertEqual(no_contract.status, "REVIEW_REQUIRED")
+        self.assertEqual([f.file_path for f in no_contract.findings], ["GENERAL"])
 
         # 2. Bozuk Python kodu (SyntaxError) ve Çakışma -> REJECTED
         bad_report = agent.inspect_artifacts(

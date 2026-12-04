@@ -312,7 +312,14 @@ class TestPipelineOutputsAreValid(unittest.TestCase):
             self.assertEqual(integration["status"], "COMPLETED")
             review = next(r.output_artifacts for r in orchestrator.execution_history
                           if r.task_id == "task-int-1")
-            self.assertEqual(review["status"], "APPROVED")
+            # 5 Ara: şablon ayrıştırma ortak sözleşme üretmez, bu yüzden paket otomatik onaylanmaz;
+            # ajanlar modelsiz çalıştığı için dosyalar yedek şablon olarak da işaretlenir. Bunlar dışında
+            # (sözdizimi, rota, SQL, < >) hiçbir bulgu olmamalı ve hiçbiri CRITICAL olmamalı.
+            self.assertEqual(review["status"], "REVIEW_REQUIRED")
+            self.assertEqual(review["findings"][0]["file_path"], "GENERAL")
+            self.assertEqual({f["severity"] for f in review["findings"]}, {"WARNING"})
+            self.assertTrue(all("yedek şablon" in f["issue"] for f in review["findings"][1:]),
+                            [f["issue"] for f in review["findings"]])
             self.assertEqual(review["conflicts_detected"], [])
 
 

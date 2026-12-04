@@ -58,7 +58,7 @@ def task(tid, category="BACKEND", specialty="backend", deps=()):
             "dependencies": list(deps), "required_specialty": specialty}
 
 
-def run(agents, tasks):
+def run(agents, tasks, shared_contract=None):
     evaluator = CapabilityEvaluator()
     for a in agents:
         evaluator.register_agent(a)
@@ -66,7 +66,7 @@ def run(agents, tasks):
                               retry_policy=RetryPolicy(max_retries=1, backoff_seconds=0.0), sleep=lambda s: None)
     orch.analyzer.decompose = lambda text, title: {
         "requirement_id": "req", "project_title": title, "raw_requirement": text,
-        "total_tasks": len(tasks), "tasks": [dict(t) for t in tasks]}
+        "total_tasks": len(tasks), "tasks": [dict(t) for t in tasks], "shared_contract": shared_contract}
     report = orch.process_requirement("s4-03", "S4-03")
     return orch, report, {r["task_id"]: r for r in report["task_assignments"]}
 
@@ -136,6 +136,13 @@ class TestRetriedAndReassignedTasks(unittest.TestCase):
         self.assertNotIn("<b>X</b>", markup)
 
 
+# 5 Ara: Integration incelemesi dosyaları ortak sözleşmeyle karşılaştırır; sözleşmesiz paket onaylanmaz.
+CONTRACT = {"endpoints": [{"method": "GET", "path": "/items"}]}
+API_OK = 'from fastapi import FastAPI\napp = FastAPI()\n@app.get("/items")\ndef items():\n    return []\n'
+API_BROKEN = 'def broken(:\n@app.get("/items")\ndef items():\n    return []\n'  # hata 1. satırda
+UI_OK = "<html><body><script>fetch('/items')</script></body></html>"
+
+
 def pipeline(backend_files, frontend_files, extra_backend=None):
     backend = Worker("be", "Backend Double", 80, files={"t-be": backend_files}, fail_integration=True)
     frontend = Worker("fe", "Frontend Double", 80, specialties=("frontend",), files={"t-fe": frontend_files},
@@ -143,15 +150,15 @@ def pipeline(backend_files, frontend_files, extra_backend=None):
     integration = IntegrationAgent(workspace_root=tempfile.gettempdir(), use_llm=False)  # no Ollama in tests
     tasks = [task("t-be"), task("t-fe", "FRONTEND", "frontend"),
              task("t-int", "INTEGRATION", "integration", deps=["t-be", "t-fe"])]
-    orch, report, by_id = run([backend, frontend, integration], tasks)
+    orch, report, by_id = run([backend, frontend, integration], tasks, shared_contract=CONTRACT)
     return orch, report, by_id
 
 
 class TestIntegrationReview(unittest.TestCase):
 
     def test_approved_review_lists_every_file_as_approved(self):
-        orch, report, by_id = pipeline([{"filename": "api.py", "content": "X = 1\n"}],
-                                       [{"filename": "ui.html", "content": "<html></html>"}])
+        orch, report, by_id = pipeline([{"filename": "api.py", "content": API_OK}],
+                                       [{"filename": "ui.html", "content": UI_OK}])
         view = rp.review_view(rp.find_review_report(orch.execution_history))
 
         self.assertEqual(by_id["t-int"]["status"], "COMPLETED")
@@ -163,8 +170,9 @@ class TestIntegrationReview(unittest.TestCase):
         self.assertIn("ONAYLANDI", rp.review_table_html(view))
 
     def test_review_required_for_warning_findings(self):
-        orch, report, by_id = pipeline([{"filename": "schema.sql", "content": "-- nothing here\n"}],
-                                       [{"filename": "ui.html", "content": "<html></html>"}])
+        orch, report, by_id = pipeline([{"filename": "schema.sql", "content": "-- nothing here\n"},
+                                        {"filename": "api.py", "content": API_OK}],
+                                       [{"filename": "ui.html", "content": UI_OK}])
         view = rp.review_view(rp.find_review_report(orch.execution_history))
 
         self.assertEqual(by_id["t-int"]["status"], "COMPLETED")  # REVIEW_REQUIRED still counts as success
@@ -175,8 +183,8 @@ class TestIntegrationReview(unittest.TestCase):
         self.assertIn("İNCELEME GEREKLİ", rp.review_table_html(view))
 
     def test_syntax_error_is_rejected_and_gets_its_own_card_even_though_the_task_failed(self):
-        orch, report, by_id = pipeline([{"filename": "api.py", "content": "def broken(:\n    pass\n"}],
-                                       [{"filename": "ui.html", "content": "<html></html>"}])
+        orch, report, by_id = pipeline([{"filename": "api.py", "content": API_BROKEN}],
+                                       [{"filename": "ui.html", "content": UI_OK}])
         # A REJECTED review makes the task FAILED, so it is NOT in the SUCCESS-only artifacts dict...
         self.assertEqual(by_id["t-int"]["status"], "FAILED")
         success_only = [r for r in orch.execution_history if r.status == "SUCCESS" and rp._is_review_report(r.output_artifacts)]
@@ -307,8 +315,8 @@ class FakeSt:
 class TestRenderEntryPoints(unittest.TestCase):
 
     def test_render_review_panel_with_rejected_review(self):
-        orch, report, _ = pipeline([{"filename": "api.py", "content": "def broken(:\n"}],
-                                   [{"filename": "ui.html", "content": "<html></html>"}])
+        orch, report, _ = pipeline([{"filename": "api.py", "content": API_BROKEN}],
+                                   [{"filename": "ui.html", "content": UI_OK}])
         st = FakeSt()
         rp.render_review_panel(st, report, orch.execution_history)
         text = " ".join(c[1] for c in st.calls)
@@ -318,8 +326,8 @@ class TestRenderEntryPoints(unittest.TestCase):
         self.assertIn("Sözdizimi (syntax) hatası", text)
 
     def test_render_review_panel_clean_run_says_so(self):
-        orch, report, _ = pipeline([{"filename": "api.py", "content": "X = 1\n"}],
-                                   [{"filename": "ui.html", "content": "<html></html>"}])
+        orch, report, _ = pipeline([{"filename": "api.py", "content": API_OK}],
+                                   [{"filename": "ui.html", "content": UI_OK}])
         st = FakeSt()
         rp.render_review_panel(st, report, orch.execution_history)
         self.assertEqual(st.calls[-1][0], "success")
