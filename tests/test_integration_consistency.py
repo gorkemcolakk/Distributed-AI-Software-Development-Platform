@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import patch, MagicMock
 
 from src.agents.integration_agent import IntegrationAgent
+from src.contracts import IntegrationFinding
 from src.agents.integration_checks import (
     check_cross_file_consistency,
     check_local_imports,
@@ -58,6 +59,14 @@ fetch('/api/books').then(r => r.json());
 fetch(`/api/books/${id}`);
 if (a >= b && c <= d) {}
 </script></body></html>"""
+
+
+GOOD_CONTRACT = {
+    "entities": [{"name": "Book", "table": "books", "fields": ["title", "isbn", "available_copies"]},
+                 {"name": "Member", "table": "members", "fields": ["name", "email"]}],
+    "endpoints": [{"method": "GET", "path": "/books"}, {"method": "POST", "path": "/books"},
+                  {"method": "GET", "path": "/books/{book_id}"}],
+}
 
 
 def good_set():
@@ -212,8 +221,34 @@ class OrchestratedTests(unittest.TestCase):
             self.assertEqual(f.severity, "WARNING")
 
     def test_checker_failure_is_isolated(self):
+        # 5 Ara: çöken denetim sessizce atlanmaz; diğerleri yine çalışır, tek bulgu "çalıştırılamadı" uyarısı
         with patch("src.agents.integration_checks.check_route_consistency", side_effect=RuntimeError("boom")):
-            self.assertEqual(check_cross_file_consistency(good_set()), [])
+            res = check_cross_file_consistency(good_set())
+        self.assertEqual([(f.file_path, f.severity) for f in res], [("GENERAL", "WARNING")])
+        self.assertIn("rota tutarlılığı denetimi çalıştırılamadı (RuntimeError)", res[0].issue)
+
+    def test_checker_failure_is_reported_and_other_checks_still_run(self):
+        files = good_set()
+        files["database.py"] = files["database.py"].replace("FROM books", "FROM kitaplar")
+        with patch("src.agents.integration_checks.check_local_imports", side_effect=ValueError("x")):
+            res = check_cross_file_consistency(files)
+        self.assertIn("Yerel import tutarlılığı denetimi çalıştırılamadı", res[0].issue)
+        self.assertTrue(any("'kitaplar'" in f.issue for f in res[1:]))  # SQL denetimi yine çalıştı
+
+    def test_checker_failure_warning_survives_the_findings_cap(self):
+        many = [IntegrationFinding(file_path="x.py", severity="WARNING", issue=str(i), actionable_suggestion="-")
+                for i in range(30)]
+        with patch("src.agents.integration_checks.check_local_imports", return_value=many), \
+                patch("src.agents.integration_checks.check_sql_consistency", side_effect=KeyError("k")):
+            res = check_cross_file_consistency(good_set())
+        self.assertIn("SQL tablo/sütun tutarlılığı denetimi çalıştırılamadı", res[0].issue)
+        self.assertEqual(len(res), 1 + 10)
+
+    def test_checker_failure_keeps_package_from_being_approved(self):
+        with patch("src.agents.integration_checks.check_route_consistency", side_effect=RuntimeError("boom")):
+            report = IntegrationAgent(use_llm=False).inspect_artifacts(
+                good_set(), run_id="r1", use_llm=False, shared_contract=GOOD_CONTRACT)
+        self.assertEqual(report.status, "REVIEW_REQUIRED")
 
     def test_agent_inspect_flags_inconsistency_without_llm(self):
         files = good_set()
@@ -225,7 +260,7 @@ class OrchestratedTests(unittest.TestCase):
 
     def test_agent_inspect_consistent_set_is_approved(self):
         agent = IntegrationAgent(use_llm=False)
-        report = agent.inspect_artifacts(good_set(), run_id="r1", use_llm=False)
+        report = agent.inspect_artifacts(good_set(), run_id="r1", use_llm=False, shared_contract=GOOD_CONTRACT)
         self.assertEqual(report.status, "APPROVED", [f.issue for f in report.findings])
 
     def test_syntax_error_still_rejected(self):

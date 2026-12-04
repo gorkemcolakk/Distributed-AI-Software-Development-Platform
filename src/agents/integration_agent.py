@@ -4,7 +4,8 @@ import json
 import time
 import hashlib
 import requests
-from typing import Dict, Any, List, Optional, Tuple
+from pathlib import Path
+from typing import Dict, Any, List, Optional, Tuple, Union
 
 try:
     from src.agents.base_agent import BaseAgent, TaskResult, AgentStatus, AgentCapabilityProfile
@@ -31,9 +32,29 @@ from src.contracts import (
     ManifestReportContract,
 )
 from src.agents.integration_checks import (
+    CONTRACT_FILE,
+    check_contract_conformance,
+    check_fallback_artifacts,
     check_cross_file_consistency,
+    check_stub_endpoints,
+    check_undefined_names,
+    contract_spec,
     count_html_angle_brackets,
 )
+
+_STATUS_RANK = {"APPROVED": 0, "REVIEW_REQUIRED": 1, "REJECTED": 2}
+# verify_final_package'ın klasörden okuduğu metin dosyaları ve atladığı klasörler
+_PACKAGE_SUFFIXES = (".py", ".sql", ".html", ".htm", ".css", ".js", ".jsx", ".tsx")
+_PACKAGE_SKIP_DIRS = {"__pycache__", ".pytest_cache", ".git", "node_modules", "venv", ".venv"}
+_PACKAGE_MAX_BYTES = 1_000_000
+
+
+def _status_of(findings: List[IntegrationFinding]) -> str:
+    if any(f.severity == "CRITICAL" for f in findings):
+        return "REJECTED"
+    if any(f.severity == "WARNING" for f in findings):
+        return "REVIEW_REQUIRED"
+    return "APPROVED"
 
 
 class IntegrationAgent(BaseAgent if isinstance(BaseAgent, type) else object):
@@ -258,6 +279,7 @@ class IntegrationAgent(BaseAgent if isinstance(BaseAgent, type) else object):
         self,
         valid_files: Dict[str, str],
         task_description: str = "",
+        shared_contract: Any = None,
     ) -> Tuple[str, List[IntegrationFinding]]:
         """
         S4-05: Yerel Ollama modelini (phi4-mini:3.8b) çağırarak üretilen kod dosyalarını
@@ -287,9 +309,18 @@ class IntegrationAgent(BaseAgent if isinstance(BaseAgent, type) else object):
                 f"{', '.join(skipped_files)})"
             )
 
+        endpoints, tables = contract_spec(shared_contract)
+        contract_note = ""
+        if endpoints or tables:
+            contract_note = (
+                "Shared contract every file must follow (endpoints: "
+                + ", ".join(f"{m} {p}" for m, p in endpoints)
+                + "; tables: " + ", ".join(f"{t}({', '.join(sorted(c))})" for t, c in tables.items())
+            )[:800] + ").\n"
         prompt = (
             "You are an expert Software Integration and Code Review Agent.\n"
-            f"Task Context: {task_description or 'Integrate and review multi-agent generated artifacts.'}\n\n"
+            f"Task Context: {task_description or 'Integrate and review multi-agent generated artifacts.'}\n"
+            f"{contract_note}\n"
             "Inspect the following generated code files for cross-file consistency, missing references, "
             "security risks, or logical bugs. Respond ONLY with a valid JSON object in this exact schema:\n"
             "{\n"
@@ -387,11 +418,18 @@ class IntegrationAgent(BaseAgent if isinstance(BaseAgent, type) else object):
         conflicts_log: Optional[List[Dict[str, Any]]] = None,
         use_llm: Optional[bool] = None,
         task_description: str = "",
+        shared_contract: Any = None,
+        upstream_artifacts: Any = None,
     ) -> IntegrationReportContract_v1:
         """
         S4-04 & S4-05: Gerçek çıktı dosyalarını (Python, SQL, UI) okur, çakışmaları ve sentaks
         hatalarını denetler, yerel model (phi4-mini:3.8b) ile kod inceleme raporu üretir
         ve tüm zorunlu denetimler geçtiğinde birleştirilmiş paketi onaylar.
+
+        shared_contract: Master'ın ortak sözleşmesi. Dosyalar bununla karşılaştırılır; yoksa ya da boşsa
+        paket doğrulanamadığı için APPROVED dönmez (REVIEW_REQUIRED).
+        upstream_artifacts: üst görevlerin özet çıktıları (orkestratörün context_artifacts.upstream_artifacts'ı);
+        synthesis_mode / generation_mode yedek şablonu gösteriyorsa o görevin dosyaları bulgu olur.
         """
         findings: List[IntegrationFinding] = []
         inspected: List[str] = []
@@ -534,6 +572,30 @@ class IntegrationAgent(BaseAgent if isinstance(BaseAgent, type) else object):
         # Kural tabanlıdır; model bu tutarsızlıkları yakalayamadığı için modelden bağımsız çalışır.
         findings.extend(check_cross_file_consistency(valid_files_for_llm))
 
+        # 3c. 5 Ara: Master'ın ortak sözleşmesine ve üretim biçimine karşı kural tabanlı denetimler.
+        # 4 Aralık: /books-/loans sözleşmesine /api/v1/items yazan backend (BackendAgent'ın yedek şablonu) ve hiç
+        # fetch etmeyen sayfa "APPROVED, 0 bulgu" almıştı. Bir denetim çökerse paket doğrulanmamış sayılır.
+        rule_checks = (
+            ("Sözleşme uyum", lambda: check_contract_conformance(valid_files_for_llm, shared_contract)),
+            ("Yedek şablon", lambda: check_fallback_artifacts(valid_files_for_llm, upstream_artifacts,
+                                                              shared_contract)),
+            ("Doldurulmamış uç (stub)", lambda: check_stub_endpoints(valid_files_for_llm, shared_contract)),
+            ("Tanımsız ad / eksik import", lambda: check_undefined_names(valid_files_for_llm)),
+        )
+        for label, run_check in rule_checks:
+            try:
+                findings.extend(run_check())
+            except Exception as exc:
+                findings.append(
+                    IntegrationFinding(
+                        file_path=CONTRACT_FILE,
+                        severity="WARNING",
+                        issue=f"{label} denetimi çalıştırılamadı ({type(exc).__name__}); paket doğrulanamadı.",
+                        actionable_suggestion="Paketi elle inceleyin.",
+                    )
+                )
+        rule_status = _status_of(findings)
+
         # 4. S4-05: Yerel Ollama Modeli (phi4-mini:3.8b) ile Kod İncelemesi
         should_call_llm = use_llm if use_llm is not None else bool(self.use_llm)
         llm_summary = ""
@@ -542,19 +604,14 @@ class IntegrationAgent(BaseAgent if isinstance(BaseAgent, type) else object):
             llm_summary, llm_findings = self._review_with_llm(
                 valid_files=valid_files_for_llm,
                 task_description=task_description,
+                shared_contract=shared_contract,
             )
             findings.extend(llm_findings)
 
-        # 5. S4-05 Checklist 3: Zorunlu denetimler geçtiğinde APPROVED, aksi durumda REVIEW_REQUIRED veya REJECTED
-        has_critical = any(f.severity == "CRITICAL" for f in findings)
-        has_warning = any(f.severity == "WARNING" for f in findings)
-
-        if has_critical:
-            final_status = "REJECTED"
-        elif has_warning:
-            final_status = "REVIEW_REQUIRED"
-        else:
-            final_status = "APPROVED"
+        # 5. S4-05 Checklist 3: Zorunlu denetimler geçtiğinde APPROVED, aksi durumda REVIEW_REQUIRED veya REJECTED.
+        # Kural tabanlı sonuç bir tabandır: model yalnızca durumu ağırlaştırabilir. Modelin özeti/yanıtı
+        # ("uyumlu", "APPROVED", boş bulgu listesi) kural tabanlı bir CRITICAL/WARNING'i asla kaldıramaz.
+        final_status = max(rule_status, _status_of(findings), key=_STATUS_RANK.__getitem__)
 
         # 6. S4-05 Checklist 4: Paket yolu YALNIZCA birleştirilmiş paket gerçekten oluşturulduysa raporlanır
         package_path = None
@@ -594,6 +651,57 @@ class IntegrationAgent(BaseAgent if isinstance(BaseAgent, type) else object):
             fallback_reason=fallback_reason,
         )
 
+    @staticmethod
+    def _read_package_dir(root: Union[str, Path]) -> Dict[str, str]:
+        """Paket klasöründeki metin kaynakları: {göreli posix yol: içerik} (önbellek/ikili dosyalar atlanır)."""
+        base = Path(root)
+        files: Dict[str, str] = {}
+        for path in sorted(base.rglob("*")):
+            rel = path.relative_to(base)
+            if (not path.is_file() or path.suffix.lower() not in _PACKAGE_SUFFIXES
+                    or any(part in _PACKAGE_SKIP_DIRS for part in rel.parts)
+                    or path.stat().st_size > _PACKAGE_MAX_BYTES):
+                continue
+            files[rel.as_posix()] = path.read_text(encoding="utf-8", errors="replace")
+        return files
+
+    def verify_final_package(
+        self,
+        package: Union[str, Path, Dict[str, str]],
+        shared_contract: Any = None,
+        previous_report: Any = None,
+        run_id: Optional[str] = None,
+    ) -> IntegrationReportContract_v1:
+        """
+        5 Ara: onarım (smoke-test repair) SONRASI teslim edilecek paketi sözleşmeye karşı yeniden doğrular.
+
+        Integration görevi DAG içinde çalışır; orkestratörün duman testi onarımı backend dosyasını DAHA SONRA
+        yeniden yazar, bu yüzden ilk inceleme son paketi görmemiş olur. Bu fonksiyon son paketi (klasör ya da
+        {yol: içerik}) modelsiz, tüm kural tabanlı denetimlerle yeniden inceler ve önceki rapora göre neyin
+        değiştiğini özetler. Paket yazmaz, modeli çağırmaz. Üst görev kayıtları (upstream_artifacts) bilinçli
+        olarak verilmez: onarım dosyayı değiştirmiş olabilir, eski "yedek şablon" kaydı artık geçerli değildir
+        (dosyadaki şablon işaretleri yine denetlenir).
+        """
+        files = dict(package) if isinstance(package, dict) else self._read_package_dir(package)
+        report = self.inspect_artifacts(files, run_id=run_id, use_llm=False, shared_contract=shared_contract)
+
+        def keys(rep: Any) -> set:
+            items = rep.get("findings") if isinstance(rep, dict) else getattr(rep, "findings", None)
+            out = set()
+            for f in items or []:
+                get = f.get if isinstance(f, dict) else (lambda k, f=f: getattr(f, k, None))
+                out.add((get("file_path"), get("severity"), get("issue")))
+            return out
+
+        note = f"Son paket doğrulaması (onarım sonrası, modelsiz): {report.status}."
+        if previous_report is not None:
+            before, after = keys(previous_report), keys(report)
+            prev_status = (previous_report.get("status") if isinstance(previous_report, dict)
+                           else getattr(previous_report, "status", None))
+            note += (f" Önceki inceleme: {prev_status}; yeni bulgu: {len(after - before)}, "
+                     f"giderilen bulgu: {len(before - after)}.")
+        return report.model_copy(update={"summary": f"{note} {report.summary}"})
+
     def _extract_artifacts_from_task(self, task: Dict[str, Any]) -> Dict[str, str]:
         """
         Orchestrator veya HTTP Worker zarfından gelen görev içindeki
@@ -618,6 +726,24 @@ class IntegrationAgent(BaseAgent if isinstance(BaseAgent, type) else object):
                             extracted[sub_k] = sub_v
         return extracted
 
+    @staticmethod
+    def _extract_contract_from_task(task: Dict[str, Any]) -> Any:
+        """Orchestrator zarfındaki context_artifacts.shared_contract (HTTP worker'da payload içinde de olabilir)."""
+        payload = task.get("payload") if isinstance(task.get("payload"), dict) else {}
+        for holder in (task.get("context_artifacts"), payload.get("context_artifacts"), task, payload):
+            if isinstance(holder, dict) and holder.get("shared_contract"):
+                return holder["shared_contract"]
+        return None
+
+    @staticmethod
+    def _extract_upstream_from_task(task: Dict[str, Any]) -> Any:
+        """Orchestrator zarfındaki context_artifacts.upstream_artifacts ({task_id: özet çıktı})."""
+        payload = task.get("payload") if isinstance(task.get("payload"), dict) else {}
+        for holder in (task.get("context_artifacts"), payload.get("context_artifacts")):
+            if isinstance(holder, dict) and isinstance(holder.get("upstream_artifacts"), dict):
+                return holder["upstream_artifacts"]
+        return None
+
     def execute_task(self, task: Dict[str, Any]) -> Any:
         t0 = time.time()
         task_id = task.get("task_id", "integration_task")
@@ -627,6 +753,8 @@ class IntegrationAgent(BaseAgent if isinstance(BaseAgent, type) else object):
         pkg_dir = task.get("package_dir")
         conflicts_log = task.get("conflicts_log")
         task_desc = str(task.get("description") or task.get("title") or "")
+        shared_contract = self._extract_contract_from_task(task)
+        upstream_artifacts = self._extract_upstream_from_task(task)
 
         if AgentStatus is not None:
             self.status = AgentStatus.BUSY
@@ -652,6 +780,8 @@ class IntegrationAgent(BaseAgent if isinstance(BaseAgent, type) else object):
                     conflicts_log=conflicts_log,
                     use_llm=bool(use_llm_flag),
                     task_description=task_desc,
+                    shared_contract=shared_contract,
+                    upstream_artifacts=upstream_artifacts,
                 )
                 result_dict = report.model_dump()
                 # S3-05: incelenen dosyaların boyut ve SHA-256 kataloğu sonuca eklenir
