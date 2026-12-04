@@ -11,7 +11,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 from src.master.analyzer import RequirementsAnalyzer
 from src.master.capability_eval import CapabilityEvaluator
 from src.master.scheduler import TaskScheduler, DagValidationError  # noqa: F401 (re-exported for callers)
@@ -35,7 +35,7 @@ from src.contracts import (
     normalize_worker_status,
     validate_master_tasks,
 )
-from src.master import db_manager, generated_tests, page_scaffold, scaffold, smoke_test
+from src.master import browser_check, db_manager, generated_tests, page_scaffold, scaffold, smoke_test
 from src.security.error_classification import classify_task_result, ErrorKind
 from src.security.input_validation import validate_requirement_text
 from src.security.output_sanitizer import redact_secrets, safe_log_message
@@ -91,6 +91,23 @@ def check_remote_backend_output(category: str, agent: Any, raw_files: List[Any])
     return f"[{WorkerErrorCode.CONTRACT_VIOLATION.value}] {agent.name} arka uç görevinde FastAPI uygulaması (.py) üretmedi"
 
 
+def check_testing_output(category: str, agent: Any, raw_files: List[Any]) -> Optional[str]:
+    """
+    S5 (4 Dec): the last of the category guards. When the TESTING task fails over to an agent that answers
+    with something else (the Frontend agent writes ui_task_qa_1.html), there are no tests to run but the task
+    looked COMPLETED. A test file pytest collects (test_*.py or *_test.py, the rule generated_tests uses) is
+    required, from a remote worker or a local agent alike (a page is never a test); otherwise
+    CONTRACT_VIOLATION and the next agent is tried. No files at all (the Testing agent's labelled template)
+    is left to the other checks.
+    """
+    if category != "TESTING" or not raw_files:
+        return None
+    for f in raw_files:
+        if isinstance(f, dict) and generated_tests.is_test_file(f.get("filename") or f.get("path") or ""):
+            return None
+    return f"[{WorkerErrorCode.CONTRACT_VIOLATION.value}] {agent.name} test görevinde test dosyası (test_*.py) üretmedi"
+
+
 SKELETON_HEADER = "BACKEND SKELETON (complete it, keep the plumbing):"
 # S5 (3 Dec): an attached document can make the requirement tens of thousands of characters long. The
 # planner reads all of it; the agents get its beginning only, because they cut their whole context to
@@ -142,8 +159,18 @@ def restore_backend_plumbing(dispatch_task: Dict[str, Any], raw_files: List[Any]
 RUN_NOTE = "NASIL_CALISTIRILIR.md"
 
 
-def run_note(project_title: str, backend: Optional[str], tests: List[str]) -> str:
-    """3 Dec: how to start the delivered app (the team opened the HTML file directly and saw errors)."""
+def run_note(project_title: str, backend: Optional[str], tests: List[str], auth: bool = True,
+             tool: bool = False) -> str:
+    """3 Dec: how to start the delivered app (the team opened the HTML file directly and saw errors).
+    4 Dec: a game / tool has no sign-up unless it asked for one; the note says what the user does first."""
+    if tool:
+        first = "Oyun / araç sayfada açılır; biten her sonuç kaydedilir ve listede görünür."
+        if auth:
+            first = "Kayıt olun, giriş yapın; " + first[0].lower() + first[1:]
+    elif auth:
+        first = "Kayıt olun, giriş yapın ve uygulamayı kullanın."
+    else:
+        first = "Uygulamayı kullanın."
     lines = [f"# {project_title}", "",
              "Bu klasör Distributed AI Software Development Platform tarafından üretildi.", "",
              "## Çalıştırma", "",
@@ -152,7 +179,7 @@ def run_note(project_title: str, backend: Optional[str], tests: List[str]) -> st
              "   ```", "   pip install fastapi uvicorn", "   ```", ""]
     if backend:
         lines += ["3. Uygulamayı başlatın:", "", "   ```", f"   python {backend}", "   ```", "",
-                  "4. Tarayıcıda http://127.0.0.1:8000 adresini açın. Kayıt olun, giriş yapın ve uygulamayı kullanın.",
+                  f"4. Tarayıcıda http://127.0.0.1:8000 adresini açın. {first}",
                   "", "8000 portu doluysa başka port verin (PowerShell): `$env:PORT=8080; python " + backend + "`", "", "HTML dosyasını çift tıklayarak açmayın: sayfa verileri sunucudan alır, sunucu olmadan çalışmaz.", ""]
     else:
         lines += ["Bu çalıştırmada backend dosyası üretilemedi.", ""]
@@ -207,10 +234,69 @@ def build_run_telemetry(run_id: str, planning_ms: int, execution_ms: int, smoke_
 
 
 def smoke_repair_rounds() -> int:
+    """Rounds the Backend agent gets to fix its file (4 Dec: 1 by default, the Master's safety net follows)."""
     try:
-        return max(1, min(3, int(os.environ.get("MASTER_SMOKE_REPAIR_ROUNDS", "2"))))
+        return max(1, min(3, int(os.environ.get("MASTER_SMOKE_REPAIR_ROUNDS", "1"))))
     except ValueError:
-        return 2
+        return 1
+
+
+def safety_net_enabled() -> bool:
+    """4 Dec: when the backend still fails after the repair round, the Master replaces the failing endpoints
+    with its own implementation (or the whole file). MASTER_SAFETY_NET=false keeps the model's best file."""
+    return os.environ.get("MASTER_SAFETY_NET", "true").strip().lower() not in ("0", "false", "no", "off")
+
+
+def tool_template_enabled() -> bool:
+    """4 Dec: a game / tool the Master has a tested page for (XOX, calculator... tool_pages) is served from that
+    page; the agent's page stays in the folder. MASTER_TOOL_TEMPLATE=false serves the agent's page when usable."""
+    return os.environ.get("MASTER_TOOL_TEMPLATE", "true").strip().lower() not in ("0", "false", "no", "off")
+
+
+AGENT_COPY_DIR = "ajan_ciktilari"
+MASTER_BACKEND = "backend.py"
+AGENT_PAGE_COPY = "agent_index.html"
+
+
+def _serves_page(backend) -> bool:
+    """The page is only reachable when the backend serves GET / (the Master's skeleton always does)."""
+    if backend is None:
+        return False
+    try:
+        return '@app.get("/"' in backend.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+
+
+def _page_dir(root, backend):
+    """GET / of the skeleton serves index.html from the backend's own folder."""
+    return backend.parent if backend is not None else root
+
+
+def _serve_master_page(workspace, contract: Dict[str, Any], project_title: str, requirement: str,
+                       agent_page: Optional[str], backend=None) -> Tuple[str, Optional[str]]:
+    """Writes the Master's working page as index.html next to the backend (GET / serves it first). Returns the
+    page's path and where the agent's page is now: an agent index.html is kept as agent_index.html."""
+    root = workspace.path
+    folder = _page_dir(root, backend)
+    index = folder / page_scaffold.INDEX_PAGE
+    served = index.relative_to(root).as_posix()
+    if index.exists():
+        old = index.read_text(encoding="utf-8", errors="replace")
+        copy = (folder / AGENT_PAGE_COPY).relative_to(root).as_posix()
+        workspace.write_files([{"filename": copy, "content": old}], owner="master-page")
+        if agent_page == served:
+            agent_page = copy
+    index.write_text(page_scaffold.page_skeleton(contract, project_title, requirement), encoding="utf-8")
+    return served, agent_page
+
+
+_BROWSER_KEYS = ("status", "reason", "page", "problems", "notes", "browser", "buttons", "inputs", "clicked",
+                 "buttons_after", "seconds")
+
+
+def _browser_summary(report: Dict[str, Any]) -> Dict[str, Any]:
+    return {k: report[k] for k in _BROWSER_KEYS if k in report}
 
 
 def _smoke_score(result: Optional[Dict[str, Any]]) -> int:
@@ -423,8 +509,17 @@ class MasterOrchestrator:
                         if be_output_err is not None:
                             is_successful = False
                             error_message = be_output_err
+                    if is_successful:
+                        qa_output_err = check_testing_output(category, agent, raw_files)
+                        if qa_output_err is not None:
+                            is_successful = False
+                            error_message = qa_output_err
                     if is_successful and category == "BACKEND":
-                        restored = restore_backend_plumbing(dispatch_task, raw_files)
+                        # 4 Dec: the agent got the short plumbing; the full one comes from the contract
+                        sent_contract = (dispatch_task.get("context_artifacts") or {}).get("shared_contract")
+                        restored = restore_backend_plumbing(
+                            dispatch_task, raw_files,
+                            skeleton=scaffold.backend_skeleton(sent_contract) if sent_contract else None)
                         if restored:
                             logger.info("Task %s: Master plumbing written back into %s", task_id, restored)
                     if is_successful and workspace is not None:
@@ -705,7 +800,11 @@ class MasterOrchestrator:
                     # S5 (30 Nov): the Master writes the plumbing, the model writes the endpoint logic
                     dispatch_task["description"] = (
                         f"{dispatch_task.get('description', '')}\n\n{SKELETON_HEADER}\n"
-                        f"```python\n{scaffold.backend_skeleton(project_context['shared_contract'])}\n```")
+                        f"```python\n{scaffold.model_skeleton(project_context['shared_contract'])}\n```")
+                if category == TaskCategory.FRONTEND and project_context.get("shared_contract"):
+                    brief = page_scaffold.ui_brief(project_context["shared_contract"])
+                    if brief:
+                        dispatch_task["description"] = f"{dispatch_task.get('description', '')}\n\n{brief}"
                 # Preserve any extra custom keys from task dict
                 for k, v in task.items():
                     if k not in dispatch_task:
@@ -908,9 +1007,12 @@ class MasterOrchestrator:
                              None)
         execution_ms = _ms(time.perf_counter() - execution_t0)
         checks_t0 = time.perf_counter()
-        page_result = self._ensure_page(workspace, decomposition.get("shared_contract"), project_title)
-        smoke_result = self._smoke_and_repair(workspace, decomposition.get("shared_contract"), run_id,
-                                              task_map, assignments)
+        contract = decomposition.get("shared_contract")
+        backend_delivery = self._ensure_backend(workspace, contract)
+        page_result = self._ensure_page(workspace, contract, project_title, requirement_text)
+        smoke_result = self._smoke_and_repair(workspace, contract, run_id, task_map, assignments,
+                                              backend_delivery)
+        page_result = self._final_page_check(workspace, contract, project_title, requirement_text, page_result)
         if smoke_result is not None and page_result is not None:
             smoke_result = dict(smoke_result, page=page_result)
         smoke_ms = _ms(time.perf_counter() - checks_t0)
@@ -942,6 +1044,8 @@ class MasterOrchestrator:
             "conflicts": run_conflicts,
             # S5: does the delivered app actually answer? (opt-in, it runs model-written code)
             "smoke_test": smoke_result,
+            # S5 (4 Dec): whose backend the app runs on (agent / agent_repaired / hybrid / master)
+            "delivery": (smoke_result or {}).get("delivery") or backend_delivery,
             # S5 (3 Dec): is the page usable, and which page GET / serves (the agent's or the Master's)
             "page_check": page_result,
             # S5-01: where the time went (planning vs execution vs checks) and each task's start / end
@@ -976,15 +1080,110 @@ class MasterOrchestrator:
         logger.info("Smoke test: %s (%s)", result["status"], result.get("reason"))
         return result
 
+    @staticmethod
+    def _ensure_backend(workspace, contract) -> Optional[Dict[str, Any]]:
+        """
+        4 Dec: when no agent delivered a backend (the task failed on every agent), the Master writes its own
+        complete implementation of the contract, so the run still delivers an app. Never breaks the run report.
+        """
+        if workspace is None or not contract:
+            return None
+        try:
+            if smoke_test.find_backend(workspace.path) is not None:
+                return None
+            workspace.write_files([{"filename": MASTER_BACKEND, "content": scaffold.complete_backend(contract)}],
+                                  owner="master-backend")
+            logger.info("No backend from the agents; the Master's backend was written as %s", MASTER_BACKEND)
+            return {"source": "master", "file": MASTER_BACKEND,
+                    "reason": "backend görevi çalışan bir uygulama dosyası üretmedi"}
+        except Exception as exc:
+            logger.warning("Master backend could not be written: %s", exc)
+            return None
+
     def _smoke_and_repair(self, workspace, contract, run_id: str, task_map: Dict[str, Any],
-                          assignments: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+                          assignments: List[Dict[str, Any]],
+                          delivery: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
         """
         S5: when the generated app fails the smoke test, the failures and the current file go back to the
         agent that wrote the backend (MASTER_SMOKE_REPAIR, default on) for up to MASTER_SMOKE_REPAIR_ROUNDS
-        rounds (default 2). 30 Nov: a repair can make things worse (it added a missing import and the app
+        rounds (default 1). 30 Nov: a repair can make things worse (it added a missing import and the app
         stopped starting), so after every round the BEST version so far is kept on disk and the next round
         starts from it; the report lists every round.
+        4 Dec: if the backend still fails, the Master's safety net (MASTER_SAFETY_NET, default on) replaces the
+        failing endpoints with its own implementation, or the whole file; the report says which ("delivery").
         """
+        result = self._repair_backend(workspace, contract, run_id, task_map, assignments)
+        if result is None:
+            return None
+        if delivery is None:
+            delivery = {"source": "agent", "file": result.get("backend_file")}
+            if (result.get("repair") or {}).get("outcome") == "fixed":
+                delivery["source"] = "agent_repaired"
+        if result.get("status") == "FAILED" and contract and safety_net_enabled():
+            result, net = self._safety_net(workspace, contract, result)
+            if net:
+                delivery = net
+        result = dict(result)
+        result["delivery"] = delivery
+        return result
+
+    def _safety_net(self, workspace, contract, result: Dict[str, Any]) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+        """
+        4 Dec: replace the failing endpoints of the model's file with the Master's implementation (a few rounds:
+        a swapped borrow must agree with the model's return), then the whole file if that is not enough. The
+        best version stays on disk; the model's own file is kept under ajan_ciktilari/ as text.
+        """
+        try:
+            backend_path = smoke_test.find_backend(workspace.path)
+            if backend_path is None:
+                return result, None
+            relative = backend_path.relative_to(workspace.path).as_posix()
+            owner = workspace.owner_of(relative)  # overwrite in place (another owner would get a renamed copy)
+            original = backend_path.read_text(encoding="utf-8", errors="replace")
+            best, best_score, best_code = result, _smoke_score(result), original
+            net: Dict[str, Any] = {"file": relative, "before": result.get("reason"), "replaced": []}
+            routes = smoke_test.failing_routes(result)
+            code = original
+            for _round in range(3):
+                if not routes:
+                    break
+                hybrid = scaffold.swap_endpoints(code, contract, routes)
+                if hybrid is None:
+                    break
+                hybrid = scaffold.ensure_main_block(hybrid)
+                workspace.write_files([{"filename": relative, "content": hybrid}], owner=owner)
+                trial = self._smoke_test(workspace, contract) or {"status": "FAILED", "checks": []}
+                score = _smoke_score(trial)
+                if score > best_score or (trial.get("status") == "PASSED"):
+                    best, best_score, best_code = trial, score, hybrid
+                    net.update(source="hybrid", replaced=sorted(" ".join(r) for r in routes))
+                if trial.get("status") == "PASSED":
+                    break
+                more = smoke_test.failing_routes(trial) - routes
+                if not more:
+                    break
+                code, routes = hybrid, routes | more
+            if best.get("status") != "PASSED":
+                full = scaffold.complete_backend(contract)
+                workspace.write_files([{"filename": relative, "content": full}], owner=owner)
+                trial = self._smoke_test(workspace, contract) or {"status": "FAILED", "checks": []}
+                if trial.get("status") == "PASSED" or _smoke_score(trial) > best_score:
+                    best, best_score, best_code = trial, _smoke_score(trial), full
+                    net.update(source="master", replaced=["tüm uç noktalar"])
+            workspace.write_files([{"filename": relative, "content": best_code}], owner=owner)
+            if best_code == original:
+                return result, None
+            copy = f"{AGENT_COPY_DIR}/{backend_path.name}.txt"
+            workspace.write_files([{"filename": copy, "content": original}], owner="master-safety-net")
+            net.update(agent_copy=copy, after=best.get("reason"))
+            logger.info("Safety net: %s (%s)", net.get("source"), ", ".join(net.get("replaced") or []))
+            return dict(best, repair=result.get("repair")) if result.get("repair") else best, net
+        except Exception as exc:  # the safety net must never break the run report
+            logger.warning("Safety net failed: %s", exc)
+            return result, None
+
+    def _repair_backend(self, workspace, contract, run_id: str, task_map: Dict[str, Any],
+                        assignments: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         result = self._smoke_test(workspace, contract)
         if not result or result.get("status") != "FAILED" or not smoke_repair_enabled():
             return result
@@ -1017,7 +1216,8 @@ class MasterOrchestrator:
                     "every endpoint). Return the COMPLETE corrected file. Keep the Master's plumbing (imports, "
                     "CORS, database setup, /register, /login, current_user, GET /) exactly as it is and fix:\n- "
                     + "\n- ".join(failures)
-                    + f"\n\nCurrent file ({relative}):\n```python\n{best_code[:7000]}\n```"),
+                    + f"\n\nCurrent file ({relative}, Master plumbing shortened):\n```python\n"
+                    f"{scaffold.compact_plumbing(best_code)[:7000]}\n```"),
                 "context_artifacts": {"shared_contract": contract, "smoke_test_failures": failures,
                                       "previous_backend_file": relative},
             })
@@ -1063,46 +1263,122 @@ class MasterOrchestrator:
         return best
 
     @staticmethod
-    def _ensure_page(workspace, contract, project_title: str) -> Optional[Dict[str, Any]]:
+    def _ensure_page(workspace, contract, project_title: str, requirement: str = "") -> Optional[Dict[str, Any]]:
         """
         S5 (3 Dec): the library run's page could not sign up (wrong body keys) and loaded its list without the
         token. When the Frontend agent's page has such problems (page_scaffold.check_page), the Master's
         working page is written as index.html (GET / serves it); the agent's page stays in the folder.
-        Also writes the run note. Never breaks the run report.
+        4 Dec, games and tools (contract kind "tool"): when the Master has a tested page for the requested tool
+        (tool_pages: XOX, calculator, converter...), that page is served (MASTER_TOOL_TEMPLATE, default on): a
+        small model's game can look complete and still never declare a winner, which no check can see. Without
+        a template the agent's game is kept unless it has no script or nothing to press; gaps in saving its
+        results are notes. Also writes the run note. Never breaks the run report.
         """
         if workspace is None:
             return None
         try:
+            from src.master import tool_pages
             root = workspace.path
             backend = smoke_test.find_backend(root)
-            # The page is only reachable when the backend serves GET / (the Master's skeleton always does)
-            serves_page = bool(backend) and '@app.get("/"' in backend.read_text(encoding="utf-8", errors="replace")
+            serves_page = _serves_page(backend)
             pages = sorted(root.rglob("*.htm*"), key=lambda p: (p.name == page_scaffold.INDEX_PAGE, str(p)))
             agent_page = pages[0] if pages else None
             text = agent_page.read_text(encoding="utf-8", errors="replace") if agent_page else None
-            problems = page_scaffold.check_page(text, contract) if contract else []
+            is_tool = bool(contract) and contract.get("kind") == "tool"
+            tool = tool_pages.choose_tool(f"{project_title} {requirement}") if is_tool else None
+            notes: List[str] = []
+            if is_tool:
+                problems = page_scaffold.tool_page_problems(text)
+                if text and not problems:
+                    notes = page_scaffold.check_page(text, contract)
+            else:
+                problems = page_scaffold.check_page(text, contract) if contract else []
             result = {"agent_page": agent_page.relative_to(root).as_posix() if agent_page else None,
-                      "problems": problems, "served": None}
-            if problems and contract and serves_page:
-                index = root / page_scaffold.INDEX_PAGE
-                if index.exists():  # the agent named its page index.html: keep it under another name
-                    workspace.write_files([{"filename": "agent_index.html", "content": text or ""}], owner="master-page")
-                    result["agent_page"] = "agent_index.html"
-                index.write_text(page_scaffold.page_skeleton(contract, project_title), encoding="utf-8")
-                result["served"] = page_scaffold.INDEX_PAGE
+                      "problems": problems, "notes": notes, "served": None,
+                      "kind": "tool" if is_tool else "data", "tool": tool}
+            use_template = bool(tool) and tool_template_enabled()
+            if contract and serves_page and (problems or use_template):
+                result["served"], result["agent_page"] = _serve_master_page(
+                    workspace, contract, project_title, requirement, result["agent_page"], backend)
                 result["source"] = "master"
-                logger.info("Frontend page not usable (%s); Master page written as index.html", "; ".join(problems))
+                result["reason"] = ("; ".join(problems) if problems else
+                                    f"Master'ın denenmiş {tool_pages.tool_title(tool, f'{project_title} {requirement}')} sayfası")
+                logger.info("Master page written as %s (%s)", result["served"], result["reason"])
             else:
                 result["served"], result["source"] = result["agent_page"], "agent" if agent_page else None
+                folder = _page_dir(root, backend)
+                if serves_page and agent_page is not None and agent_page.parent != folder \
+                        and not (folder / page_scaffold.INDEX_PAGE).exists():
+                    # GET / only looks in the backend's folder: the agent's page in another folder would never show
+                    index = folder / page_scaffold.INDEX_PAGE
+                    index.write_text(text or "", encoding="utf-8")
+                    result["served"] = index.relative_to(root).as_posix()
             tests = sorted(p.relative_to(root).as_posix() for p in root.rglob("test_*.py"))
             workspace.write_files([{"filename": RUN_NOTE,
                                     "content": run_note(project_title,
                                                         backend.relative_to(root).as_posix() if backend else None,
-                                                        tests)}], owner="master-note")
+                                                        tests, auth=page_scaffold.has_auth(contract),
+                                                        tool=is_tool)}], owner="master-note")
             return result
         except Exception as exc:  # the page check must never break the run report
             logger.warning("Page check failed: %s", exc)
             return {"problems": [f"sayfa kontrolü çalışmadı: {exc}"], "served": None, "source": None}
+
+    @staticmethod
+    def _final_page_check(workspace, contract, project_title: str, requirement: str,
+                          page_result: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """
+        4 Dec, after the repair rounds and the safety net (so against the final backend):
+        1. a page _ensure_page found unusable while the agents' backend did not serve GET / is replaced now;
+        2. the static checks read the HTML; a page whose script stops at the first line or whose buttons
+        throw passed them (3 Dec: the library page "worked" until it was opened by hand). After the repair
+        rounds and the safety net (so against the final backend) the served page is opened in headless Edge /
+        Chrome and its buttons are pressed (browser_check). When the agent's page fails, the Master's page
+        replaces it and is checked the same way. A game without a Master template is only replaced when it
+        does not load or has nothing to press: a click error in one button still leaves a playable game, and
+        the Master's page for it would only be a results form. Runs where the smoke test runs; never breaks
+        the run report.
+        """
+        if workspace is None or not page_result:
+            return page_result
+        try:
+            root = workspace.path
+            backend = smoke_test.find_backend(root)
+            if (page_result.get("source") != "master" and page_result.get("problems") and contract
+                    and _serves_page(backend)):
+                # 4 Dec: when the page was checked the agents' backend did not serve GET / (template backend);
+                # the safety net's backend does, so the unusable page is replaced now, browser or not
+                served, agent_page = _serve_master_page(workspace, contract, project_title, requirement,
+                                                        page_result.get("agent_page"), backend)
+                page_result = dict(page_result, served=served, agent_page=agent_page, source="master",
+                                   reason="; ".join(page_result["problems"]))
+                logger.info("Master page served after the backend changed (%s)", page_result["reason"])
+            if not page_result.get("served") or not browser_check.is_enabled():
+                return page_result
+            report = browser_check.run_page_check(root, page_result["served"], backend)
+            page_result = dict(page_result, browser=_browser_summary(report))
+            logger.info("Browser page check (%s): %s (%s)", page_result["served"], report.get("status"),
+                        report.get("reason"))
+            if (report.get("status") != "FAILED" or page_result.get("source") != "agent" or not contract
+                    or not _serves_page(backend)):
+                return page_result
+            hard = [p for p in report.get("problems") or [] if not p.startswith("butona basınca")]
+            if page_result.get("kind") == "tool" and not page_result.get("tool") and not hard:
+                return page_result
+            served, agent_page = _serve_master_page(workspace, contract, project_title, requirement,
+                                                    page_result["served"], backend)
+            master = browser_check.run_page_check(root, served, backend)
+            page_result.update(
+                agent_page=agent_page, served=served, source="master",
+                reason="tarayıcıda: " + "; ".join(report.get("problems") or []),
+                problems=list(page_result.get("problems") or [])
+                + [f"tarayıcıda: {p}" for p in report.get("problems") or []],
+                agent_browser=page_result["browser"], browser=_browser_summary(master))
+            logger.info("Agent page failed in the browser; Master page served (%s)", master.get("status"))
+            return page_result
+        except Exception as exc:  # the browser check must never break the run report
+            logger.warning("Browser page check failed: %s", exc)
+            return dict(page_result, browser={"status": "SKIPPED", "reason": f"tarayıcı kontrolü çalışmadı: {exc}"})
 
     @staticmethod
     def _generated_tests(workspace) -> Optional[Dict[str, Any]]:

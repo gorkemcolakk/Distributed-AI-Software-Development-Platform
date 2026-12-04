@@ -12,6 +12,17 @@ afterwards), create, list, then routes with ids. Sample bodies use the contract'
 backend rejects (401/403), a POST/PUT with the contract's own fields rejected with 422, and GET / not
 serving the page when the run produced one.
 
+S5 (4 Dec): two users and real ids. The library run passed 9/9 while a second user saw an empty book list
+and could not borrow a book someone else had added. With the application model (app_model) the smoke test
+now also checks what a real user needs:
+- a record the user added is in the list (and the list rows carry their id, the page's buttons need it);
+- a shared list (books) shows the other user's records, a private one (loans) never does;
+- the second user can borrow / join a thing the first one added (real ids, not /books/1);
+- return / cancel / complete really change the record (not a new row, not nothing);
+- the routes with ids are called with the ids the app returned.
+Each failed check names the endpoint it belongs to (and the related ones in "routes"), so the Master can
+replace exactly those endpoints.
+
 This executes model-written code on the Master machine, so it is opt-in: MASTER_SMOKE_TEST=true.
 """
 
@@ -24,7 +35,9 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from src.master.app_model import build_app_model, route_key
 
 DEFAULT_TIMEOUT = 40.0
 
@@ -45,8 +58,15 @@ try:
     endpoints = [ep for ep in contract.get("endpoints") or [] if isinstance(ep, dict)]
     schema_arg = sys.argv[3] if len(sys.argv) > 3 else ""
     has_page = len(sys.argv) > 4 and sys.argv[4] == "1"
-    token = None
+    app = json.loads(sys.argv[5]) if len(sys.argv) > 5 and sys.argv[5] else {"tables": {}, "endpoints": []}
+    tables = app.get("tables") or {}
     flow = {"registered": None, "logged_in": None, "token": False}
+
+    def rkey(method, path):
+        parts = ["{}" if p.startswith(("{", ":")) else p.lower() for p in str(path or "").strip().strip("/").split("/") if p]
+        return str(method or "GET").upper(), "/" + "/".join(parts)
+
+    roles = {rkey(ep["method"], ep["path"]): ep for ep in app.get("endpoints") or []}
 
     # Field types from the contract's entities, so the sample body is what the backend's model accepts
     types = {}
@@ -58,6 +78,7 @@ try:
                 types.setdefault(field.lower(), "")
     USER = {"username": "smoke_user", "password": "Smoke-pass-1", "email": "smoke@example.com",
             "name": "Smoke User", "full_name": "Smoke User"}
+    USER_B = {"username": "smoke_user_b", "password": "Smoke-pass-2"}
 
     def sample(field):
         name = field.lower()
@@ -96,6 +117,12 @@ try:
     def has_param(path):
         return any(part.startswith(("{", ":")) for part in path.split("/"))
 
+    def info(ep):
+        return roles.get(rkey(ep.get("method"), ep.get("path"))) or {}
+
+    def is_link_table(table):
+        return bool((tables.get(table) or {}).get("links"))
+
     # Real user flow: register, log in (token), create, list, then routes with ids, deletes last
     def order(ep):
         method, path = str(ep.get("method") or "").upper(), str(ep.get("path") or "")
@@ -104,25 +131,138 @@ try:
             return 0
         if r == "login":
             return 1
+        i = info(ep)
+        kind, table = i.get("role"), i.get("table")
+        if kind:
+            link_side = is_link_table(table)
+            return {"create": 4 if link_side else 2, "list": 6 if link_side else 3, "search": 3, "get": 4,
+                    "update": 4, "link": 5, "mine": 6, "nested": 6, "by_user": 6, "me": 3, "summary": 3,
+                    "state": 7, "close": 7, "close_via": 7, "delete": 9, "unlink": 8}.get(kind, 7)
         if method == "DELETE":
-            return 6
+            return 9
         if has_param(path):
-            return 4 if method != "GET" else 5
+            return 7 if method != "GET" else 8
         return 2 if method in ("POST", "PUT", "PATCH") else 3
 
     plan = [{"method": "GET", "path": "/health"}] + sorted(endpoints, key=order)
     if has_page:
         plan.append({"method": "GET", "path": "/", "page": True})
 
+    tokens = {"A": None, "B": None}
+    created = {}  # table -> {"id", "actor", "main": (field, value)}
+
+    def headers_for(actor):
+        token = tokens.get(actor)
+        return {"Authorization": "Bearer " + token} if token else {}
+
+    def rows_of(data):
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict):
+            return next((v for v in data.values() if isinstance(v, list)), None)
+        return None
+
+    def body_json(resp):
+        try:
+            return resp.json()
+        except Exception:
+            return None
+
+    def contains(rows, rec):
+        if not isinstance(rows, list):
+            return None
+        for row in rows:
+            if isinstance(row, dict):
+                if rec.get("id") is not None and row.get("id") == rec["id"]:
+                    return True
+                field, value = rec.get("main") or (None, None)
+                if rec.get("id") is None and field and row.get(field) == value:
+                    return True
+        return False
+
+    def find_row(rows, row_id):
+        for row in rows or []:
+            if isinstance(row, dict) and row.get("id") == row_id:
+                return row
+        return None
+
+    def list_endpoint(table):
+        for ep in endpoints:
+            i = info(ep)
+            if i.get("table") == table and i.get("role") in ("list", "mine") and not has_param(ep["path"]):
+                return ep
+        return None
+
+    def snapshot(table, actor, row_id):
+        ep = list_endpoint(table)
+        if ep is None or row_id is None:
+            return None
+        try:
+            resp = client.get(ep["path"], headers=headers_for(actor))
+            return find_row(rows_of(body_json(resp)) or [], row_id) if resp.status_code < 300 else None
+        except Exception:
+            return None
+
+    def fill(path, first_id):
+        out, used = [], False
+        for part in path.split("/"):
+            if part.startswith(("{", ":")):
+                out.append(str(first_id) if (first_id is not None and not used) else "1")
+                used = True
+            else:
+                out.append(part)
+        return "/".join(out)
+
+    def record(ep, code, ok, error=None, note=None, kind=None, routes=None):
+        entry = {"method": str(ep.get("method") or "GET").upper(), "path": str(ep.get("path") or "/"),
+                 "status_code": code, "ok": ok, "error": error, "note": note}
+        if kind:
+            entry["kind"] = kind
+        if routes:
+            entry["routes"] = routes
+        result["checks"].append(entry)
+
+    two_users = False
     for ep in plan:
         method, path = str(ep.get("method") or "GET").upper(), str(ep.get("path") or "/")
         r = role(path)
         param = has_param(path)
-        url = "/".join("1" if part.startswith(("{", ":")) else part for part in path.split("/"))
+        i = info(ep)
+        kind, table = i.get("role"), i.get("table")
+        actor, row_id, link_table = "A", None, i.get("link")
+        target_rec = created.get(table) if table else None
+        # which record the call is about and who does it
+        if kind in ("get", "update", "delete", "state", "nested") and target_rec:
+            row_id, actor = target_rec["id"], target_rec["actor"]
+        elif kind == "link" and target_rec:
+            row_id = target_rec["id"]
+            shared = (tables.get(table) or {}).get("visibility") == "shared"
+            actor = "B" if (two_users and shared and target_rec["actor"] == "A") else target_rec["actor"]
+        elif kind == "close" and target_rec:
+            row_id, actor = target_rec["id"], target_rec["actor"]
+        elif kind in ("close_via", "unlink") and target_rec:
+            row_id = target_rec["id"]
+            actor = (created.get(link_table) or {}).get("actor") or "A"
+        elif kind in ("list", "mine", "search") and target_rec:
+            actor = target_rec["actor"]  # the user who added the record lists it first
+        url = fill(path, row_id) if param else path
         body = {f: sample(f) for f in ep.get("request") or []}
         if r in ("register", "login"):
             body = dict(body, username=USER["username"], password=USER["password"])
-        headers = {"Authorization": "Bearer " + token} if token else {}
+        if kind == "create" and table and is_link_table(table):
+            # POST /loans {book_id}: the record of the thing that was added before, by the other user
+            for fk, target in (tables[table].get("links") or {}).items():
+                rec = created.get(target)
+                if rec and fk in body:
+                    body[fk] = rec["id"]
+                    shared = (tables.get(target) or {}).get("visibility") == "shared"
+                    actor = "B" if (two_users and shared and rec["actor"] == "A") else rec["actor"]
+        if kind == "search" and table and created.get(table) and created[table].get("main") and ep.get("request"):
+            from urllib.parse import urlencode
+            url = path + "?" + urlencode({ep["request"][0]: created[table]["main"][1]})
+        before = snapshot(link_table if kind == "close_via" else table, actor, row_id if kind != "close_via"
+                          else (created.get(link_table) or {}).get("id")) if kind in ("close", "close_via", "state") else None
+        headers = headers_for(actor)
         error, note, ok, resp, detail = None, None, True, None, ""
         try:
             if method == "GET":
@@ -134,6 +274,8 @@ try:
         except Exception as exc:
             code = 500
             error = type(exc).__name__ + ": " + str(exc)[:160]
+        data = body_json(resp) if resp is not None else None
+        real_id = row_id is not None
         if code >= 500:
             ok = False
             error = error or ("sunucu hatası " + detail)
@@ -154,25 +296,113 @@ try:
         elif r == "login":
             flow["logged_in"] = code < 300
             if code < 300:
-                try:
-                    data = resp.json()
+                token = None
+                if isinstance(data, dict):
                     token = str(data.get("token") or data.get("access_token") or "") or None
-                except Exception:
-                    token = None
+                tokens["A"] = token
                 flow["token"] = bool(token)
                 if not token:
                     ok, error = False, "giriş token dönmedi"
+                else:  # the second user, for the shared / private checks
+                    try:
+                        client.post(path.replace("login", "register") if "login" in path else "/register",
+                                    json=dict(USER_B))
+                        second = client.post(path, json=dict(USER_B))
+                        second_data = body_json(second) if second.status_code < 300 else None
+                        if isinstance(second_data, dict):
+                            tokens["B"] = str(second_data.get("token") or second_data.get("access_token") or "") or None
+                    except Exception:
+                        tokens["B"] = None
+                    two_users = bool(tokens["B"]) and tokens["B"] != tokens["A"]
+                    result["second_user"] = two_users
             else:
                 ok, error = False, "giriş yapılamadı: " + detail
-        elif code in (401, 403) and token:
-            ok, error = False, "giriş token'ı kabul edilmedi"
+        elif code in (401, 403) and tokens.get(actor):
+            ok, error = False, ("giriş token'ı kabul edilmedi" if code == 401 or not real_id
+                                else "kayıt sahibi / yetkili kullanıcı bu işlemi yapamadı (403)")
+            if kind == "link" and actor == "B":
+                error = "başka kullanıcının eklediği kayıt üzerinde işlem yapılamıyor (" + str(code) + ")"
         elif code == 422:
             if method in ("POST", "PUT", "PATCH"):
                 ok, error = False, "sözleşmedeki alanlarla gönderilen istek reddedildi (422): " + detail
             else:
                 note = "422 (zorunlu sorgu parametresi bekliyor olabilir)"
-        result["checks"].append({"method": method, "path": path, "status_code": code, "ok": ok,
-                                 "error": error, "note": note})
+        elif real_id and code in (404, 409) and kind in ("link", "get", "update", "state", "close", "close_via",
+                                                          "nested", "delete", "unlink"):
+            ok = False
+            if kind == "link" and actor == "B":
+                error = "başka kullanıcının eklediği kayıt üzerinde işlem yapılamıyor (" + str(code) + "): " + detail
+            else:
+                error = "gerçek kayıt id'siyle " + str(code) + " döndü: " + detail
+        record(ep, code, ok, error, note)
+
+        if not ok or code >= 300 or not kind:
+            continue
+        # ---- what the call did (4 Dec)
+        if kind in ("create", "link"):
+            target = link_table if kind == "link" else table
+            if isinstance(data, dict) and data.get("id") is not None and target:
+                main_field = (tables.get(target) or {}).get("main")
+                created[target] = {"id": data["id"], "actor": actor,
+                                   "main": (main_field, body.get(main_field)) if main_field in body else None}
+            elif target and kind == "create":
+                main_field = (tables.get(target) or {}).get("main")
+                if main_field in body:
+                    created[target] = {"id": None, "actor": actor, "main": (main_field, body[main_field])}
+        elif kind in ("list", "mine") and table and not param:
+            rows = rows_of(data)
+            rec = created.get(table)
+            routes = [[method, path]]
+            create_ep = next((e for e in endpoints if info(e).get("table") == table
+                              and info(e).get("role") in ("create", "link")), None)
+            if create_ep is not None:
+                routes.append([create_ep["method"], create_ep["path"]])
+            if isinstance(rows, list) and rows and all(isinstance(x, dict) for x in rows) and not any("id" in x for x in rows):
+                record(ep, code, False, "liste satırlarında id yok (sayfadaki işlem butonları çalışmaz)",
+                       kind="behavior", routes=routes)
+            if rec and actor == rec["actor"] and contains(rows, rec) is False:
+                record(ep, code, False, "eklenen kayıt listede görünmüyor", kind="behavior", routes=routes)
+            elif rec and two_users and contains(rows, rec) is not None:
+                other = "B" if rec["actor"] == "A" else "A"
+                try:
+                    other_rows = rows_of(body_json(client.get(path, headers=headers_for(other))))
+                except Exception:
+                    other_rows = None
+                seen = contains(other_rows, rec)
+                visibility = (tables.get(table) or {}).get("visibility")
+                if kind == "list" and visibility == "shared" and seen is False:
+                    record(ep, code, False, "ikinci kullanıcı bu listedeki kayıtları göremiyor (herkese açık "
+                           "kayıtlar kullanıcıya göre süzülmemeli)", kind="behavior", routes=[[method, path]])
+                elif (kind == "mine" or visibility == "private") and seen is True:
+                    record(ep, code, False, "kişiye özel kayıtlar başka kullanıcıya da görünüyor",
+                           kind="behavior", routes=[[method, path]])
+        elif kind in ("close", "close_via", "state"):
+            tbl = link_table if kind == "close_via" else table
+            rid = (created.get(link_table) or {}).get("id") if kind == "close_via" else row_id
+            after = snapshot(tbl, actor, rid)
+            if before is not None and after is not None and after == before:
+                record(ep, code, False, "işlem kaydı değiştirmedi (iade / iptal / tamamlama durumu yazılmadı)",
+                       kind="behavior", routes=[[method, path]])
+            if kind in ("close", "close_via") and (tables.get(tbl) or {}).get("exclusive"):
+                # a returned book can be borrowed again (the return and the borrow must agree on "active")
+                links = (tables.get(tbl) or {}).get("links") or {}
+                target_table = next(iter(links.values()), None)
+                target_rec = created.get(target_table) if target_table else None
+                again = next((e for e in endpoints if info(e).get("role") == "link" and info(e).get("link") == tbl
+                              and info(e).get("table") == target_table), None)
+                if again is not None and target_rec:
+                    other = "B" if actor == "A" else "A"
+                    who = other if tokens.get(other) else actor
+                    try:
+                        second = client.request(again["method"], fill(again["path"], target_rec["id"]),
+                                                json={f: sample(f) for f in again.get("request") or []},
+                                                headers=headers_for(who))
+                        code2, text2 = second.status_code, second.text[:120]
+                    except Exception as exc:
+                        code2, text2 = 500, str(exc)[:120]
+                    if code2 >= 300:
+                        record(ep, code2, False, "iade / iptal edilen kayıt yeniden alınamıyor (" + str(code2) + "): "
+                               + text2, kind="behavior", routes=[[method, path], [again["method"], again["path"]]])
     result["flow"] = flow
 
     # Check whether the backend initialized app.db with the tables from the workspace's schema.sql
@@ -236,6 +466,18 @@ def find_schema(workspace: Path) -> Optional[Path]:
     return None
 
 
+def failing_routes(result: Optional[Dict[str, Any]]) -> Set[Tuple[str, str]]:
+    """Route keys (app_model.route_key) of the endpoints a failed smoke test blames, related ones included."""
+    out: Set[Tuple[str, str]] = set()
+    for check in (result or {}).get("checks") or []:
+        if check.get("ok"):
+            continue
+        for method, path in check.get("routes") or [[check.get("method"), check.get("path")]]:
+            if path and path not in ("/", "/health") and not str(path).rstrip("/").endswith(("/register", "/login")):
+                out.add(route_key(method, path))
+    return out
+
+
 def run_smoke_test(workspace_path: Any, contract: Optional[Dict[str, Any]],
                    timeout: float = DEFAULT_TIMEOUT) -> Dict[str, Any]:
     """PASSED when the app imports, every contract route exists and none answers 5xx; FAILED otherwise; SKIPPED without a backend."""
@@ -249,14 +491,23 @@ def run_smoke_test(workspace_path: Any, contract: Optional[Dict[str, Any]],
     schema = find_schema(workspace)
     schema_rel = schema.relative_to(workspace).as_posix() if schema is not None else None
     has_page = any(p.is_file() for p in workspace.rglob("*.htm*"))
+    try:
+        app_json = json.dumps(build_app_model(contract or {}).to_dict()) if isinstance(contract, dict) else ""
+    except Exception:  # the extra checks must never stop the basic smoke test
+        app_json = ""
     with tempfile.TemporaryDirectory(prefix="smoke-") as tmp:
         copy = Path(tmp) / "app"
         shutil.copytree(workspace, copy)  # the app may create app.db; keep the real workspace clean
+        for db_file in copy.rglob("*.db"):  # start from an empty database, like a fresh download of the app
+            try:
+                db_file.unlink()
+            except OSError:
+                pass
         target = copy / backend.relative_to(workspace)
         schema_copy = str(copy / schema.relative_to(workspace)) if schema is not None else ""
         try:
             proc = subprocess.run([sys.executable, "-c", _RUNNER, str(target), json.dumps(contract or {}), schema_copy,
-                                   "1" if has_page else "0"],
+                                   "1" if has_page else "0", app_json],
                                   cwd=str(target.parent), capture_output=True, text=True,
                                   timeout=timeout, encoding="utf-8", errors="replace")
         except subprocess.TimeoutExpired:
@@ -274,9 +525,13 @@ def run_smoke_test(workspace_path: Any, contract: Optional[Dict[str, Any]],
                 "backend_file": backend.name}
     passed = sum(1 for c in checks if c["ok"])
     status = "PASSED" if checks and passed == len(checks) else "FAILED"
+    behavior = [c for c in checks if c.get("kind") == "behavior"]
+    reason = f"{passed}/{len(checks)} kontrol geçti"
+    if behavior:
+        reason += f" ({len(behavior)} davranış hatası)"
     report: Dict[str, Any] = {
         "status": status,
-        "reason": f"{passed}/{len(checks)} uç nokta çalıştı",
+        "reason": reason,
         "checks": checks,
         "backend_file": backend.name,
         "flow": data.get("flow"),

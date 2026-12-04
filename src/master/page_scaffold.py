@@ -13,7 +13,10 @@ the same safety net for the page.
 
 The orchestrator keeps the Frontend agent's page when check_page finds nothing; otherwise it also writes
 this page as index.html (served at GET /), and the agent's page stays in the run folder.
-Deterministic, no model call.
+4 Dec: the page is driven by the app model (app_model: Turkish labels, who sees which rows, a button per row
+action) and, for a game / tool (contract kind "tool"), carries a working tool from tool_pages whose finished
+results are saved through the contract's create endpoint (saveResult). tool_page_problems() is the check
+for a tool page. Deterministic, no model call.
 """
 
 from __future__ import annotations
@@ -83,6 +86,80 @@ def check_page(html: Optional[str], contract: Optional[Dict[str, Any]]) -> List[
     return problems
 
 
+def tool_page_problems(html: Optional[str]) -> List[str]:
+    """4 Dec: for a game / tool only a page that cannot be played at all is replaced: no page, no script, or
+    nothing to press or type into (buttons may also be made by the script). Saving gaps are check_page notes."""
+    if not html or "<" not in html:
+        return ["sayfa yok"]
+    problems = []
+    if not re.search(r"<script\b", html, re.IGNORECASE):
+        problems.append("sayfada JavaScript yok (oyun / araç çalışmaz)")
+    if not re.search(r"<(button|input|select|textarea|canvas)\b|createElement\(\s*['\"](button|input|canvas)",
+                     html, re.IGNORECASE):
+        problems.append("sayfada basılacak buton ya da yazılacak alan yok")
+    return problems
+
+
+UI_BRIEF_HEADER = "APP SCREENS (from the Master: use these Turkish labels and exactly these calls):"
+ROW_ROLES = ("link", "close", "close_via", "state", "delete", "update", "unlink", "nested", "get")
+
+
+def ui_brief(contract: Optional[Dict[str, Any]]) -> str:
+    """
+    4 Dec: a short plan of the page for the Frontend agent: one line per screen with who sees the rows, the
+    Turkish labels, the add form and the button on each row (POST /books/{id}/borrow is "Ödünç al" on a book).
+    The agent's context is cut at 4000 characters, so the contract alone did not always reach it.
+    """
+    from src.master.app_model import action_label, build_app_model, singular
+    if not contract:
+        return ""
+    model = build_app_model(contract)
+    lines = [UI_BRIEF_HEADER]
+    if contract.get("kind") == "tool":
+        lines.append("- The app is a TOOL: the page itself is the game / calculator / converter, all its logic "
+                     "in JavaScript, with buttons and a visible result.")
+    if model.auth:
+        lines.append('- Giriş / Kayıt: POST /register and POST /login with JSON {"username", "password"}; keep the '
+                     'returned "token" and send Authorization: "Bearer " + token on every other request.')
+    order = sorted(model.tables, key=lambda t: model.tables[t]["is_link"])
+    for table in order:
+        info = model.tables[table]
+        eps = [ep for ep in model.endpoints if table in (ep.get("table"), ep.get("target"), ep.get("link"))]
+        lists = [ep for ep in eps if ep["role"] in ("list", "search", "mine") and ep.get("table") == table]
+        creates = [ep for ep in eps if ep["role"] == "create" and ep.get("table") == table]
+        rows = [ep for ep in eps if ep["role"] in ROW_ROLES and (ep.get("table") == table or ep.get("target") == table)
+                and ep["role"] != "get"]
+        if not (lists or creates or rows):
+            continue
+        shown = [f for f in info["fields"] if f not in ("user_id",)][:6]
+        who = "every user sees all rows" if info["visibility"] == "shared" else "only the logged-in user's rows"
+        if not model.auth:
+            who = "all rows"
+        parts = [f"- {info['label']} ({who})"]
+        for ep in lists:
+            fields = ", ".join(f"{f} ({info['labels'].get(f, f)})" for f in shown)
+            query = " (?q= search box)" if ep["role"] == "search" else ""
+            parts.append(f"GET {ep['path']}{query} -> cards with {fields}")
+        tool = contract.get("kind") == "tool"
+        for ep in creates:
+            req = ep.get("request") or []
+            if tool:
+                parts.append(f"save each finished result automatically -> POST {ep['path']} {{{', '.join(req)}}}")
+            else:
+                parts.append(f'form "{action_label(None, "create")}" -> POST {ep["path"]} {{{", ".join(req)}}}')
+        for ep in rows:
+            if ep["role"] == "nested":
+                label = model.tables.get(ep.get("link") or "", {}).get("label") or action_label(None, "nested")
+            else:
+                label = action_label(ep.get("verb") or (singular(ep.get("link") or "") if ep["role"] == "link"
+                                                        else None), ep["role"])
+            body = [f for f in ep.get("request") or [] if f not in ep.get("params", [])]
+            fields = f" {{{', '.join(body)}}}" if body and ep["method"] in ("POST", "PUT", "PATCH") else ""
+            parts.append(f'button "{label}" on each card -> {ep["method"]} {ep["path"]}{fields} (id = the card\'s id)')
+        lines.append("; ".join(parts))
+    return "\n".join(lines)
+
+
 def _field_types(contract: Dict[str, Any]) -> Dict[str, str]:
     types: Dict[str, str] = {}
     for entity in contract.get("entities") or []:
@@ -92,20 +169,73 @@ def _field_types(contract: Dict[str, Any]) -> Dict[str, str]:
     return types
 
 
-def page_skeleton(contract: Optional[Dict[str, Any]], title: str) -> str:
-    """Self-contained working page for the contract (all behaviour comes from the embedded contract)."""
+def _page_model(contract: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    4 Dec: what the page needs from the application model: Turkish names of tables, fields and buttons, the
+    main field of a row, its state field, and for every endpoint the table whose rows it lists or acts on
+    (POST /books/{id}/borrow is a button on each book, POST /loans/{id}/return a button on each loan).
+    """
+    from src.master.app_model import (INACTIVE_STATES, MAIN_FIELD_NAMES, build_app_model, close_label, endpoint_label,
+                                      field_label, singular, state_label)
+    try:
+        model = build_app_model(contract)
+    except Exception:  # the page must still be written
+        return {"tables": {}, "eps": {}, "fields": {}}
+    tables, fields = {}, {}
+    for table, info in model.tables.items():
+        # a loan's heading is its book's name, not its due date (main is only a real name on link tables)
+        main = info["main"] if not info["links"] or info["main"] in MAIN_FIELD_NAMES else None
+        labels = dict(info["labels"])
+        for fk, target in info["links"].items():  # the backend adds the linked name as "book" next to book_id
+            labels.setdefault(singular(target), field_label(fk))
+        tables[table] = {"label": info["label"], "labels": labels, "main": main, "one": singular(table),
+                         "state": info["state_field"], "visibility": info["visibility"], "links": info["links"]}
+        for name, label in labels.items():
+            fields.setdefault(name, label)
+    fields.update({"q": "Ara", "query": "Ara", "search": "Ara", "username": "Kullanıcı adı", "password": "Parola",
+                   "ekleyen": "Ekleyen"})
+    eps = {}
+    for ep in model.endpoints:
+        role = ep.get("role")
+        if role in ("auth", "skip"):
+            continue
+        home = ep.get("target") if role in ("link", "close_via", "nested", "unlink") else ep.get("table")
+        done = None  # the state this action writes: no "İade et" on a loan that is already returned
+        if role == "close":
+            done = close_label(ep.get("verb") or "")
+        elif role == "state":
+            done = state_label(ep.get("verb") or "")
+        # a book that is out on loan gets no "Ödünç al" button (the backend shows it as "ödünçte", not "müsait")
+        exclusive = role == "link" and bool(model.tables.get(ep.get("link") or "", {}).get("exclusive"))
+        eps[f"{ep['method']} {ep['path']}"] = {"role": role, "table": ep.get("table"), "home": home,
+                                               "link": ep.get("link"), "label": endpoint_label(model, ep),
+                                               "done": done, "exclusive": exclusive}
+    return {"tables": tables, "eps": eps, "fields": fields, "kind": contract.get("kind") or "data",
+            "inactive": list(INACTIVE_STATES)}
+
+
+def page_skeleton(contract: Optional[Dict[str, Any]], title: str, requirement: str = "") -> str:
+    """Self-contained working page for the contract (all behaviour comes from the embedded contract).
+    For a game / tool (contract kind "tool") it also carries a working tool from tool_pages when the
+    requirement names a known one (XOX, calculator...); its results are saved to the contract's table."""
+    from src.master import tool_pages
     contract = contract or {}
+    tool = tool_pages.choose_tool(f"{title} {requirement}") if contract.get("kind") == "tool" else None
     data = {
         "endpoints": [ep for ep in contract.get("endpoints") or [] if isinstance(ep, dict)],
         "entities": [{"name": e.get("name"), "table": e.get("table")} for e in contract.get("entities") or []
                      if isinstance(e, dict)],
         "types": _field_types(contract),
         "auth": has_auth(contract),
+        "model": _page_model(contract),
+        "tool": {"name": tool, "title": tool_pages.tool_title(tool, f"{title} {requirement}")} if tool else None,
     }
     safe_title = html_lib.escape(title or "Uygulama")
     # "</" inside the JSON would end the <script> block early
     contract_json = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
-    return _PAGE.replace("__TITLE__", safe_title).replace("__CONTRACT__", contract_json)
+    tool_code = tool_pages.tool_js(tool, f"{title} {requirement}").replace("</", "<\\/") if tool else ""
+    return (_PAGE.replace("__TITLE__", safe_title).replace("__TOOL_JS__", tool_code)
+            .replace("__CONTRACT__", contract_json))
 
 
 _PAGE = r"""<!DOCTYPE html>
@@ -136,7 +266,23 @@ _PAGE = r"""<!DOCTYPE html>
   .row-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:8px; }
   #msg { min-height:1.4em; margin:0; }
   #msg.bad { color:var(--bad); } #msg.ok { color:var(--ok); }
+  .row-top { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+  .badge { background:#eef2ff; color:#3730a3; border-radius:999px; padding:2px 9px; font-size:.75rem; }
+  button.danger { background:#fee2e2; color:var(--bad); }
+  .nested { margin-top:8px; padding-left:10px; border-left:3px solid var(--line); }
+  form.search input { min-width:200px; }
   pre { white-space:pre-wrap; background:var(--bg); padding:8px; border-radius:6px; font-size:.8rem; }
+  .display { font-size:1.6rem; font-weight:700; padding:10px 14px; background:var(--bg); border:1px solid var(--line); border-radius:8px; min-height:3rem; margin:8px 0; overflow-wrap:anywhere; }
+  .board { display:grid; grid-template-columns:repeat(3, 76px); gap:8px; margin:10px 0; }
+  .board.four { grid-template-columns:repeat(4, 64px); }
+  .board button.cell { height:76px; font-size:2rem; background:var(--card); color:var(--text); border:1px solid var(--line); }
+  .board.four button.cell { height:64px; font-size:1.6rem; }
+  .keys { display:grid; grid-template-columns:repeat(4, 1fr); gap:8px; max-width:320px; }
+  .keys button { font-size:1.2rem; padding:12px 0; }
+  .keys.pad { grid-template-columns:repeat(3, 56px); margin-top:8px; }
+  canvas.game-canvas { display:block; max-width:100%; border:1px solid var(--line); border-radius:8px; margin:8px 0; touch-action:none; }
+  select { padding:7px 9px; border:1px solid var(--line); border-radius:6px; font-size:.95rem; }
+  input[type=checkbox] { min-width:0; }
 </style>
 </head>
 <body>
@@ -197,17 +343,25 @@ const params = (path) => (String(path).match(/\{[^}]+\}|:\w+/g) || []);
 const prefix = (path) => String(path).split(/\/\{|\/:/)[0];
 const bodyFields = (ep) => (ep.request || []).map(f => typeof f === "string" ? f : f && f.name)
   .filter(f => f && f !== "user_id" && !params(ep.path).some(p => p.replace(/[{}:]/g, "") === f));
+// 4 Dec: Turkish names and row buttons come from the Master's application model (CONTRACT.model)
+const MODEL = CONTRACT.model || { tables: {}, eps: {}, fields: {} };
+const info = (ep) => MODEL.eps[String(ep.method).toUpperCase() + " " + String(ep.path).trim()] || {};
+const tableInfo = (t) => MODEL.tables[t] || {};
+const fieldLabel = (name, table) => (tableInfo(table).labels || {})[name] || (MODEL.fields || {})[name] || human(name);
 const titleFor = (path) => {
   const seg = String(path).split("/").filter(Boolean)[0] || path;
+  if (tableInfo(seg).label) return tableInfo(seg).label;
   const ent = CONTRACT.entities.find(e => e.table === seg);
   return ent && ent.name ? ent.name : human(seg);
 };
-const opName = (ep) => ep.description || (ep.method + " " + ep.path);
+const opName = (ep) => info(ep).label || ep.description || (ep.method + " " + ep.path);
 
-function input(name) {
+function input(name, table, value) {
   const t = (CONTRACT.types[name] || "text").toLowerCase();
   const type = /int|real|float|num|decimal/.test(t) ? "number" : /date/.test(t) || /_date$|^date$/.test(name) ? "date" : "text";
-  return el("label", {}, [human(name), el("input", { name, type, step: type === "number" ? "any" : undefined })]);
+  const box = el("input", { name, type, step: type === "number" ? "any" : undefined });
+  if (value !== undefined && value !== null) box.value = String(value);
+  return el("label", {}, [fieldLabel(name, table), box]);
 }
 
 function readForm(form, fields) {
@@ -226,40 +380,65 @@ function fill(path, row) {
 }
 
 // POST /loans {book_id} is offered on every row of the books list, with book_id = that row's id
-const singular = (t) => String(t).replace(/ies$/, "y").replace(/(ses|xes|ches|shes)$/, (m) => m.slice(0, -2)).replace(/s$/, "");
-function linkActions(base, eps) {
-  const table = String(base).split("/").filter(Boolean).pop() || "";
+// the Master's singular ("movies" -> "movie", "courses" -> "course"); the regex is only for unknown names
+const singular = (t) => tableInfo(t).one || String(t).replace(/ies$/, "y").replace(/(sses|xes|ches|shes)$/, (m) => m.slice(0, -2)).replace(/s$/, "");
+function linkActions(home, eps) {
+  const table = String(home).split("/").filter(Boolean).pop() || "";
   const out = [];
   for (const ep of eps) {
     if (!["POST", "PUT", "PATCH"].includes(ep.method) || params(ep.path).length || isAuth(ep)) continue;
-    if (prefix(ep.path) === base) continue;
+    if ((info(ep).home || prefix(ep.path)) === home) continue;
     const field = bodyFields(ep).find(f => f.endsWith("_id") && singular(table) === f.slice(0, -3));
     if (field) out.push({ ...ep, idField: field });
   }
   return out;
 }
 
-function rowView(row, actions) {
-  const shown = Object.entries(row).filter(([k]) => !HIDDEN.includes(k) && k !== "id" && k !== "user_id");
-  const head = shown.length ? String(shown[0][1]) : "#" + row.id;
-  const li = el("li", {}, [el("strong", { textContent: head }),
-    el("div", { className: "meta", textContent: shown.slice(1).map(([k, v]) => human(k) + ": " + v).join(" · ") })]);
+// One row: the main field (title / name, or the linked thing's name) as heading, the state as a badge,
+// the other filled fields with their Turkish names; ids, owners, passwords and tokens are not shown.
+function rowView(row, actions, table) {
+  const t = tableInfo(table);
+  const skip = new Set(["id", "user_id"].concat(HIDDEN));
+  const plain = Object.entries(row).filter(([k, v]) => !skip.has(k) && v !== null && v !== "" && typeof v !== "object");
+  const shownKeys = plain.filter(([k]) => !(k.endsWith("_id") && row[k.slice(0, -3)] !== undefined));
+  const linkedName = Object.keys(t.links || {}).map(fk => fk.slice(0, -3)).find(k => row[k] !== undefined && row[k] !== null);
+  let headKey = t.main && row[t.main] !== undefined && row[t.main] !== null && row[t.main] !== "" ? t.main : linkedName;
+  if (!headKey) headKey = (shownKeys.find(([k]) => k !== t.state && k !== "durum") || [null])[0];
+  const head = headKey ? String(row[headKey]) : "#" + row.id;
+  const stateKey = t.state && row[t.state] !== undefined ? t.state : (row.durum !== undefined ? "durum" : null);
+  const title = el("strong", { textContent: head });
+  const top = el("div", { className: "row-top" }, [title]);
+  if (stateKey && row[stateKey] !== null && row[stateKey] !== "") top.append(el("span", { className: "badge", textContent: String(row[stateKey]) }));
+  const meta = shownKeys.filter(([k]) => k !== headKey && k !== stateKey)
+    .map(([k, v]) => fieldLabel(k, table) + ": " + (k.endsWith("_id") ? "#" + v : v));
+  const li = el("li", {}, [top, el("div", { className: "meta", textContent: meta.join(" · ") })]);
   if (actions.length && row.id !== undefined) {
     const box = el("div", { className: "row-actions" });
-    for (const ep of actions) {
+    const state = stateKey ? row[stateKey] : undefined;
+    // "Tamamla" / "İade et" first, "Sil" last
+    for (const ep of [...actions].sort((a, b) => (a.method === "DELETE") - (b.method === "DELETE"))) {
+      const role = info(ep).role;
+      if (state !== undefined && (state === info(ep).done || (role === "close" && (MODEL.inactive || []).includes(state)))) continue;
+      if (info(ep).exclusive && state !== undefined && state !== null && state !== "müsait") continue;  // already out
       const fields = bodyFields(ep).filter(f => f !== ep.idField);
-      const form = el("form", {}, fields.map(input));
-      form.append(el("button", { type: "submit", textContent: opName(ep) }));
-      const out = el("pre", { hidden: true });
+      const form = el("form", {}, fields.map(f => input(f, info(ep).link || table, role === "update" ? row[f] : undefined)));
+      form.append(el("button", { type: "submit", textContent: opName(ep), className: ep.method === "DELETE" ? "danger" : "" }));
+      const out = el("div", { className: "nested", hidden: true });
       form.onsubmit = async (e) => {
         e.preventDefault();
         try {
           let body = ep.method === "GET" || ep.method === "DELETE" ? undefined : readForm(form, fields);
           if (ep.idField) body = Object.assign(body || {}, { [ep.idField]: row.id });
           const res = await api(ep.method, ep.idField ? ep.path : fill(ep.path, row), body);
-          if (ep.method === "GET") { out.hidden = false; out.textContent = JSON.stringify(res, null, 2); }
+          if (ep.method === "GET") {
+            const rows = toRows(res);
+            out.hidden = false;
+            out.replaceChildren(rows.length ? el("ul", { className: "rows" }, rows.map(r => rowView(r, [], info(ep).link || table)))
+                                            : el("p", { className: "meta", textContent: "Henüz kayıt yok." }));
+            return;
+          }
           say(opName(ep) + ": tamam", true);
-          if (ep.method !== "GET") await loadAll();
+          await loadAll();
         } catch (err) { say(opName(ep) + ": " + err.message); }
       };
       box.append(form, out);
@@ -269,33 +448,70 @@ function rowView(row, actions) {
   return li;
 }
 
-const lists = {};
-async function loadList(ep) {
-  const ul = lists[ep.path];
-  if (!ul) return;
+const toRows = (data) => Array.isArray(data) ? data : (data && typeof data === "object" ? (Object.values(data).find(Array.isArray) || [data]) : []);
+const LISTS = [];
+async function loadList(list, query) {
+  const ep = query && list.searchEp ? list.searchEp : list.ep;
+  const qs = query && Object.keys(query).length ? "?" + new URLSearchParams(query).toString() : "";
   try {
-    const data = await api("GET", ep.path);
-    const rows = Array.isArray(data) ? data : (data && typeof data === "object" ? (Object.values(data).find(Array.isArray) || [data]) : []);
-    ul.replaceChildren(...rows.map(r => rowView(r, ul.actions)));
-    if (!rows.length) ul.append(el("li", { className: "meta", textContent: "Henüz kayıt yok." }));
-  } catch (err) { ul.replaceChildren(el("li", { className: "meta", textContent: "Yüklenemedi: " + err.message })); }
+    const rows = toRows(await api("GET", ep.path + qs));
+    list.ul.replaceChildren(...rows.map(r => rowView(r, list.actions, list.home)));
+    if (!rows.length) list.ul.append(el("li", { className: "meta", textContent: query ? "Sonuç yok." : "Henüz kayıt yok." }));
+  } catch (err) { list.ul.replaceChildren(el("li", { className: "meta", textContent: "Yüklenemedi: " + err.message })); }
 }
-async function loadAll() { for (const ep of CONTRACT.endpoints.filter(e => e.method === "GET" && !params(e.path).length)) await loadList(ep); }
+async function loadAll() { for (const list of LISTS) await loadList(list); }
 
+// 4 Dec: a game / tool saves each finished result: its outcome's names (winner, score, result...) are mapped
+// onto the contract's own request fields, so it lands in whatever table the planner made
+async function saveResult(outcome) {
+  const ep = CONTRACT.endpoints.find(e => String(e.method).toUpperCase() === "POST" && !isAuth(e) && info(e).role === "create");
+  if (!ep || (CONTRACT.auth && !token)) return;
+  const body = {};
+  for (const f of bodyFields(ep)) {
+    const t = (CONTRACT.types[f] || "text").toLowerCase();
+    let v = outcome[f];
+    if (/int|real|float|num|decimal|bool/.test(t)) {
+      v = Number(v !== undefined && v !== null && v !== "" ? v : (outcome.score ?? outcome.value ?? 0));
+      body[f] = Number.isFinite(v) ? (/int|bool/.test(t) ? Math.round(v) : v) : 0;
+    } else if (v !== undefined && v !== null) {
+      body[f] = String(v);
+    } else {
+      body[f] = /date/.test(t) || /(^|_)date$/.test(f) ? new Date().toISOString().slice(0, 10) : String(outcome.summary ?? outcome.result ?? "");
+    }
+  }
+  try { await api("POST", ep.path, body); say("Sonuç kaydedildi.", true); await loadAll(); }
+  catch (err) { say("Sonuç kaydedilemedi: " + err.message); }
+}
+const HAS_TOOL = typeof TOOL === "function" && !!CONTRACT.tool;
+
+const LIST_ROLES = ["list", "search", "mine", undefined];
 function buildApp() {
   const app = document.getElementById("app");
   app.replaceChildren();
-  const eps = CONTRACT.endpoints.filter(ep => !isAuth(ep));
-  const listEps = eps.filter(ep => ep.method === "GET" && !params(ep.path).length);
-  const used = new Set();
-  const groups = {};
-  for (const ep of eps) (groups[prefix(ep.path)] = groups[prefix(ep.path)] || []).push(ep);
-  for (const [base, group] of Object.entries(groups)) {
-    const card = el("section", { className: "card" }, [el("h2", { textContent: titleFor(base) })]);
+  LISTS.length = 0;
+  if (HAS_TOOL) {
+    const card = el("section", { className: "card", id: "tool" }, [el("h2", { textContent: CONTRACT.tool.title || "Oyun" })]);
+    app.append(card);
+    try { TOOL(card, saveResult); } catch (err) { card.append(el("p", { className: "meta", textContent: "Araç başlatılamadı: " + err.message })); }
+  }
+  const eps = CONTRACT.endpoints.filter(ep => !isAuth(ep) && info(ep).role !== "skip" && info(ep).role !== "auth");
+  // Group by the table whose rows an endpoint lists or acts on (POST /books/{id}/borrow belongs to books)
+  const groups = new Map();
+  for (const ep of eps) {
+    const home = info(ep).home || prefix(ep.path);
+    if (!groups.has(home)) groups.set(home, []);
+    groups.get(home).push(ep);
+  }
+  for (const [home, group] of groups) {
+    const card = el("section", { className: "card" }, [el("h2", { textContent: tableInfo(home).label || titleFor(home) })]);
+    const lists = group.filter(e => e.method === "GET" && !params(e.path).length && LIST_ROLES.includes(info(e).role));
+    const rowActions = group.filter(e => params(e.path).length).concat(linkActions(home, eps));
+    const coveredIds = new Set(eps.flatMap(e => linkActions(info(e).home || prefix(e.path), eps)).map(e => e.method + e.path));
     for (const ep of group.filter(e => ["POST", "PUT", "PATCH"].includes(e.method) && !params(e.path).length)) {
-      used.add(ep);
       const fields = bodyFields(ep);
-      const form = el("form", {}, fields.map(input));
+      if (coveredIds.has(ep.method + ep.path) && fields.every(f => f.endsWith("_id"))) continue;  // a row button
+      if (HAS_TOOL && info(ep).role === "create") continue;  // the tool saves its results itself
+      const form = el("form", {}, fields.map(f => input(f, info(ep).table || home)));
       form.append(el("button", { type: "submit", textContent: opName(ep) }));
       form.onsubmit = async (e) => {
         e.preventDefault();
@@ -304,31 +520,53 @@ function buildApp() {
       };
       card.append(form);
     }
-    const rowActions = group.filter(e => params(e.path).length);
-    rowActions.forEach(e => used.add(e));
-    const listEp = listEps.find(e => e.path.replace(/\/+$/, "") === base.replace(/\/+$/, ""));
+    const listEp = lists.find(e => info(e).role !== "search") || lists[0];
+    const searchEp = lists.find(e => info(e).role === "search" && bodyFields(e).length) ||
+                     lists.find(e => (e.request || []).length && e.method === "GET");
     if (listEp) {
-      used.add(listEp);
-      const ul = el("ul", { className: "rows" });
-      ul.actions = rowActions.concat(linkActions(base, eps));
-      lists[listEp.path] = ul;
-      card.append(el("h3", { className: "meta", textContent: opName(listEp) }), ul);
+      const list = { ep: listEp, searchEp, home, actions: rowActions, ul: el("ul", { className: "rows" }) };
+      LISTS.push(list);
+      if (searchEp) {
+        const sfields = (searchEp.request || []).map(f => typeof f === "string" ? f : f && f.name).filter(Boolean);
+        const sform = el("form", { className: "search" }, sfields.map(f => input(f, home)));
+        sform.append(el("button", { type: "submit", textContent: "Ara" }));
+        const clear = el("button", { type: "button", className: "secondary", textContent: "Tümü" });
+        clear.onclick = () => { sform.reset(); loadList(list); };
+        sform.append(clear);
+        sform.onsubmit = (e) => { e.preventDefault(); loadList(list, readForm(sform, sfields)); };
+        card.append(sform);
+      }
+      card.append(list.ul);
     } else if (rowActions.length) {
-      for (const ep of rowActions) {
+      for (const ep of rowActions.filter(e => !e.idField)) {
         const fields = bodyFields(ep);
-        const form = el("form", {}, [el("label", {}, ["kayıt no", el("input", { name: "__id", type: "number", required: true })]), ...fields.map(input)]);
+        const form = el("form", {}, [el("label", {}, ["Kayıt no", el("input", { name: "__id", type: "number", required: true })]), ...fields.map(f => input(f, home))]);
         form.append(el("button", { type: "submit", textContent: opName(ep) }));
-        const out = el("pre", { hidden: true });
+        const out = el("div", { className: "nested", hidden: true });
         form.onsubmit = async (e) => {
           e.preventDefault();
           try {
             const res = await api(ep.method, fill(ep.path, { id: form.elements.__id.value }), ep.method === "GET" || ep.method === "DELETE" ? undefined : readForm(form, fields));
-            out.hidden = false; out.textContent = JSON.stringify(res, null, 2);
+            if (ep.method === "GET") { out.hidden = false; out.replaceChildren(el("ul", { className: "rows" }, toRows(res).map(r => rowView(r, [], info(ep).link || home)))); }
             say(opName(ep) + ": tamam", true);
+            if (ep.method !== "GET") await loadAll();
           } catch (err) { say(opName(ep) + ": " + err.message); }
         };
         card.append(form, out);
       }
+    }
+    for (const ep of group.filter(e => e.method === "GET" && !params(e.path).length && !LIST_ROLES.includes(info(e).role))) {
+      const out = el("div", { className: "nested", hidden: true });
+      const btn = el("button", { type: "button", className: "secondary", textContent: opName(ep) });
+      btn.onclick = async () => {
+        try {
+          const res = await api("GET", ep.path);
+          out.hidden = false;
+          out.replaceChildren(...(Array.isArray(res) ? [el("ul", { className: "rows" }, res.map(r => rowView(r, [], info(ep).table || home)))]
+            : [el("div", { className: "meta", textContent: Object.entries(res || {}).filter(([k]) => !HIDDEN.includes(k)).map(([k, v]) => fieldLabel(k, home) + ": " + (typeof v === "object" ? JSON.stringify(v) : v)).join(" · ") })]));
+        } catch (err) { say(opName(ep) + ": " + err.message); }
+      };
+      card.append(btn, out);
     }
     if (card.children.length > 1) app.append(card);
   }
@@ -370,6 +608,7 @@ document.getElementById("register-btn").onclick = async () => {
   } catch (err) { say("Kayıt: " + err.message); }
 };
 
+__TOOL_JS__
 buildApp();
 render();
 </script>

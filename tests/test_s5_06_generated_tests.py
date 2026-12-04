@@ -289,7 +289,7 @@ class TestOrchestratorReportsPassRate(unittest.TestCase):
             db = os.path.join(tmp, "state.db")
             fake = {"status": "FAILED", "reason": "1/2 test geçti", "passed": 1, "failed": 1, "errors": 0,
                     "skipped": 0, "total": 2, "pass_rate": 0.5, "cases": []}
-            with patch.dict(os.environ, {"MASTER_SMOKE_TEST": "true"}), \
+            with patch.dict(os.environ, {"MASTER_SMOKE_TEST": "true", "MASTER_PAGE_BROWSER_CHECK": "false"}), \
                     patch("src.master.smoke_test.run_smoke_test", return_value={"status": "SKIPPED", "checks": []}), \
                     patch("src.master.generated_tests.run_generated_tests", return_value=dict(fake)):
                 orch = MasterOrchestrator(db_path=db, workspace_root=os.path.join(tmp, "ws"), write_artifacts=True)

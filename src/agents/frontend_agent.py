@@ -104,6 +104,11 @@ button{border:0;border-radius:8px;padding:10px 16px;font:inherit;font-weight:600
 .total{font-weight:700;text-align:right}
 table{width:100%;border-collapse:collapse;background:var(--surface)}
 th,td{padding:8px 12px;border-bottom:1px solid var(--border);text-align:left}
+.board{display:grid;grid-template-columns:repeat(3,76px);gap:8px;justify-content:center;margin:12px 0}
+.board.four{grid-template-columns:repeat(4,68px)}
+.board button{height:76px;font-size:2rem;background:var(--surface);border:1px solid var(--border)}
+.keys{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;max-width:340px}
+.display{font-size:2rem;font-weight:700;text-align:right;padding:12px 16px;background:var(--surface);border:1px solid var(--border);border-radius:8px;min-height:3.4rem;max-width:340px;overflow-wrap:anywhere}
 @media (max-width:600px){.app-header{padding:12px 16px}.container{padding:16px}.form{max-width:none}}"""
 
 # Shown to the model so it uses the stylesheet instead of writing its own
@@ -113,6 +118,11 @@ CSS_CLASS_GUIDE = (
     "button.btn / .btn-primary / .btn-danger, form.form (label + input stacked), div.tabs + button.tab "
     "(.active marks the open tab), .hidden (hide an element), div.alert / .alert-success / .alert-error "
     "(messages), span.badge (status), ul.list (rows: order items, cart lines), div.total (cart sum), table"
+)
+# S5 (4 Dec): games and tools (XOX, calculator, converter) need a board, a keypad and a big result line
+TOOL_CLASS_GUIDE = (
+    "div.board (game board: a 3x3 grid of cell <button>s; div.board.four for 4x4), div.keys (4-column keypad "
+    "of <button>s, e.g. a calculator), div.display (big result / current value line)"
 )
 
 _HEAD_OPEN = re.compile(r"<head\b[^>]*>", re.IGNORECASE)
@@ -833,10 +843,17 @@ class FrontendAgent(BaseAgent):
             "status": "FRONTEND_UI_GENERATED"
         }
 
+    @staticmethod
+    def is_tool(task: Dict[str, Any]) -> bool:
+        """S5 (4 Dec): the Master marks games / calculators / converters as kind "tool" in the shared contract."""
+        contract = (task.get("context_artifacts") or {}).get("shared_contract") or {}
+        return isinstance(contract, dict) and str(contract.get("kind") or "").lower() == "tool"
+
     def build_prompt(self, task: Dict[str, Any]) -> str:
         context = task.get("context_artifacts") or {}
         context_text = json.dumps(context, ensure_ascii=False, indent=2)[:4000] if context else "(none)"
         requirement = str(context.get("requirement") or "").strip()[:1500]
+        tool = self.is_tool(task)
         return (
             "You are a senior frontend engineer. Build ONE complete web page for the application below.\n"
             "Rules:\n"
@@ -853,7 +870,8 @@ class FrontendAgent(BaseAgent):
             "e.g. Giriş Yap, Kayıt Ol, Ekle, Kaydet, Sil, Çıkış.\n"
             "- STYLE: the page already gets a ready stylesheet. Do NOT write a <style> block, style=\"...\" "
             "attributes, CDN links or CSS frameworks. Use ONLY these classes:\n"
-            f"  {CSS_CLASS_GUIDE}.\n"
+            f"  {CSS_CLASS_GUIDE}" + (f", {TOOL_CLASS_GUIDE}" if tool else "") + ".\n"
+            + (self._tool_rules() if tool else
             "- LAYOUT: <header class=\"app-header\"> with <h1> and <nav>; <main class=\"container\"> with one "
             "<section class=\"section\"> (and a Turkish <h2>) per resource of the API contract - build sections "
             "ONLY for what the contract has, never for features it does not have:\n"
@@ -871,13 +889,35 @@ class FrontendAgent(BaseAgent):
             "(fetch('/items')), never hard-coded sample data. After login keep the token in localStorage and "
             "send it as the header Authorization: 'Bearer ' + token. Write the complete working code (tab "
             "switching, form submit handlers, rendering cards) - never a placeholder comment "
-            "like '// JavaScript code will be added here'.\n"
-            "- Keep it compact (about 200 lines), no comments.\n\n"
+            "like '// JavaScript code will be added here'.\n")
+            + "- Keep it compact (about 200 lines), no comments.\n\n"
             f"{self._contract_rules(task)}"
             + (f"Requirement: {requirement}\n" if requirement else "")
             + f"Task title: {task.get('title', '')}\n"
             f"Task description: {task.get('description', '')}\n"
             f"Context from upstream agents:\n{context_text}\n"
+        )
+
+    @staticmethod
+    def _tool_rules() -> str:
+        """LAYOUT and JS rules for a game / calculator / converter: the page IS the tool, not a record form."""
+        return (
+            "- THIS APP IS A TOOL (a game, calculator, converter, timer...): the page itself does the job in the "
+            "browser. Do NOT build a form for typing results and do NOT build a page of records.\n"
+            "- LAYOUT: <header class=\"app-header\"> with <h1>; <main class=\"container\"> with (1) a "
+            "<section class=\"section\"> that IS the tool: the game board (div.board of cell buttons), the "
+            "calculator (div.display + div.keys of buttons), the converter inputs (form.form), with a visible "
+            "result (div.display or div.alert) and a 'Yeni oyun' / 'Temizle' button; (2) if the contract has "
+            "a GET list: a <section class=\"section\"> with a Turkish <h2> ('Skorlar', 'Geçmiş') and a ul.list "
+            "filled from that GET; (3) if the contract has /register or /login: a section with div.tabs (Giriş "
+            "Yap / Kayıt Ol) and two form.form, hiding the inactive one with .hidden.\n"
+            "- JS: one <script> at the end of <body> with ALL the logic, complete and working: e.g. tic-tac-toe "
+            "(XOX) has 9 cell buttons, X and O take turns, it finds the winner of every row, column and "
+            "diagonal and a draw, and blocks moves after the end; a calculator handles digits, + - * /, '=' and "
+            "'C' without eval of user text; a guessing game keeps a random secret and counts the tries. When a "
+            "game ends or a calculation is done, send it right away with fetch POST to the contract's create "
+            "endpoint (relative path, JSON with the contract's request fields, numbers as numbers) and reload "
+            "the list. Show errors in a div.alert-error. Never a placeholder comment like '// logic here'.\n"
         )
 
     @staticmethod
@@ -896,8 +936,10 @@ class FrontendAgent(BaseAgent):
                "them as cards; this is the app's main data: "
                + ", ".join(f"GET {p}" for p in list_endpoints(endpoints)) + "\n"
                if list_endpoints(endpoints) else "")
-            + ("MUST USE - give the user a button or form for each of these actions and call it with fetch "
-               "(e.g. an action button on each card); this is what the app is for: "
+            + (("MUST USE - call each of these with fetch automatically when a game / calculation finishes "
+                "(no separate form): " if FrontendAgent.is_tool(task) else
+                "MUST USE - give the user a button or form for each of these actions and call it with fetch "
+                "(e.g. an action button on each card); this is what the app is for: ")
                + FrontendAgent._describe_actions(task, [f"{m} {p}" for m, p in action_endpoints(endpoints)])
                + "\n" if action_endpoints(endpoints) else "")
             + "\n"

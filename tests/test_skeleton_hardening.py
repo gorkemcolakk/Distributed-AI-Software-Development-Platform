@@ -34,6 +34,12 @@ def broken_register(code):
     return code.replace(REGISTER_LINE, '{"username": c.username, "email": c.email, "password_hash": hashed}')
 
 
+def hash_dropped(code):
+    """A worse edit: the model removed the hash itself, so no one can log in after signing up."""
+    assert REGISTER_LINE in code
+    return code.replace(REGISTER_LINE, '{"username": c.username, "email": c.email, "password": hashed}')
+
+
 class TestMissingColumns(unittest.TestCase):
 
     def test_contract_columns_and_user_id_are_listed(self):
@@ -59,9 +65,18 @@ class TestMissingColumns(unittest.TestCase):
 
 class TestRestorePlumbing(unittest.TestCase):
 
+    def test_dropped_not_null_column_no_longer_breaks_sign_up(self):
+        # Since 4 Dec the plumbing's insert() fills NOT NULL columns the row leaves out, so the 2 Dec edit
+        # (users.password left out) signs up fine even before the Master writes its plumbing back.
+        skeleton = scaffold.backend_skeleton(CONTRACT)
+        files = {"database/schema.sql": SCHEMA, "index.html": "<html></html>",
+                 "backend.py": broken_register(filled(skeleton))}
+        with workspace(files) as ws:
+            self.assertEqual(smoke_test.run_smoke_test(ws, CONTRACT)["status"], "PASSED")
+
     def test_broken_register_fails_and_restored_file_passes(self):
         skeleton = scaffold.backend_skeleton(CONTRACT)
-        broken = broken_register(filled(skeleton))
+        broken = hash_dropped(filled(skeleton))
         files = {"database/schema.sql": SCHEMA, "index.html": "<html></html>"}
         with workspace(dict(files, **{"backend.py": broken})) as ws:
             self.assertEqual(smoke_test.run_smoke_test(ws, CONTRACT)["status"], "FAILED")

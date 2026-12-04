@@ -170,8 +170,11 @@ def run_repair(codes, rounds="2"):
         "shared_contract": CONTRACT,
         "tasks": [{"task_id": "task-be-1", "title": "Backend", "category": "BACKEND",
                    "description": "Pets API for the vet", "dependencies": [], "required_specialty": "backend"}]}
+    # MASTER_SAFETY_NET off: these tests are about the agent's repair rounds (tests/test_reliable_apps.py
+    # covers what the Master does after them)
     with patch.dict(os.environ, {"MASTER_SMOKE_TEST": "true", "MASTER_SMOKE_REPAIR": "true",
-                                 "MASTER_SMOKE_REPAIR_ROUNDS": rounds}):
+                                 "MASTER_SMOKE_REPAIR_ROUNDS": rounds, "MASTER_SAFETY_NET": "false",
+                                 "MASTER_PAGE_BROWSER_CHECK": "false"}):
         report = orch.process_requirement("pets", "Pets")
     return report, agent, tmp
 

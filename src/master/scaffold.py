@@ -11,13 +11,22 @@ The skeleton is complete, importable plumbing: imports, CORS, the SQLite connect
 lookup, and GET / serving the page. Each non-auth endpoint of the contract is a stub the model fills
 with its own logic, using three small helpers (insert, query, current_user). Deterministic, no model
 call; the model still writes everything that is specific to the requirement.
+
+S5 (4 Dec): the Master also has its own complete implementation of the contract (complete_backend), built
+from the application model (app_model: shared vs private tables, borrow / return, join / cancel...). It is
+the safety net when the model's backend still fails the smoke test after its repair round: only the failing
+endpoints are replaced (swap_endpoints), or the whole file when the model's file cannot be used. The stub of
+each endpoint also gets a one-line hint from the same model ("shared table: do NOT filter by user_id").
 """
 
 from __future__ import annotations
 
 import ast
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from src.master.app_model import (ACTIVE_STATE, CLOSE_VERBS, INACTIVE_STATES, VERB_FIELD_STEMS, AppModel,
+                                  build_app_model, close_label, route_key, singular, state_label)
 
 AUTH_PATHS = ("/register", "/login")
 TYPE_MAP = {"integer": "INTEGER", "int": "INTEGER", "real": "REAL", "float": "REAL", "decimal": "REAL",
@@ -53,6 +62,8 @@ def _contract_columns(contract: Dict[str, Any]) -> Dict[str, Dict[str, str]]:
     already made; a contract field it left out (recipes and events without user_id) made every query on it fail
     with 500. Every contract column, plus user_id on every domain table (current_user gives the endpoints a user
     id to store), is added with ALTER TABLE when it is missing.
+    4 Dec: also the state column of link tables (loans.durum: aktif / iade edildi) and the tables the endpoints
+    imply (POST /books/{id}/borrow without a loans entity).
     """
     columns: Dict[str, Dict[str, str]] = {}
     for entity in contract.get("entities") or []:
@@ -65,6 +76,13 @@ def _contract_columns(contract: Dict[str, Any]) -> Dict[str, Dict[str, str]]:
                 cols.setdefault(name, TYPE_MAP.get(kind, "TEXT"))
         if table not in AUTH_TABLES:
             cols.setdefault("user_id", "INTEGER")
+    model = build_app_model(contract)
+    for table, info in model.tables.items():
+        cols = columns.setdefault(table, {})
+        if info["implied"] or info.get("state_field"):
+            for name, kind in info["fields"].items():
+                if info["implied"] or name == info.get("state_field") or name in info["links"]:
+                    cols.setdefault(name, kind)
     return columns
 
 
@@ -85,14 +103,13 @@ def _model(name: str, fields: List[str], types: Dict[str, str]) -> str:
     return "\n".join(lines if len(lines) > 1 else lines + ["    pass"])
 
 
-def backend_skeleton(contract: Optional[Dict[str, Any]]) -> str:
-    """Runnable FastAPI skeleton for the contract (the stubs answer 501 until the model fills them)."""
-    contract = contract or {}
+def _endpoint_parts(contract: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Per contract endpoint (auth and GET / excluded): route, function name, signature, body model."""
     types = _field_types(contract)
-    tables = "\n".join(f'    db.execute("{_table_sql(e)}")' for e in contract.get("entities") or []) or "    pass"
-    columns = repr(_contract_columns(contract))
-    models, stubs = [], []
+    parts = []
     for ep in contract.get("endpoints") or []:
+        if not isinstance(ep, dict):
+            continue
         method, path = str(ep.get("method") or "GET").upper(), str(ep.get("path") or "/")
         if path.rstrip("/") in AUTH_PATHS or path == "/":
             continue
@@ -101,17 +118,39 @@ def backend_skeleton(contract: Optional[Dict[str, Any]]) -> str:
         args = [f"{_ident(p)}: int" for p in params]
         fastapi_path = "/".join("{" + p[1:] + "}" if p.startswith(":") else p for p in path.split("/"))
         request = [f for f in ep.get("request") or [] if _ident(f) not in [_ident(p) for p in params]]
+        model_name, model_src, query_args = None, None, []
         if method in ("POST", "PUT", "PATCH") and request:
-            model = "Body_" + func
-            models.append(_model(model, request, types))
-            args.append(f"body: {model}")
+            model_name = "Body_" + func
+            model_src = _model(model_name, request, types)
+            args.append(f"body: {model_name}")
         elif method == "GET" and request:
+            query_args = [_ident(f) for f in request]
             args += [f"{_ident(f)}: Optional[{types.get(_ident(f), 'str')}] = None" for f in request]
         args.append("authorization: Optional[str] = Header(None)")
+        parts.append({"ep": ep, "method": method, "path": path, "fastapi_path": fastapi_path, "func": func,
+                      "params": [_ident(p) for p in params], "args": args, "model_name": model_name,
+                      "model_src": model_src, "query_args": query_args})
+    return parts
+
+
+def backend_skeleton(contract: Optional[Dict[str, Any]]) -> str:
+    """Runnable FastAPI skeleton for the contract (the stubs answer 501 until the model fills them)."""
+    contract = contract or {}
+    model = build_app_model(contract)
+    tables = "\n".join(f'    db.execute("{_table_sql(e)}")' for e in contract.get("entities") or []) or "    pass"
+    columns = repr(_contract_columns(contract))
+    models, stubs = [], []
+    for part in _endpoint_parts(contract):
+        ep = part["ep"]
+        if part["model_src"]:
+            models.append(part["model_src"])
+        info = model.endpoint(part["method"], part["path"]) or {}
+        hint = model.hint(info) if info else ""
         stubs.append(
-            f'@app.{method.lower()}("{fastapi_path}")\n'
-            f"def {func}({', '.join(args)}):\n"
-            f"    # TODO: {ep.get('description') or method + ' ' + path}"
+            (f"# Master: {hint}\n" if hint else "")
+            + f'@app.{part["method"].lower()}("{part["fastapi_path"]}")\n'
+            f"def {part['func']}({', '.join(part['args'])}):\n"
+            f"    # TODO: {ep.get('description') or part['method'] + ' ' + part['path']}"
             f"{' -> ' + str(ep['response']) if ep.get('response') else ''}\n"
             f"    raise HTTPException(501, \"not implemented\")\n")
     return _TEMPLATE.format(tables=tables, columns=columns, models="\n\n\n".join(models) or "# (no request bodies)",
@@ -121,6 +160,7 @@ def backend_skeleton(contract: Optional[Dict[str, Any]]) -> str:
 _TEMPLATE = '''import hashlib
 import secrets
 import sqlite3
+import threading
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -136,6 +176,7 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], all
 BASE = Path(__file__).parent
 db = sqlite3.connect(str(BASE / "app.db"), check_same_thread=False)
 db.row_factory = sqlite3.Row
+DB_LOCK = threading.RLock()  # FastAPI runs requests in threads; one SQLite connection is shared
 CONTRACT_COLUMNS = {columns}
 
 
@@ -149,6 +190,9 @@ def _init_db():
 {tables}
     for table, columns in CONTRACT_COLUMNS.items():  # contract fields schema.sql left out
         existing = _columns(table)
+        if not existing:
+            db.execute(f"CREATE TABLE IF NOT EXISTS {{table}} (id INTEGER PRIMARY KEY AUTOINCREMENT)")
+            existing = _columns(table)
         for column, kind in columns.items():
             if existing and column not in existing:
                 try:
@@ -156,7 +200,7 @@ def _init_db():
                 except sqlite3.Error:
                     pass
     db.execute("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE)")
-    for column in ("password_hash", "token"):
+    for column in ("username", "password_hash", "token"):  # schema.sql may have made users without them
         if column not in _columns("users"):
             db.execute(f"ALTER TABLE users ADD COLUMN {{column}} TEXT")
     db.commit()
@@ -166,18 +210,39 @@ def _columns(table: str) -> List[str]:
     return [r["name"] for r in db.execute(f"PRAGMA table_info({{table}})")]
 
 
+def _filler(name: str, kind: str, data: Dict[str, Any]) -> Any:
+    """A harmless value for a NOT NULL column nobody filled (schema.sql's users.email, loans.return_date...)."""
+    if "INT" in kind or "BOOL" in kind:
+        return 0
+    if any(t in kind for t in ("REAL", "FLOA", "DOUB", "NUM", "DEC")):
+        return 0.0
+    if "DATE" in kind or "TIME" in kind or name.endswith(("_at", "_date")) or name in ("date", "created", "updated"):
+        return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    who = str(data.get("username") or secrets.token_hex(4))
+    if "mail" in name:
+        return who + "@example.com"
+    return who if "name" in name else ""
+
+
 def insert(table: str, data: Dict[str, Any]) -> Dict[str, Any]:
     """Inserts the keys that are columns of the table and returns the stored row as a dict."""
-    cols = [k for k in data if k in _columns(table) and k != "id"]
-    cur = db.execute(f"INSERT INTO {{table}} ({{', '.join(cols)}}) VALUES ({{', '.join('?' for _ in cols)}})",
-                     [data[c] for c in cols])
-    db.commit()
-    return dict(db.execute(f"SELECT * FROM {{table}} WHERE id = ?", (cur.lastrowid,)).fetchone())
+    with DB_LOCK:
+        data = dict(data)
+        for col in db.execute(f"PRAGMA table_info({{table}})").fetchall():
+            name, kind, notnull, default, pk = col[1], str(col[2] or "").upper(), col[3], col[4], col[5]
+            if notnull and not pk and default is None and data.get(name) is None:
+                data[name] = _filler(name, kind, data)
+        cols = [k for k in data if k in _columns(table) and k != "id"]
+        cur = db.execute(f"INSERT INTO {{table}} ({{', '.join(cols)}}) VALUES ({{', '.join('?' for _ in cols)}})",
+                         [data[c] for c in cols])
+        db.commit()
+        return dict(db.execute(f"SELECT * FROM {{table}} WHERE id = ?", (cur.lastrowid,)).fetchone())
 
 
 def query(sql: str, params: tuple = ()) -> List[Dict[str, Any]]:
     """SELECT helper: list of rows as dicts."""
-    return [dict(r) for r in db.execute(sql, params).fetchall()]
+    with DB_LOCK:
+        return [dict(r) for r in db.execute(sql, params).fetchall()]
 
 
 def current_user(authorization: Optional[str]) -> Dict[str, Any]:
@@ -189,6 +254,7 @@ def current_user(authorization: Optional[str]) -> Dict[str, Any]:
     user = rows[0]
     user.pop("password_hash", None)
     user.pop("token", None)
+    user.pop("password", None)
     return user
 
 
@@ -206,13 +272,24 @@ def health():
     return {{"status": "HEALTHY"}}
 
 
+def _new_token(user_id: int) -> str:
+    token = secrets.token_hex(16)
+    with DB_LOCK:
+        db.execute("UPDATE users SET token = ? WHERE id = ?", (token, user_id))
+        db.commit()
+    return token
+
+
 @app.post("/register", status_code=201)
 def register(c: Credentials):
+    if not c.username.strip() or not c.password:
+        raise HTTPException(422, "kullanıcı adı ve parola gerekli")
     if query("SELECT id FROM users WHERE username = ?", (c.username,)):
         raise HTTPException(409, "kullanıcı adı alınmış")
     hashed = hashlib.sha256(c.password.encode()).hexdigest()
     row = insert("users", {{"username": c.username, "email": c.email, "password_hash": hashed, "password": hashed}})
-    return {{"id": row["id"], "username": c.username}}
+    token = _new_token(row["id"])  # signed up = logged in
+    return {{"id": row["id"], "username": c.username, "token": token, "access_token": token}}
 
 
 @app.post("/login")
@@ -220,10 +297,8 @@ def login(c: Credentials):
     rows = query("SELECT * FROM users WHERE username = ?", (c.username,))
     if not rows or rows[0].get("password_hash") != hashlib.sha256(c.password.encode()).hexdigest():
         raise HTTPException(401, "kullanıcı adı ya da parola yanlış")
-    token = secrets.token_hex(16)
-    db.execute("UPDATE users SET token = ? WHERE id = ?", (token, rows[0]["id"]))
-    db.commit()
-    return {{"token": token, "user_id": rows[0]["id"]}}
+    token = _new_token(rows[0]["id"])
+    return {{"token": token, "access_token": token, "token_type": "bearer", "user_id": rows[0]["id"]}}
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -264,6 +339,8 @@ def ensure_main_block(code: str) -> str:
 
 PLUMBING_START = "# ---- plumbing from the Master"
 PLUMBING_END = "# ---- request bodies"
+ENDPOINTS_MARK = "# ---- endpoints"
+HELPERS_MARK = "# ---- Master helpers"
 
 
 def _top_level_defs(code: str) -> Dict[str, str]:
@@ -281,6 +358,79 @@ def _top_level_defs(code: str) -> Dict[str, str]:
     return out
 
 
+# 4 Dec: the Backend agent's answer is limited to 2048 tokens (qwen2.5-coder:7b, num_predict) and it echoes the
+# whole file. The full plumbing is ~1200 of those tokens, so a contract with 10+ endpoints was cut off and the
+# file thrown away. The model gets this short stand-in; restore_plumbing writes the full plumbing back.
+COMPACT_PLUMBING = '''# ---- plumbing from the Master (shortened here; the Master writes the full version back) ----
+app = FastAPI()  # CORS, the SQLite file app.db and every contract table are already set up
+db = sqlite3.connect("app.db", check_same_thread=False)
+
+
+def insert(table: str, data: Dict[str, Any]) -> Dict[str, Any]:
+    """INSERT the keys that are columns of the table; returns the stored row as a dict (with its id)."""
+    ...
+
+
+def query(sql: str, params: tuple = ()) -> List[Dict[str, Any]]:
+    """SELECT helper: the rows as a list of dicts."""
+    ...
+
+
+def current_user(authorization: Optional[str]) -> Dict[str, Any]:
+    """The logged-in user {"id", "username"} from 'Authorization: Bearer <token>'; HTTP 401 otherwise."""
+    ...
+
+
+# Already written by the Master: GET /health, POST /register, POST /login (answers {"token": ...}), GET / (page)
+
+
+'''
+
+
+def compact_plumbing(code: str) -> str:
+    """The file with its Master plumbing replaced by COMPACT_PLUMBING (unchanged when the markers are missing)."""
+    text = code.replace("\r\n", "\n")
+    start, end = text.find(PLUMBING_START), text.find(PLUMBING_END)
+    if start < 0 or end < start:
+        return code
+    return text[:start] + COMPACT_PLUMBING + text[end:]
+
+
+def model_skeleton(contract: Optional[Dict[str, Any]]) -> str:
+    """What the Backend agent is asked to complete: the skeleton with the short plumbing."""
+    return compact_plumbing(backend_skeleton(contract))
+
+
+def _plumbing_span(text: str) -> Optional[Tuple[int, int]]:
+    """Where the model's plumbing section is. A model answering the short skeleton sometimes drops a marker
+    line; then the section runs from the end of the imports to the request bodies / first endpoint."""
+    start, end = text.find(PLUMBING_START), text.find(PLUMBING_END)
+    if start >= 0 and end > start:
+        return start, end
+    if "def _init_db" in text:  # a full file without markers: nothing can be replaced safely
+        return None
+    # Only a file that was written from the skeleton (it keeps one marker, or calls the skeleton's helpers).
+    # A backend the model wrote from scratch has its own tables and sign-in; swapping its top would mix two
+    # designs, so it is left to the smoke test and the safety net.
+    from_skeleton = start >= 0 or end >= 0 or ENDPOINTS_MARK in text or (
+        "current_user(" in text and ("insert(" in text or "query(" in text))
+    if not from_skeleton:
+        return None
+    ends = [i for i in (end, text.find("\nclass Body_"), text.find(ENDPOINTS_MARK), text.find("\n@app."))
+            if i >= 0]
+    if not ends:
+        return None
+    end = min(ends)
+    if start < 0 or start > end:
+        start = 0
+        for line in text[:end].split("\n"):
+            if line.startswith(("import ", "from ")) or not line.strip():
+                start += len(line) + 1
+                continue
+            break
+    return start, end
+
+
 def restore_plumbing(code: str, skeleton: str) -> Optional[str]:
     """
     2 Dec: the model kept the skeleton but edited its plumbing (it dropped "password": hashed from /register while
@@ -293,9 +443,12 @@ def restore_plumbing(code: str, skeleton: str) -> Optional[str]:
     text, skel = code.replace("\r\n", "\n"), skeleton.replace("\r\n", "\n")
     try:
         s0, s1 = skel.index(PLUMBING_START), skel.index(PLUMBING_END)
-        c0, c1 = text.index(PLUMBING_START), text.index(PLUMBING_END)
     except ValueError:
         return None
+    span = _plumbing_span(text)
+    if span is None:
+        return None
+    c0, c1 = span
     skel_plumbing, model_plumbing = skel[s0:s1], text[c0:c1]
     if c1 < c0 or skel_plumbing.strip() == model_plumbing.strip():
         return None
@@ -316,3 +469,520 @@ def restore_plumbing(code: str, skeleton: str) -> Optional[str]:
     except SyntaxError:
         return None
     return restored
+
+
+# ====================================================================== Master implementation (4 Dec)
+
+_HELPERS = r'''
+# ---- Master helpers: a complete implementation of the shared contract (shared vs private records,
+# borrow / return, join / cancel...). The endpoints below that call m_* functions were written by the Master.
+import sqlite3
+import threading as _m_threading
+from datetime import date, datetime, timedelta
+from typing import Any, Dict, List, Optional
+
+from fastapi import HTTPException
+
+_M_LOCK = _m_threading.RLock()
+if "DB_LOCK" not in globals():  # a file written before the Master's plumbing had the lock
+    DB_LOCK = _m_threading.RLock()
+
+
+def m_viewer(authorization: Optional[str]) -> Optional[Dict[str, Any]]:
+    """The logged-in user (401 without a valid token); None when the app has no sign-in."""
+    return current_user(authorization) if MASTER_APP["auth"] else None
+
+
+def m_data(body: Any) -> Dict[str, Any]:
+    if body is None:
+        return {}
+    data = body.model_dump() if hasattr(body, "model_dump") else body.dict()
+    return {k: v for k, v in data.items() if v is not None}
+
+
+def _m_info(table: str) -> Dict[str, Any]:
+    return MASTER_APP["tables"][table]
+
+
+def _m_row(table: str, row_id: Any) -> Optional[Dict[str, Any]]:
+    rows = query(f"SELECT * FROM {table} WHERE id = ?", (row_id,))
+    return rows[0] if rows else None
+
+
+def _m_name(table: str) -> str:
+    return str(_m_info(table).get("label") or table)
+
+
+def _m_singular(word: str) -> str:
+    w = str(word)
+    if w.endswith("ies") and len(w) > 4:
+        return w[:-3] + "y"
+    if w.endswith(("sses", "xes", "ches", "shes")):
+        return w[:-2]
+    return w[:-1] if w.endswith("s") and not w.endswith("ss") and len(w) > 3 else w
+
+
+def _m_active(table: str, row: Dict[str, Any]) -> bool:
+    state = _m_info(table).get("state")
+    return not state or row.get(state) not in MASTER_INACTIVE
+
+
+def _m_visible(table: str, row: Dict[str, Any], user: Optional[Dict[str, Any]]) -> bool:
+    if user is None or _m_info(table)["visibility"] != "private":
+        return True
+    return row.get("user_id") in (None, user["id"])
+
+
+def _m_get(table: str, row_id: Any, user: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    row = _m_row(table, row_id)
+    if row is None or not _m_visible(table, row, user):
+        raise HTTPException(404, f"{_m_name(table)} bulunamadı")
+    return row
+
+
+def _m_own(row: Dict[str, Any], user: Optional[Dict[str, Any]]):
+    if user is not None and row.get("user_id") not in (None, user["id"]):
+        raise HTTPException(403, "Bu kayıt size ait değil")
+
+
+def _m_now(field: str) -> str:
+    if field.endswith("_at") or "time" in field:
+        return datetime.now().isoformat(timespec="seconds")
+    return date.today().isoformat()
+
+
+def _m_is_date(field: str, kind: str) -> bool:
+    return kind == "TEXT" and ("date" in field or field.endswith("_at") or "tarih" in field or "time" in field
+                               or field in ("due", "deadline", "until"))
+
+
+def _m_present(table: str, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Rows for the page: the linked thing's name first (loan -> book: "Sefiller"), held / free state on
+    things that can be borrowed, who added a shared record; never passwords or tokens."""
+    info = _m_info(table)
+    holders = [(link, fk) for link, li in MASTER_APP["tables"].items() if li["exclusive"]
+               for fk, target in li["links"].items() if target == table]
+    names: Dict[Any, Any] = {}
+    out = []
+    for row in rows:
+        row = {k: v for k, v in dict(row).items() if k not in ("password", "password_hash", "token")}
+        view: Dict[str, Any] = {"id": row.get("id")}
+        for fk, target in info["links"].items():
+            key = _m_singular(target)
+            main = _m_info(target).get("main")
+            if row.get(fk) is not None and main and key not in row:
+                if (target, row[fk]) not in names:
+                    found = _m_row(target, row[fk])
+                    names[(target, row[fk])] = found.get(main) if found else None
+                if names[(target, row[fk])] is not None:
+                    view[key] = names[(target, row[fk])]
+        view.update(row)
+        if holders and not info.get("state"):
+            held = None
+            for link, fk in holders:
+                active = [r for r in query(f"SELECT * FROM {link} WHERE {fk} = ?", (row.get("id"),))
+                          if _m_active(link, r)]
+                if active:
+                    held = _m_info(link).get("held") or "kullanımda"
+            view["durum"] = held or "müsait"
+        if MASTER_APP["auth"] and info["visibility"] == "shared" and row.get("user_id") is not None:
+            if ("user", row["user_id"]) not in names:
+                found = query("SELECT username FROM users WHERE id = ?", (row["user_id"],))
+                names[("user", row["user_id"])] = found[0]["username"] if found else None
+            if names[("user", row["user_id"])]:
+                view["ekleyen"] = names[("user", row["user_id"])]
+        out.append(view)
+    return out
+
+
+def m_list(table: str, authorization: Optional[str], filters: Optional[Dict[str, Any]] = None,
+           search: Any = None, mine: bool = False, where: Optional[Dict[str, Any]] = None,
+           all_users: bool = False) -> List[Dict[str, Any]]:
+    """Shared tables: every row for every user. Private tables (and "mine"): the user's own rows."""
+    user = m_viewer(authorization)
+    info = _m_info(table)
+    cols = _columns(table)
+    sql, args = [], []
+    if user is not None and not all_users and (mine or info["visibility"] == "private"):
+        sql.append("user_id = ?")
+        args.append(user["id"])
+    for key, value in (where or {}).items():
+        if value is not None and key in cols:
+            sql.append(f"{key} = ?")
+            args.append(value)
+    for key, value in (filters or {}).items():
+        if value in (None, "") or key not in cols:
+            continue
+        if info["fields"].get(key, "TEXT") == "TEXT":
+            sql.append(f"{key} LIKE ?")
+            args.append(f"%{value}%")
+        else:
+            sql.append(f"{key} = ?")
+            args.append(value)
+    if search not in (None, ""):
+        text = [c for c, kind in info["fields"].items() if kind == "TEXT" and c in cols and c != info.get("state")]
+        if text:
+            sql.append("(" + " OR ".join(f"{c} LIKE ?" for c in text) + ")")
+            args += [f"%{search}%"] * len(text)
+    rows = query(f"SELECT * FROM {table}" + (" WHERE " + " AND ".join(sql) if sql else "") + " ORDER BY id DESC",
+                 tuple(args))
+    return _m_present(table, rows)
+
+
+def m_get(table: str, row_id: Any, authorization: Optional[str]) -> Dict[str, Any]:
+    user = m_viewer(authorization)
+    return _m_present(table, [_m_get(table, row_id, user)])[0]
+
+
+def _m_check_link(table: str, data: Dict[str, Any], user: Optional[Dict[str, Any]]):
+    info = _m_info(table)
+    for fk, target in info["links"].items():
+        if data.get(fk) in (None, ""):
+            raise HTTPException(422, f"{fk} gerekli")
+        _m_get(target, data[fk], user)  # the thing exists (and the user may see it)
+        active = [r for r in query(f"SELECT * FROM {table} WHERE {fk} = ?", (data[fk],)) if _m_active(table, r)]
+        mine = user is not None and any(r.get("user_id") == user["id"] for r in active)
+        if info["exclusive"] and active:
+            raise HTTPException(409, "Bu kayıt zaten sizde" if mine else f"Bu kayıt şu an {info.get('held') or 'kullanımda'}")
+        if info["membership"] and mine:
+            raise HTTPException(409, "Bu işlemi bu kayıt için zaten yaptınız")
+
+
+def m_create(table: str, data: Dict[str, Any], authorization: Optional[str]) -> Dict[str, Any]:
+    user = m_viewer(authorization)
+    info = _m_info(table)
+    data = {k: v for k, v in (data or {}).items() if k not in ("id", "user_id")}
+    main = info.get("main")
+    if not info["links"] and main and main in info["fields"] and str(data.get(main) or "").strip() == "":
+        raise HTTPException(422, f"{main} boş olamaz")
+    with _M_LOCK:
+        if info["links"]:
+            _m_check_link(table, data, user)
+        if user is not None:
+            data["user_id"] = user["id"]
+        if info.get("state") and not data.get(info["state"]):
+            data[info["state"]] = MASTER_ACTIVE
+        for field, kind in info["fields"].items():
+            if field in data or not _m_is_date(field, kind):
+                continue
+            if any(w in field for w in ("return", "iade", "cancel", "iptal", "end", "complet", "finish", "done")):
+                continue  # written when the loan is returned / the booking is cancelled
+            if info["exclusive"] and any(w in field for w in ("due", "until", "deadline", "son")):
+                data[field] = (date.today() + timedelta(days=14)).isoformat()
+            elif any(w in field for w in ("created", "added", "borrow", "loan", "start", "join", "order", "book", "_at")):
+                data[field] = _m_now(field)
+        _m_fill_required(table, data)
+        row = insert(table, data)
+    return _m_present(table, [row])[0]
+
+
+def _m_fill_required(table: str, data: Dict[str, Any]):
+    """4 Dec: the Database agent's schema.sql can make a column NOT NULL that the user does not fill (loans.
+    return_date NOT NULL in the library run: every borrow answered 500). Such columns get a sensible value."""
+    with DB_LOCK:
+        columns = db.execute(f"PRAGMA table_info({table})").fetchall()
+    exclusive = _m_info(table).get("exclusive")
+    for col in columns:
+        name, kind, notnull, default, pk = col[1], str(col[2] or "").upper(), col[3], col[4], col[5]
+        if not notnull or pk or default is not None or data.get(name) is not None:
+            continue
+        if "INT" in kind or "BOOL" in kind:
+            data[name] = 0
+        elif any(t in kind for t in ("REAL", "FLOA", "DOUB", "NUM", "DEC")):
+            data[name] = 0.0
+        elif _m_is_date(name, "TEXT") or "DATE" in kind or "TIME" in kind:
+            due = exclusive and any(w in name for w in ("due", "return", "iade", "until", "son"))
+            data[name] = (date.today() + timedelta(days=14)).isoformat() if due else _m_now(name)
+        else:
+            data[name] = ""
+
+
+def m_update(table: str, row_id: Any, data: Dict[str, Any], authorization: Optional[str]) -> Dict[str, Any]:
+    user = m_viewer(authorization)
+    row = _m_get(table, row_id, user)
+    _m_own(row, user)
+    cols = _columns(table)
+    data = {k: v for k, v in (data or {}).items() if k in cols and k not in ("id", "user_id") and v is not None}
+    if data:
+        with DB_LOCK:
+            db.execute(f"UPDATE {table} SET {', '.join(k + ' = ?' for k in data)} WHERE id = ?",
+                       list(data.values()) + [row_id])
+            db.commit()
+    return m_get(table, row_id, authorization)
+
+
+def m_delete(table: str, row_id: Any, authorization: Optional[str]) -> Dict[str, Any]:
+    user = m_viewer(authorization)
+    row = _m_get(table, row_id, user)
+    _m_own(row, user)
+    with DB_LOCK:
+        db.execute(f"DELETE FROM {table} WHERE id = ?", (row_id,))
+        db.commit()
+    return {"deleted": row_id}
+
+
+def m_link(table: str, fk: str, target_id: Any, data: Dict[str, Any], authorization: Optional[str]) -> Dict[str, Any]:
+    """Borrow / join / rate a thing: a new row in the link table (loans: book_id = the path id)."""
+    return m_create(table, dict(data or {}, **{fk: target_id}), authorization)
+
+
+def _m_set_state(table: str, row: Dict[str, Any], verb: str, label: str) -> Dict[str, Any]:
+    info = _m_info(table)
+    changes: Dict[str, Any] = {}
+    if info.get("state"):
+        changes[info["state"]] = label
+    stems = MASTER_STEMS.get(verb) or (verb[:5],)
+    for field, kind in info["fields"].items():
+        if field in changes or field == "user_id" or field in info["links"]:
+            continue
+        if any(s in field for s in stems):
+            if _m_is_date(field, kind):
+                changes[field] = _m_now(field)
+            elif kind == "INTEGER":
+                changes[field] = 1
+    cols = _columns(table)
+    changes = {k: v for k, v in changes.items() if k in cols}
+    if changes:
+        with DB_LOCK:
+            db.execute(f"UPDATE {table} SET {', '.join(k + ' = ?' for k in changes)} WHERE id = ?",
+                       list(changes.values()) + [row["id"]])
+            db.commit()
+    return _m_present(table, [_m_row(table, row["id"])])[0]
+
+
+def m_close(table: str, row_id: Any, verb: str, label: str, authorization: Optional[str]) -> Dict[str, Any]:
+    """Return a loan / cancel a booking: the same row gets its state and date, no new row."""
+    user = m_viewer(authorization)
+    with _M_LOCK:
+        row = _m_get(table, row_id, user)
+        _m_own(row, user)
+        if not _m_active(table, row):
+            raise HTTPException(409, f"Bu kayıt zaten {row.get(_m_info(table).get('state'))}")
+        return _m_set_state(table, row, verb, label)
+
+
+def m_close_via(table: str, fk: str, target_id: Any, verb: str, label: str,
+                authorization: Optional[str]) -> Dict[str, Any]:
+    """POST /books/{id}/return: the user's active loan of that book is closed."""
+    user = m_viewer(authorization)
+    with _M_LOCK:
+        rows = [r for r in query(f"SELECT * FROM {table} WHERE {fk} = ? ORDER BY id DESC", (target_id,))
+                if _m_active(table, r) and (user is None or r.get("user_id") in (None, user["id"]))]
+        if not rows:
+            raise HTTPException(404, "Bu kayıt için açık bir işleminiz yok")
+        return _m_set_state(table, rows[0], verb, label)
+
+
+def m_state(table: str, row_id: Any, verb: str, label: str, authorization: Optional[str]) -> Dict[str, Any]:
+    """Complete a task / approve an order: the row's state (and its done / date field) changes."""
+    user = m_viewer(authorization)
+    row = _m_get(table, row_id, user)
+    _m_own(row, user)
+    return _m_set_state(table, row, verb, label)
+
+
+def m_unlink(table: str, fk: str, target_id: Any, authorization: Optional[str]) -> Dict[str, Any]:
+    user = m_viewer(authorization)
+    rows = [r for r in query(f"SELECT * FROM {table} WHERE {fk} = ?", (target_id,))
+            if user is None or r.get("user_id") in (None, user["id"])]
+    if not rows:
+        raise HTTPException(404, "Bu kayıt için bir işleminiz yok")
+    with DB_LOCK:
+        db.execute(f"DELETE FROM {table} WHERE id IN ({', '.join('?' for _ in rows)})", [r["id"] for r in rows])
+        db.commit()
+    return {"deleted": [r["id"] for r in rows]}
+
+
+def m_me(authorization: Optional[str]) -> Dict[str, Any]:
+    return m_viewer(authorization) or {}
+
+
+def m_summary(authorization: Optional[str]) -> Dict[str, Any]:
+    m_viewer(authorization)
+    return {table: query(f"SELECT COUNT(*) AS n FROM {table}")[0]["n"] for table in MASTER_APP["tables"]}
+
+
+def _m_ensure_columns():
+    """The columns these helpers use (user_id, link fields, the state column) exist even when the file's own
+    setup or the Database agent's schema left them out."""
+    with DB_LOCK:
+        for table, info in MASTER_APP["tables"].items():
+            db.execute(f"CREATE TABLE IF NOT EXISTS {table} (id INTEGER PRIMARY KEY AUTOINCREMENT)")
+            have = {r[1] for r in db.execute(f"PRAGMA table_info({table})").fetchall()}
+            for column, kind in info["fields"].items():
+                if column not in have:
+                    try:
+                        db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+                    except sqlite3.Error:
+                        pass
+        db.commit()
+'''
+
+
+def _helpers(model: AppModel) -> str:
+    stems = {k: list(v) for k, v in VERB_FIELD_STEMS.items()}
+    return (HELPERS_MARK + _HELPERS.split(HELPERS_MARK, 1)[1].rstrip() + "\n\n\n"
+            f"MASTER_APP = {model.runtime()!r}\n"
+            f"MASTER_STEMS = {stems!r}\n"
+            f"MASTER_ACTIVE = {ACTIVE_STATE!r}\n"
+            f"MASTER_INACTIVE = {tuple(INACTIVE_STATES)!r}\n"
+            "_m_ensure_columns()\n")
+
+
+def _call(part: Dict[str, Any], info: Dict[str, Any]) -> str:
+    """The body of the Master's implementation of one endpoint."""
+    role, table = info.get("role"), info.get("table")
+    pid = part["params"][0] if part["params"] else None
+    body = "m_data(body)" if part["model_name"] else "{}"
+    verb = info.get("verb") or ""
+    qargs = part["query_args"]
+    search_arg = next((a for a in qargs if a in ("q", "query", "search", "keyword", "keywords", "term", "text")), None)
+    filters = "{" + ", ".join(f"{a!r}: {a}" for a in qargs if a != search_arg) + "}"
+    if role == "list" and table:
+        return f"return m_list({table!r}, authorization, filters={filters}" + (f", search={search_arg})" if search_arg else ")")
+    if role == "search" and table:
+        main_arg = search_arg or (qargs[0] if qargs else "None")
+        rest = "{" + ", ".join(f"{a!r}: {a}" for a in qargs if a != main_arg) + "}"
+        return f"return m_list({table!r}, authorization, filters={rest}, search={main_arg})"
+    if role == "mine" and table:
+        return f"return m_list({table!r}, authorization, filters={filters}, mine=True)"
+    if role == "by_user" and table and pid:
+        return f"return m_list({table!r}, authorization, where={{'user_id': {pid}}}, all_users=True)"
+    if role == "create" and table:
+        return f"return m_create({table!r}, {body}, authorization)"
+    if role == "get" and table and pid:
+        return f"return m_get({table!r}, {pid}, authorization)"
+    if role == "update" and table and pid:
+        return f"return m_update({table!r}, {pid}, {body}, authorization)"
+    if role == "delete" and table and pid:
+        return f"return m_delete({table!r}, {pid}, authorization)"
+    if role == "link" and info.get("link") and pid:
+        return f"return m_link({info['link']!r}, {info['fk']!r}, {pid}, {body}, authorization)"
+    if role == "close" and table and pid:
+        return f"return m_close({table!r}, {pid}, {verb!r}, {close_label(verb) or 'kapandı'!r}, authorization)"
+    if role == "close_via" and info.get("link") and pid:
+        return (f"return m_close_via({info['link']!r}, {info['fk']!r}, {pid}, {verb!r}, "
+                f"{close_label(verb)!r}, authorization)")
+    if role == "state" and table and pid:
+        return f"return m_state({table!r}, {pid}, {verb!r}, {state_label(verb)!r}, authorization)"
+    if role == "nested" and info.get("link") and pid:
+        return f"return m_list({info['link']!r}, authorization, where={{{info['fk']!r}: {pid}}}, all_users=True)"
+    if role == "unlink" and info.get("link") and pid:
+        return f"return m_unlink({info['link']!r}, {info['fk']!r}, {pid}, authorization)"
+    if role == "me":
+        return "return m_me(authorization)"
+    if part["method"] == "GET":
+        return "return m_summary(authorization)"
+    return 'm_viewer(authorization)\n    return {"durum": "tamam"}'
+
+
+def _master_function(part: Dict[str, Any], info: Dict[str, Any]) -> str:
+    created = info.get("role") in ("create", "link") and part["method"] == "POST"
+    status = ", status_code=201" if created else ""
+    return (f'@app.{part["method"].lower()}("{part["fastapi_path"]}"{status})\n'
+            f"def {part['func']}({', '.join(part['args'])}):\n"
+            f"    # Master: {info.get('role') or 'other'}\n"
+            f"    {_call(part, info)}\n")
+
+
+def master_functions(contract: Optional[Dict[str, Any]]) -> Dict[Tuple[str, str], Dict[str, str]]:
+    """{route key: {"func": source, "model_name": ..., "model_src": ...}} of the Master's implementation."""
+    contract = contract or {}
+    model = build_app_model(contract)
+    out = {}
+    for part in _endpoint_parts(contract):
+        info = model.endpoint(part["method"], part["path"]) or {"role": "other"}
+        out[route_key(part["method"], part["path"])] = {"func": _master_function(part, info),
+                                                        "name": part["func"],
+                                                        "model_name": part["model_name"],
+                                                        "model_src": part["model_src"]}
+    return out
+
+
+def complete_backend(contract: Optional[Dict[str, Any]]) -> str:
+    """The skeleton with every stub implemented by the Master (runs on its own, passes the smoke test)."""
+    contract = contract or {}
+    model = build_app_model(contract)
+    code = backend_skeleton(contract)
+    head, _ = code.split(ENDPOINTS_MARK, 1)
+    functions = "\n\n".join(f["func"] for f in master_functions(contract).values())
+    code = (head.rstrip("\n") + "\n\n\n" + _helpers(model) + "\n\n" + ENDPOINTS_MARK
+            + " (implemented by the Master) ----\n" + (functions or "# (no endpoints besides sign up / log in)\n"))
+    return ensure_main_block(code)
+
+
+def _route_of(node: ast.AST) -> Optional[Tuple[str, str]]:
+    for deco in getattr(node, "decorator_list", []):
+        if (isinstance(deco, ast.Call) and isinstance(deco.func, ast.Attribute)
+                and deco.func.attr in ("get", "post", "put", "patch", "delete") and deco.args
+                and isinstance(deco.args[0], ast.Constant) and isinstance(deco.args[0].value, str)):
+            return route_key(deco.func.attr.upper(), deco.args[0].value)
+    return None
+
+
+def _strip_main(code: str) -> Tuple[str, str]:
+    idx = code.find('\nif __name__ == "__main__"')
+    if idx < 0:
+        idx = code.find("\nif __name__ == '__main__'")
+    return (code, "") if idx < 0 else (code[:idx].rstrip("\n") + "\n", code[idx:])
+
+
+def swap_endpoints(code: str, contract: Optional[Dict[str, Any]], routes: Set[Tuple[str, str]]) -> Optional[str]:
+    """
+    4 Dec: the model's file with the given routes (route_key) replaced by the Master's implementation; the
+    rest of the model's work stays. The Master helpers are added once. None when it cannot be done safely
+    (the file does not parse, nothing to swap, or the result does not parse).
+    """
+    contract = contract or {}
+    text = code.replace("\r\n", "\n")
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return None
+    masters = master_functions(contract)
+    wanted = {r for r in routes if r in masters}
+    if not wanted:
+        return None
+    body, main = _strip_main(text)
+    lines = body.split("\n")
+    defined = {n.name for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef, ast.AsyncFunctionDef))}
+    replaced: Set[Tuple[str, str]] = set()
+    spans = []
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        key = _route_of(node)
+        if key in wanted and key not in replaced and node.end_lineno <= len(lines):
+            start = min([d.lineno for d in node.decorator_list] + [node.lineno]) - 1
+            spans.append((start, node.end_lineno, key))
+            replaced.add(key)
+    for start, end, key in sorted(spans, reverse=True):
+        master = masters[key]
+        source = master["func"].rstrip("\n").split("\n")
+        if master["model_name"] and master["model_name"] not in defined:
+            source = master["model_src"].split("\n") + ["", ""] + source
+        lines[start:end] = source
+    appended = []
+    for key in sorted(wanted - replaced):
+        master = masters[key]
+        if master["model_name"] and master["model_name"] not in defined:
+            appended.append(master["model_src"])
+        appended.append(master["func"].rstrip("\n"))
+    body = "\n".join(lines)
+    if appended:
+        body = body.rstrip("\n") + "\n\n\n" + "\n\n\n".join(appended) + "\n"
+    if HELPERS_MARK not in body:
+        # Before the endpoints when the skeleton's marker is there, otherwise at the end (the helpers are only
+        # called while a request runs, so their place in the module does not matter)
+        helpers = _helpers(build_app_model(contract))
+        mark = body.find(ENDPOINTS_MARK)
+        if mark < 0:
+            body = body.rstrip("\n") + "\n\n\n" + helpers
+        else:
+            body = body[:mark] + helpers + "\n\n" + body[mark:]
+    result = body.rstrip("\n") + "\n" + main if main else body
+    try:
+        ast.parse(result)
+    except SyntaxError:
+        return None
+    return result

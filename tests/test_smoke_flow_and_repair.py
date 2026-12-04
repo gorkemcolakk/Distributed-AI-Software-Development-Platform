@@ -196,7 +196,8 @@ def run_with(agent, env):
         "shared_contract": CONTRACT,
         "tasks": [{"task_id": "task-be-1", "title": "Backend", "category": "BACKEND", "description": "Events API",
                    "dependencies": [], "required_specialty": "backend"}]}
-    with patch.dict(os.environ, env):
+    # MASTER_SAFETY_NET off unless a test turns it on: these tests are about the agent's repair round
+    with patch.dict(os.environ, dict({"MASTER_SAFETY_NET": "false", "MASTER_PAGE_BROWSER_CHECK": "false"}, **env)):
         report = orch.process_requirement("events", "Events")
     return report, tmp
 

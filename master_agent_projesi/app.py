@@ -1068,6 +1068,13 @@ def run_engine(requirement, live, title=None):
     title = title or " ".join(requirement.split())[:60] or "Generated Software System"
     # S4-07: görevleri Master modeli (qwen2.5:7b) böler; MASTER_ANALYZER_USE_OLLAMA=false ise sabit şablon
     use_llm = os.getenv("MASTER_ANALYZER_USE_OLLAMA", "true").strip().lower() not in ("0", "false", "no", "off")
+    if use_llm:  # 26 Nov: Ollama was closed and nobody noticed until the plan came from the template
+        installed = ollama_models()
+        if installed is None:
+            live.write(f"⚠️ Master'ın Ollama'sı ({OLLAMA_HOST}) kapalı: plan modelden değil yedek plandan gelecek. "
+                       "Gerçek plan için önce `ollama serve` ile açın.")
+        elif not model_available(OLLAMA_MODEL, installed):
+            live.write(f"⚠️ {OLLAMA_MODEL} Ollama'da yüklü değil (`ollama pull {OLLAMA_MODEL}`): plan yedek plandan gelecek.")
     live.write(f"🧠 Master Agent ({OLLAMA_MODEL}) gereksinimi görevlere bölüyor..." if use_llm
                else "📋 Görevler sabit şablondan alınıyor (MASTER_ANALYZER_USE_OLLAMA=false)")
     orch = MasterOrchestrator(evaluator=CapabilityEvaluator(agents),  # çalıştırma state.db'ye yazılır (S2-07)
@@ -1179,33 +1186,90 @@ def render_smoke_test(smoke):
         repair = smoke.get("repair")
         if repair:  # S5 (29 Nov): the failures went back to the backend agent once
             outcome = {"fixed": "düzeltildi ✅", "improved": "kısmen iyileşti ⚠️",
-                       "still failing": "düzelmedi ❌"}.get(repair.get("outcome"), repair.get("outcome"))
+                       "still failing": "ajan düzeltemedi ❌"}.get(repair.get("outcome"), repair.get("outcome"))
             rounds = repair.get("rounds") or []
             if rounds:
                 outcome += f" ({len(rounds)} tur; kötüleşen tur geri alındı)" if any(
                     "reverted" in str(r.get("outcome")) for r in rounds) else f" ({len(rounds)} tur)"
             st.info(f"🔁 İlk deneme başarısızdı ({repair.get('before', {}).get('reason', '')}); hatalar "
                     f"{repair.get('agent')} ajanına geri verildi ve kod yeniden istendi: {outcome}")
+        render_delivery(smoke.get("delivery"))
         flow = smoke.get("flow") or {}
         if flow.get("registered") is not None or flow.get("logged_in") is not None:
             mark = lambda v: "✅" if v else ("—" if v is None else "❌")
             st.caption(f"Kullanıcı akışı: kayıt {mark(flow.get('registered'))} · giriş {mark(flow.get('logged_in'))}"
                        f" · token {mark(flow.get('token'))}")
-        rows = [{"Uç nokta": f"{c['method']} {c['path']}", "HTTP": c["status_code"],
-                 "Sonuç": ("çalıştı" + (f" ({c['note']})" if c.get("note") else "")) if c["ok"]
+        rows = [{"Uç nokta": f"{c.get('method', '')} {c.get('path', '')}", "HTTP": c.get("status_code"),
+                 "Tür": "davranış" if c.get("kind") == "behavior" else "uç nokta",
+                 "Sonuç": ("çalıştı" + (f" ({c['note']})" if c.get("note") else "")) if c.get("ok")
                  else (c.get("error") or "sunucu hatası")}
                 for c in smoke.get("checks") or []]
         if rows:
             st.dataframe(rows, use_container_width=True, hide_index=True)
         if smoke.get("backend_file"):
             st.caption(f"Denenen dosya: {smoke['backend_file']} (çalışma alanının geçici kopyasında)")
-        page = smoke.get("page") or {}
-        if page.get("source") == "master":  # 3 Dec: the agent's page was not usable
-            st.warning("🖥️ Ajanın sayfası kullanılamıyordu (" + "; ".join(page.get("problems") or []) + "). "
-                       f"Master'ın çalışan sayfası {page.get('served')} olarak yazıldı; ajanın sayfası "
-                       f"{page.get('agent_page')} olarak klasörde duruyor.")
-        elif page.get("source") == "agent" and not page.get("problems"):
-            st.caption(f"🖥️ Sayfa kontrolü: {page.get('served')} kullanılabilir (kayıt, giriş, token, listeler, işlemler).")
+
+
+def render_delivery(delivery):
+    """4 Dec: whose backend the delivered app runs on: the agent's, its repaired file, the agent's file with
+    the Master's endpoints in place of the failing ones (hybrid) or the Master's complete implementation."""
+    if not delivery:
+        return
+    source = delivery.get("source")
+    copy_note = f" Ajanın orijinal dosyası {delivery['agent_copy']} olarak klasörde." if delivery.get("agent_copy") else ""
+    if source == "agent":
+        st.caption(f"⚙️ Teslim edilen backend: ajanın dosyası ({delivery.get('file') or '—'}), değiştirilmeden.")
+    elif source == "agent_repaired":
+        st.success(f"⚙️ Teslim edilen backend: ajanın onarım turunda düzelttiği dosya ({delivery.get('file')}).")
+    elif source == "hybrid":
+        replaced = ", ".join(delivery.get("replaced") or [])
+        st.info(f"🛟 Teslim edilen backend: ajanın dosyası; çalışmayan uçlar ({replaced}) Master'ın koduyla "
+                f"değiştirildi. Önce: {delivery.get('before') or '—'} → sonra: {delivery.get('after') or '—'}.{copy_note}")
+    elif source == "master":
+        why = delivery.get("reason") or (f"ajanın dosyası duman testini geçemedi ({delivery['before']})"
+                                         if delivery.get("before") else "ajanın dosyası çalışmadı")
+        st.warning(f"🛟 Teslim edilen backend: Master'ın tam uygulaması ({delivery.get('file')}), çünkü {why}.{copy_note}")
+
+
+def render_page_check(page):
+    """S5 (3-4 Dec): which page GET / serves (the agent's or the Master's) and what a real browser saw on it."""
+    if not page:
+        return
+    browser = page.get("browser") or {}
+    icon = {"PASSED": "✅", "FAILED": "❌"}.get(browser.get("status"), "🖥️")
+    who = {"master": "Master'ın sayfası", "agent": "ajanın sayfası"}.get(page.get("source"), "sayfa yok")
+    with st.expander(f"{icon} Sayfa kontrolü · {who} · {page.get('served') or '—'}"):
+        problems = page.get("problems") or []
+        if page.get("source") == "master" and page.get("tool") and not problems:
+            st.info(f"🎮 {page.get('reason')} sunuluyor (oyun / araç sayfada çalışır, sonuçlar kaydedilir). "
+                    f"Ajanın sayfası {page.get('agent_page') or '—'} olarak klasörde duruyor.")
+        elif page.get("source") == "master":
+            st.warning("Ajanın sayfası kullanılamıyordu (" + "; ".join(problems) + "). Master'ın çalışan sayfası "
+                       f"{page.get('served')} olarak yazıldı; ajanın sayfası {page.get('agent_page') or '—'} "
+                       "olarak klasörde duruyor.")
+        elif page.get("source") == "agent":
+            st.caption(f"Ajanın sayfası ({page.get('served')}) kullanılıyor"
+                       + (" (kayıt, giriş, token, listeler, işlemler yerinde)." if page.get("kind") != "tool"
+                          else " (oyun / araç)."))
+        else:
+            st.caption("Bu çalıştırmada sayfa yok ya da backend sayfayı sunmuyor.")
+        for note in page.get("notes") or []:
+            st.caption(f"• Not: {note}")
+        agent_browser = page.get("agent_browser") or {}
+        if agent_browser:
+            st.caption(f"Ajanın sayfası tarayıcıda: {agent_browser.get('status')} · {agent_browser.get('reason')}")
+        if browser:
+            counts = ""
+            if browser.get("buttons") is not None:
+                counts = (f" · açılışta {browser.get('buttons')} buton, {browser.get('inputs')} alan; "
+                          f"{browser.get('clicked')} tıklama sonrası {browser.get('buttons_after')} buton")
+            seconds = f" · {browser['seconds']} sn" if browser.get("seconds") is not None else ""
+            st.caption(f"Tarayıcı denemesi ({browser.get('browser') or 'headless'}): {browser.get('status')} · "
+                       f"{browser.get('reason')}{counts}{seconds}")
+            for problem in browser.get("problems") or []:
+                st.error(problem)
+            for note in browser.get("notes") or []:
+                st.caption(f"• {note}")
 
 
 def render_generated_tests(result):
@@ -1647,6 +1711,9 @@ if state.report:
         if state.mode == "engine":
             rp.render_review_panel(st, report, state.history)
             render_smoke_test(report.get("smoke_test"))
+            if not report.get("smoke_test"):
+                render_delivery(report.get("delivery"))  # the Master's backend was written without a smoke test
+            render_page_check(report.get("page_check"))
         render_generated_tests(report.get("generated_tests"))
         if state.mode != "engine" and not report.get("generated_tests"):
             st.info("Kod inceleme ve test sonuçları yalnızca canlı motor çalıştırmalarında üretilir.")
