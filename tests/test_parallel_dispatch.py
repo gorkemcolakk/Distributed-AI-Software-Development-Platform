@@ -69,8 +69,9 @@ class Worker(BaseAgent):
             return TaskResult(task_id=task_id, agent_id=self.agent_id, status="FAILED", output_artifacts={},
                               logs=[], execution_time_seconds=self.delay, error_message="local crash")
         self.status = AgentStatus.IDLE
+        prefix = "test_" if task.get("category") == "TESTING" else ""  # the Master's test-file guard checks the name
         return TaskResult(task_id=task_id, agent_id=self.agent_id, status="SUCCESS",
-                          output_artifacts={"files": [{"filename": f"{task_id}.py", "content": "x = 1\n"}]},
+                          output_artifacts={"files": [{"filename": f"{prefix}{task_id}.py", "content": "x = 1\n"}]},
                           logs=[], execution_time_seconds=self.delay)
 
 

@@ -119,13 +119,25 @@ class TestModelPlan(unittest.TestCase):
         self.assertIn("shared contract", self.tasks["task-fe-1"]["description"])
 
     def test_contract_is_normalised(self):
-        contract = self.result["shared_contract"]
+        contract = RequirementsAnalyzer.normalize_contract(PLAN["contract"])
         self.assertEqual([e["table"] for e in contract["entities"]], ["members", "books"])
         self.assertEqual(contract["entities"][0]["fields"][1], {"name": "full_name", "type": "text"})
         self.assertEqual([f["name"] for f in contract["entities"][1]["fields"]], ["id", "title", "author"])
         self.assertEqual([(e["method"], e["path"]) for e in contract["endpoints"]],
                          [("GET", "/books/search"),
                           ("POST", "/register"), ("POST", "/login")])  # POST /members is signing up: folded into /register
+
+    def test_plan_contract_is_completed_by_the_master(self):
+        # 4 Dec: the plan's books could be searched but never added; the Master adds what every main table needs
+        contract = self.result["shared_contract"]
+        self.assertEqual(contract["kind"], "data")
+        books = next(e for e in contract["entities"] if e["table"] == "books")
+        self.assertEqual(books["visibility"], "shared")
+        self.assertIn("user_id", [f["name"] for f in books["fields"]])
+        routes = [(e["method"], e["path"]) for e in contract["endpoints"]]
+        self.assertEqual(routes[0], ("GET", "/books/search"))
+        self.assertIn(("POST", "/books"), routes)
+        self.assertEqual(routes[-2:], [("POST", "/register"), ("POST", "/login")])
 
 
 class TestOneTaskPerRole(unittest.TestCase):
@@ -178,10 +190,16 @@ class TestOneTaskPerRole(unittest.TestCase):
 class TestUnusableAnswersFallBackToTemplate(unittest.TestCase):
 
     def _reason(self, answer):
-        result = RequirementsAnalyzer(use_llm=True, llm_client=client(answer)).decompose("x", "X")
+        fake = client(answer)
+        result = RequirementsAnalyzer(use_llm=True, llm_client=fake).decompose("x", "X")
         self.assertEqual(result["decomposition_mode"], "template")
-        self.assertEqual(len(result["tasks"]), 6)
+        # 4 Dec: the fallback is a plan that runs (one task per role + a contract), not the old 6-task chain
+        self.assertEqual([t["category"] for t in result["tasks"]],
+                         ["DATABASE", "BACKEND", "FRONTEND", "TESTING", "INTEGRATION"])
+        self.assertTrue(result["shared_contract"]["endpoints"])
         self.assertIn(result["fallback_reason"], result["decomposition_label"])
+        self.assertEqual(len(fake.calls), 2)  # one more try with a note before giving up
+        self.assertIn("could not be used", fake.calls[1])
         return result["fallback_reason"]
 
     def test_empty_and_invalid_json(self):

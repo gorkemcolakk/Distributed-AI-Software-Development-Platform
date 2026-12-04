@@ -6,6 +6,9 @@ python-dotenv>=1.0.0
 pydantic>=2.0.0
 requests>=2.31.0
 fastapi
+# FastAPI's built-in telemetry crashes on every request with opentelemetry-api 1.46.0 (4 Dec 2026:
+# "get_logger() takes 1 positional argument"). Stay below 1.46 until FastAPI supports it.
+opentelemetry-api<1.46
 httpx
 uvicorn
 pytest

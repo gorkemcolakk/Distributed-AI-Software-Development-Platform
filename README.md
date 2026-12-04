@@ -177,6 +177,21 @@ winget install --id UB-Mannheim.TesseractOCR -i   # tick "Additional language da
 ```
 Tesseract is found in its default folder, on `PATH` or through `TESSERACT_CMD`; without it the UI says which pages could not be read. `MASTER_ANALYZER_MAX_CHARS` (default 16000) limits how much of a long document the planner reads. Sample briefs to try it with are in `docs/ornek_belgeler/` (a Word file and a scanned PDF of the same library brief).
 
+**What the Master checks before it hands over an app.** Every run ends with a folder you can start (`python backend.py`, then `http://127.0.0.1:8000`; see `NASIL_CALISTIRILIR.md` in the folder):
+- **Contract completion** (`src/master/contract_completion.py`, `app_model.py`): the planner's contract is completed deterministically. Record apps always get sign-up / login; personal records (tasks, notes, expenses) are private to their owner unless the requirement mentions a team; a "done" flag becomes a *Tamamla* action. Games, calculators and other tools become `kind: "tool"` with a results table. If the planner is unavailable, a fallback contract is built from the requirement's words.
+- **Backend:** the agent's file is smoke-tested in a temporary copy: a real client registers, logs in, adds and lists records, and checks that a second user cannot see private rows. Failures go back to the Backend agent (`MASTER_SMOKE_REPAIR_ROUNDS` rounds). If it still fails, the Master's safety net swaps in its own implementation of the failing endpoints, or of the whole file (`MASTER_SAFETY_NET`). The agent's original stays under `ajan_ciktilari/`.
+- **Page:** the agent's page is read (sign-up body, Bearer token, every list and action). For a known game or tool (XOX, calculator, converter, timer, snake, quiz and others, see `src/master/tool_pages.py`) the Master serves its own tested page, which saves results through the contract. The page is then opened in headless Edge / Chrome against the final backend and every button is pressed (`src/master/browser_check.py`). A page that throws is replaced by the Master's page. The agent's page always stays in the folder.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `MASTER_SMOKE_TEST` | `false` | Runs the generated app (smoke test, generated tests, browser check). It executes model-written code, so it is opt-in. |
+| `MASTER_SMOKE_REPAIR` / `MASTER_SMOKE_REPAIR_ROUNDS` | `true` / `1` | Sends smoke failures back to the Backend agent for 1-3 rounds and keeps the best version. |
+| `MASTER_SAFETY_NET` | `true` | Uses the Master's implementation for endpoints that still fail. |
+| `MASTER_PAGE_BROWSER_CHECK` | `true` | Opens the page in a headless browser (needs `MASTER_SMOKE_TEST=true`). Without Edge / Chrome it is skipped. |
+| `MASTER_BROWSER_PATH` | *(auto)* | Path to `msedge.exe` / `chrome.exe` when it is not in the usual place. |
+| `MASTER_TOOL_TEMPLATE` | `true` | Serves the Master's tested page for known games and tools. Set it to `false` to keep a usable agent page. |
+| `MASTER_ANALYZER_TIMEOUT` | `300` | Seconds the planner model (qwen2.5:7b) may take. Requests with a document get at least 420. |
+
 ### 4. Run Distributed Worker HTTP Nodes (Multi-Machine / Tailscale)
 Each team member can start their specialized worker node on a dedicated port with Bearer Token protection:
 

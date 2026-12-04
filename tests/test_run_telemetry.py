@@ -73,7 +73,8 @@ class TestRunTelemetry(unittest.TestCase):
         tel = report["telemetry"]
         self.assertGreaterEqual(tel["planning_ms"], 90)
         self.assertGreaterEqual(tel["execution_ms"], 40)
-        self.assertGreaterEqual(tel["total_ms"], tel["planning_ms"] + tel["execution_ms"])
+        # each value is rounded to whole ms on its own, so the sum may be 1-2 ms above the rounded total
+        self.assertGreaterEqual(tel["total_ms"] + 2, tel["planning_ms"] + tel["execution_ms"])
         self.assertEqual(set(tel["tasks"]), {"t-be"})
         t = tel["tasks"]["t-be"]
         start = datetime.fromisoformat(t["started_at"])

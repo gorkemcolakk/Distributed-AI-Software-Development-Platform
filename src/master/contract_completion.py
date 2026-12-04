@@ -1,0 +1,617 @@
+"""
+S5 (Eren Görkem Çolak, 4 Dec): the Master completes the planner's contract before any agent sees it.
+
+The planner (qwen2.5:7b) writes a good contract most of the time, but every distributed test so far showed a
+gap the agents could not repair later: the event app had no "attend" table (2 Dec), the book club lost its
+reviews (30 Nov), a library had borrowing but no return, a to-do app had no way to mark a task done. Each gap
+became a missing button in the delivered app. And when the planner failed (Ollama off, cut JSON) there was no
+contract at all, so nothing could run.
+
+This module is deterministic (no model call) and runs on every plan:
+
+- kind: "data" (an app that stores records, the usual case) or "tool" (a game, calculator, converter, timer
+  that runs in the page and stores at most its results). The planner says it; the requirement's words can
+  correct an obvious miss ("hesap makinesi", "oyun" with no records to keep).
+- data apps always have sign up / log in, a list and an add endpoint for every main table, a "my list" for
+  every private link table, and the actions the requirement names: borrow / return (iade), join / cancel
+  (iptal), complete (tamamla), rate / comment (puan, yorum), search (ara), delete (sil), edit (düzenle).
+  Tables the endpoints need (loans for "borrow") are declared, so the Database agent creates them too.
+- tool apps get one results table (scores of a game, history of a calculator) and no sign-in unless the
+  requirement asks for users.
+- fallback_contract(): a working plan when the planner gave nothing usable.
+
+Everything is capped (entities, endpoints) so the small worker models still fit their context windows.
+"""
+
+from __future__ import annotations
+
+import copy
+import re
+from typing import Any, Dict, List, Optional, Tuple
+
+from src.master.app_model import (AUTH_TABLES, PRIVATE_TABLES, PUBLIC_LINK_TABLES, STATE_FIELD, STATE_FIELD_NAMES,
+                                  build_app_model, ident, is_account_entity, route_key, singular, table_label)
+
+MAX_ENTITIES = 6          # 5 from the planner + one the requirement's words need (loans, reviews...)
+MAX_ENDPOINTS = 12        # besides POST /register and POST /login
+AUTH_PATHS = ("/register", "/login")
+
+_FOLD = str.maketrans({"ı": "i", "İ": "i", "I": "i", "ş": "s", "Ş": "s", "ğ": "g", "Ğ": "g", "ü": "u", "Ü": "u",
+                       "ö": "o", "Ö": "o", "ç": "c", "Ç": "c", "â": "a", "Â": "a", "î": "i", "û": "u"})
+
+
+def fold(text: Any) -> str:
+    """Lower case without Turkish letters, so 'İade', 'iade' and 'IADE' all read 'iade'."""
+    return str(text or "").translate(_FOLD).lower()
+
+
+def _words(*patterns: str) -> "re.Pattern[str]":
+    return re.compile(r"\b(?:" + "|".join(patterns) + r")\b")
+
+
+# Matched on fold()ed text. Turkish verbs take suffixes: 'iade edebilmeli', 'silinsin', 'katılabilmeli'.
+TOOL_WORDS = _words(r"oyun\w*", r"game\w*", r"hesap makinesi\w*", r"calculator\w*", r"hesaplayici\w*",
+                    r"hesaplama arac\w*", r"donusturucu\w*", r"cevirici\w*", r"converter\w*", r"kronometre\w*",
+                    r"stopwatch\w*", r"zamanlayici\w*", r"timer\w*", r"pomodoro\w*", r"geri sayim\w*",
+                    r"bulmaca\w*", r"puzzle\w*", r"xox", r"tic.?tac.?toe", r"sudoku\w*", r"zar at\w*", r"dice",
+                    r"quiz\w*", r"bilgi yarismasi\w*", r"yilan\w*", r"snake", r"hafiza oyun\w*",
+                    r"vucut kitle\w*", r"bmi", r"sifre olusturucu\w*", r"password generator", r"metronom\w*",
+                    r"cizim\w*", r"drawing", r"piyano\w*", r"tas kagit makas", r"adam asmaca", r"hangman",
+                    r"yazi tura\w*", r"para atma\w*", r"para at", r"coin ?flip\w*", r"flip a coin", r"zar", r"zarlar\w*",
+                    r"sayi tahmin\w*", r"tahmin oyun\w*", r"vki", r"eslestirme oyun\w*", r"trivia")
+GAME_WORDS = _words(r"oyun\w*", r"game\w*", r"bulmaca\w*", r"puzzle\w*", r"xox", r"tic.?tac.?toe", r"sudoku\w*",
+                    r"quiz\w*", r"bilgi yarismasi\w*", r"yilan\w*", r"snake", r"tahmin\w*", r"zar at\w*",
+                    r"tas kagit makas", r"adam asmaca", r"hangman")
+TWO_PLAYER_WORDS = _words(r"xox", r"tic.?tac.?toe", r"iki kisilik", r"iki oyunculu", r"two.?player\w*",
+                          r"2 kisilik", r"2 oyunculu")
+# Things that are played or used, never records to manage: these make a tool even next to record words
+PLAY_WORDS = _words(r"oyna(?!t)\w*", r"play(?!list)\w*", r"xox", r"tic.?tac.?toe", r"sudoku\w*", r"yilan oyun\w*", r"snake game",
+                    r"adam asmaca", r"hangman", r"tas kagit makas", r"hafiza oyun\w*", r"memory game",
+                    r"bulmaca\w*", r"puzzle\w*", r"hesap makinesi\w*", r"calculator\w*", r"kronometre\w*",
+                    r"pomodoro\w*", r"birim donusturucu\w*", r"unit converter", r"yazi tura\w*", r"para atma\w*", r"para at",
+                    r"coin ?flip\w*", r"flip a coin", r"zar at\w*", r"dice roll\w*", r"sayi tahmin\w*")
+RECORD_WORDS = _words(r"kayit\w*", r"ekle\w*", r"listele\w*", r"yonetim\w*", r"yonet\w*", r"takip\w*",
+                      r"sistem\w*", r"stok\w*", r"siparis\w*", r"randevu\w*", r"rezervasyon\w*", r"odunc\w*",
+                      r"kullanici\w*", r"musteri\w*", r"urun\w*", r"envanter\w*", r"kitap\w*", r"ogrenci\w*",
+                      r"personel\w*", r"hasta\w*", r"etkinlik\w*", r"tarif\w*", r"crud", r"database",
+                      r"veritaban\w*", r"inventory", r"booking\w*", r"library")
+USER_WORDS = _words(r"giris yap\w*", r"oturum ac\w*", r"kayit ol\w*", r"uye ol\w*", r"uyelik\w*", r"kullanici\w*",
+                    r"login", r"log in", r"sign ?up", r"sign ?in", r"register\w*", r"hesap ac\w*",
+                    r"hesab\w* olustur\w*", r"profil\w*")
+BORROW_WORDS = _words(r"odunc\w*", r"borrow\w*", r"lend\w*", r"loan\w*")
+RENT_WORDS = _words(r"kirala\w*", r"kiralik\w*", r"rent\w*")
+RETURN_WORDS = _words(r"iade\w*", r"geri ver\w*", r"geri getir\w*", r"teslim et\w*", r"return\w*",
+                      r"give back")
+JOIN_WORDS = _words(r"katil\w*", r"join\w*", r"attend\w*", r"enrol\w*", r"abone ol\w*")
+CANCEL_WORDS = _words(r"iptal\w*", r"vazgec\w*", r"cancel\w*")
+COMPLETE_WORDS = _words(r"tamamla\w*", r"bitir\w*", r"bitti\w*", r"yapildi\w*", r"complete\w*", r"done",
+                        r"mark\w* as")
+REVIEW_WORDS = _words(r"yorum\w*", r"degerlendir\w*", r"review\w*", r"comment\w*", r"puan ver\w*",
+                      r"puanla\w*", r"oyla\w*", r"yildiz\w*", r"rate", r"rating\w*")
+SEARCH_WORDS = _words(r"arama\w*", r"ara", r"arayabil\w*", r"aranabil\w*", r"aransin", r"aranir",
+                      r"search\w*", r"filtre\w*", r"bulabil\w*", r"sorgula\w*")
+DELETE_WORDS = _words(r"sil", r"silebil\w*", r"silme\w*", r"silin\w*", r"silsin", r"kaldir\w*", r"delete\w*",
+                      r"remove\w*")
+EDIT_WORDS = _words(r"duzenle\w*", r"guncelle\w*", r"degistir\w*", r"edit\w*", r"update\w*")
+# A team / family / class shares its list; without these words a to-do list or a notebook is each user's own
+TEAM_WORDS = _words(r"ekip\w*", r"takim\w*", r"team\w*", r"grup\w*", r"group\w*", r"paylas\w*", r"share\w*",
+                    r"ortak\w*", r"herkes\w*", r"aile\w*", r"family", r"assign\w*", r"atan\w*", r"atay\w*",
+                    r"ata", r"atama\w*", r"collaborat\w*", r"isbirli\w*", r"sinif\w*")
+
+# Link tables named after the verb that makes them (loans -> POST /books/{id}/borrow). Verbs that are also
+# sign-in words (register) are left out: POST /events/{id}/register would read as an auth endpoint.
+LINK_VERBS = {"loans": "borrow", "borrowings": "borrow", "rentals": "rent", "attendances": "attend",
+              "participations": "join", "enrollments": "enroll", "bookings": "book", "reservations": "reserve",
+              "orders": "order", "likes": "like", "favorites": "favorite", "follows": "follow", "votes": "vote",
+              "applications": "apply", "subscriptions": "subscribe", "adoptions": "adopt"}
+BOOKING_TABLES = ("appointments", "reservations", "bookings", "orders", "tickets", "registrations", "enrollments",
+                  "attendances", "participations", "applications", "memberships", "subscriptions", "rentals")
+TASK_TABLES = ("tasks", "todos", "todo_items", "goals", "habits", "chores", "assignments", "items")
+# Records one person keeps for themselves; the planner copies the prompt's "shared" example onto them
+PERSONAL_TABLES = ("tasks", "todos", "todo_items", "chores", "notes", "expenses", "incomes", "transactions",
+                   "budgets", "habits", "habit_logs", "diaries", "diary_entries", "journals", "journal_entries",
+                   "reminders", "goals", "workouts", "meals")
+# A yes/no "done" column: the page would show a text box to type "true" into
+DONE_FIELDS = ("completed", "is_completed", "done", "is_done", "finished", "is_finished", "tamamlandi")
+SQL_TO_CONTRACT = {"INTEGER": "integer", "REAL": "real", "TEXT": "text"}
+
+
+def decide_kind(model_kind: Any, text: str) -> str:
+    """'tool' for a game / calculator / converter that runs in the page, 'data' for an app that keeps records.
+    The planner decides; the requirement's words only overrule an obvious miss."""
+    said = fold(model_kind).strip()
+    tool_hit, record_hit = bool(TOOL_WORDS.search(text)), bool(RECORD_WORDS.search(text))
+    if PLAY_WORDS.search(text):
+        return "tool"
+    if said in ("tool", "game", "calculator", "utility", "arac", "oyun"):
+        return "data" if record_hit and not tool_hit else "tool"
+    if said in ("data", "crud", "records", "app", "application", "veri"):
+        return "tool" if tool_hit and not record_hit else "data"
+    return "tool" if tool_hit and not record_hit else "data"
+
+
+# ------------------------------------------------------------------ small contract helpers
+def _keys(contract: Dict[str, Any]) -> set:
+    return {route_key(ep.get("method"), ep.get("path")) for ep in contract.get("endpoints") or []}
+
+
+def _entity(contract: Dict[str, Any], table: str) -> Optional[Dict[str, Any]]:
+    return next((e for e in contract.get("entities") or [] if ident(e.get("table") or e.get("name")) == table), None)
+
+
+def _field_names(entity: Dict[str, Any]) -> List[str]:
+    return [ident(f.get("name") if isinstance(f, dict) else f) for f in entity.get("fields") or []]
+
+
+def _add_field(entity: Dict[str, Any], name: str, kind: str = "text"):
+    if name not in _field_names(entity):
+        entity.setdefault("fields", []).append({"name": name, "type": kind})
+
+
+def _create_fields(info: Dict[str, Any]) -> List[str]:
+    """What the user types to add a record: the table's own fields (not id, owner, state or timestamps)."""
+    skip = {"id", "user_id", info.get("state_field")} | set(STATE_FIELD_NAMES)
+    return [f for f in info["fields"] if f not in skip and not f.endswith(("_at", "_id"))][:8]
+
+
+def _endpoint(method: str, path: str, description: str, request: Optional[List[str]] = None,
+              response: Optional[str] = None) -> Dict[str, Any]:
+    ep = {"method": method, "path": path, "description": description}
+    if request:
+        ep["request"] = list(request)
+    if response:
+        ep["response"] = response
+    return ep
+
+
+def _ensure_auth(contract: Dict[str, Any]):
+    keys = _keys(contract)
+    for path, desc, response in (("/register", "sign up", "User"), ("/login", "log in", "token")):
+        if ("POST", path) not in keys:
+            contract["endpoints"].append(_endpoint("POST", path, desc, ["username", "password"], response))
+
+
+def _drop_auth(contract: Dict[str, Any]):
+    contract["endpoints"] = [ep for ep in contract["endpoints"]
+                             if str(ep.get("path") or "").rstrip("/") not in AUTH_PATHS]
+    contract["entities"] = [e for e in contract["entities"]
+                            if not is_account_entity(e.get("table") or e.get("name"), _field_names(e))]
+
+
+def _non_auth(contract: Dict[str, Any]) -> List[Dict[str, Any]]:
+    return [ep for ep in contract["endpoints"] if str(ep.get("path") or "").rstrip("/") not in AUTH_PATHS]
+
+
+def _cap(contract: Dict[str, Any], additions: List[Tuple[int, Dict[str, Any]]]):
+    """The planner's endpoints first, then the Master's additions by priority, up to MAX_ENDPOINTS."""
+    keys = _keys(contract)
+    room = MAX_ENDPOINTS - len(_non_auth(contract))
+    for _, ep in sorted(additions, key=lambda item: item[0]):
+        key = route_key(ep["method"], ep["path"])
+        if room <= 0 or key in keys:
+            continue
+        contract["endpoints"].insert(len(_non_auth(contract)), ep)
+        keys.add(key)
+        room -= 1
+
+
+def _roles(model, table: str, roles: Tuple[str, ...], attr: str = "table") -> bool:
+    return any(ep.get("role") in roles and ep.get(attr) == table for ep in model.endpoints)
+
+
+# ------------------------------------------------------------------ data apps
+def _add_link_entity(contract: Dict[str, Any], table: str, name: str, target: str, extra: List[Tuple[str, str]]):
+    if _entity(contract, table) is not None or len(contract["entities"]) >= MAX_ENTITIES:
+        return False
+    fields = [{"name": f"{singular(target)}_id", "type": "integer"}, {"name": "user_id", "type": "integer"}]
+    fields += [{"name": n, "type": k} for n, k in extra]
+    contract["entities"].append({"name": name, "table": table, "fields": fields})
+    return True
+
+
+def _main_shared_table(model) -> Optional[str]:
+    bases = [t for t, i in model.tables.items() if not i["is_link"]]
+    shared = [t for t in bases if model.tables[t]["visibility"] == "shared"]
+    return (shared or bases or [None])[0]
+
+
+def _requirement_links(contract: Dict[str, Any], text: str) -> List[Tuple[int, Dict[str, Any]]]:
+    """Link tables the requirement's verbs need and the planner left out (borrowing, joining, reviews)."""
+    model = build_app_model(contract)
+    target = _main_shared_table(model)
+    if target is None or model.tables[target]["visibility"] != "shared":
+        return []
+    additions = []
+    linked = model.links_to(target)
+    exclusive = [t for t in linked if model.tables[t]["exclusive"]]
+    membership = [t for t in linked if model.tables[t]["membership"]]
+    path = f"/{target}/{{id}}"
+    if (BORROW_WORDS.search(text) or RENT_WORDS.search(text)) and not exclusive:
+        rent = bool(RENT_WORDS.search(text)) and not BORROW_WORDS.search(text)
+        table, verb = ("rentals", "rent") if rent else ("loans", "borrow")
+        if _add_link_entity(contract, table, table.title(), target,
+                            [(STATE_FIELD, "text"), ("due_date", "text"), ("return_date", "text")]):
+            additions += [(2, _endpoint("POST", f"{path}/{verb}", f"{verb} a {singular(target)}", None,
+                                        singular(table).title())),
+                          (2, _endpoint("GET", f"/{table}", f"the logged-in user's {table}", None,
+                                        f"list of {singular(table).title()}"))]
+    if JOIN_WORDS.search(text) and not membership and not exclusive and not BORROW_WORDS.search(text):
+        if _add_link_entity(contract, "participations", "Participation", target, [(STATE_FIELD, "text")]):
+            additions += [(2, _endpoint("POST", f"{path}/join", f"join a {singular(target)}", None, "Participation")),
+                          (2, _endpoint("GET", "/participations", "what the logged-in user joined", None,
+                                        "list of Participation"))]
+    has_review = any(t in PUBLIC_LINK_TABLES for t in model.tables) or any(
+        f in ("rating", "comment", "review", "stars", "puan", "yorum") for i in model.tables.values() for f in i["fields"])
+    if REVIEW_WORDS.search(text) and not has_review:
+        if _add_link_entity(contract, "reviews", "Review", target, [("rating", "integer"), ("comment", "text")]):
+            additions += [(3, _endpoint("POST", f"{path}/reviews", f"rate and comment a {singular(target)}",
+                                        ["rating", "comment"], "Review")),
+                          (3, _endpoint("GET", f"{path}/reviews", f"reviews of a {singular(target)}", None,
+                                        "list of Review"))]
+    return additions
+
+
+def _core_endpoints(model) -> List[Tuple[int, Dict[str, Any]]]:
+    """Every main table can be listed and added to; every link can be made and the user sees their own."""
+    additions = []
+    for table, info in model.tables.items():
+        title = singular(table).title()
+        if not info["is_link"]:
+            if not _roles(model, table, ("create",)):
+                additions.append((1, _endpoint("POST", f"/{table}", f"add a {singular(table)}",
+                                               _create_fields(info), title)))
+            if not _roles(model, table, ("list", "search", "mine")):
+                additions.append((1, _endpoint("GET", f"/{table}", f"list {table}", None, f"list of {title}")))
+            continue
+        target = next(iter(info["links"].values()))
+        made = _roles(model, table, ("link",), "link") or _roles(model, table, ("create",))
+        if not made:
+            verb = LINK_VERBS.get(table)
+            extra = [f for f in _create_fields(info)]
+            if verb:
+                additions.append((2, _endpoint("POST", f"/{target}/{{id}}/{verb}", f"{verb} a {singular(target)}",
+                                               extra, title)))
+            else:
+                additions.append((2, _endpoint("POST", f"/{target}/{{id}}/{table}",
+                                               f"add a {singular(table)} to a {singular(target)}", extra, title)))
+        listed = _roles(model, table, ("list", "search", "mine", "by_user")) or _roles(model, table, ("nested",), "link")
+        if not listed:
+            if info["visibility"] == "private":
+                additions.append((2, _endpoint("GET", f"/{table}", f"the logged-in user's {table}", None,
+                                               f"list of {title}")))
+            else:
+                additions.append((2, _endpoint("GET", f"/{target}/{{id}}/{table}", f"{table} of a {singular(target)}",
+                                               None, f"list of {title}")))
+    return additions
+
+
+def _action_endpoints(model, text: str) -> List[Tuple[int, Dict[str, Any]]]:
+    additions = []
+    closed = {ep.get("table") for ep in model.endpoints if ep.get("role") == "close"} | \
+             {ep.get("link") for ep in model.endpoints if ep.get("role") == "close_via"}
+    if RETURN_WORDS.search(text):
+        for table, info in model.tables.items():
+            if info["exclusive"] and table not in closed:
+                additions.append((4, _endpoint("POST", f"/{table}/{{id}}/return", f"return a {singular(table)}",
+                                               None, singular(table).title())))
+                closed.add(table)
+    if CANCEL_WORDS.search(text):
+        candidates = [t for t, i in model.tables.items() if i["membership"] and t not in closed]
+        candidates += [t for t in BOOKING_TABLES if t in model.tables and t not in closed and t not in candidates
+                       and not model.tables[t]["exclusive"]]
+        if candidates:
+            table = candidates[0]
+            additions.append((4, _endpoint("POST", f"/{table}/{{id}}/cancel", f"cancel a {singular(table)}", None,
+                                           singular(table).title())))
+    to_do = [t for t in ("tasks", "todos", "todo_items", "chores") if t in model.tables]
+    if COMPLETE_WORDS.search(text) or to_do:  # a to-do list without "done" is not a to-do list
+        stated = {ep.get("table") for ep in model.endpoints if ep.get("role") == "state"}
+        # a team's shared task list is completed too, so task tables count whatever their visibility
+        candidates = [t for t, i in model.tables.items() if (t in TASK_TABLES or i["visibility"] == "private")
+                      and not i["exclusive"] and not i["membership"] and t not in PUBLIC_LINK_TABLES]
+        candidates.sort(key=lambda t: (t not in TASK_TABLES, model.tables[t]["visibility"] != "private",
+                                       model.tables[t]["is_link"]))
+        if not COMPLETE_WORDS.search(text):
+            candidates = [t for t in candidates if t in to_do]
+        if candidates and candidates[0] not in stated:
+            table = candidates[0]
+            additions.append((5, _endpoint("POST", f"/{table}/{{id}}/complete", f"mark a {singular(table)} done",
+                                           None, singular(table).title())))
+    bases = [t for t, i in model.tables.items() if not i["is_link"]]
+    if DELETE_WORDS.search(text):
+        for table in bases:
+            if not _roles(model, table, ("delete",)):
+                additions.append((7, _endpoint("DELETE", f"/{table}/{{id}}", f"delete a {singular(table)}")))
+    if EDIT_WORDS.search(text):
+        for table in bases:
+            if not _roles(model, table, ("update",)):
+                additions.append((8, _endpoint("PUT", f"/{table}/{{id}}", f"edit a {singular(table)}",
+                                               _create_fields(model.tables[table]), singular(table).title())))
+    return additions
+
+
+def _searchable(contract: Dict[str, Any], model, text: str):
+    """'kitap arama' with only GET /books: the list endpoint also takes a query (?q=), no new endpoint."""
+    if not SEARCH_WORDS.search(text) or any(ep.get("role") == "search" for ep in model.endpoints):
+        return
+    target = _main_shared_table(model)
+    for ep in contract["endpoints"]:
+        if (str(ep.get("method")).upper() == "GET" and route_key("GET", ep.get("path")) == ("GET", f"/{target}")
+                and not ep.get("request")):
+            ep["request"] = ["q"]
+            ep["description"] = (ep.get("description") or f"list {target}") + " (q: search)"
+            return
+
+
+def _declare(contract: Dict[str, Any]):
+    """Every table the endpoints use is an entity with its fields, visibility and Turkish label, so all agents
+    (the Database agent's schema, the page, the tests) see the same tables."""
+    model = build_app_model(contract)
+    for table, info in model.tables.items():
+        entity = _entity(contract, table)
+        if entity is None:
+            if len(contract["entities"]) >= MAX_ENTITIES + 1:
+                continue
+            entity = {"name": singular(table).title(), "table": table, "fields": []}
+            contract["entities"].append(entity)
+            for name, kind in info["fields"].items():
+                _add_field(entity, name, SQL_TO_CONTRACT.get(kind, "text"))
+        for fk in info["links"]:
+            _add_field(entity, fk, "integer")
+        if info.get("state_field") and not set(_field_names(entity)) & set(STATE_FIELD_NAMES):
+            _add_field(entity, info["state_field"], "text")
+        if "user_id" not in _field_names(entity) and model.auth:
+            _add_field(entity, "user_id", "integer")
+        entity["visibility"] = info["visibility"]
+        entity["label"] = info["label"] if entity.get("label") is None else entity["label"]
+
+
+# 4 Dec (live planner): "kitap ekleyebilsin" came back as books {id, title} - the model copied the prompt's
+# example. A thin table of a well-known kind gets its usual fields, and its add form asks for them too.
+DOMAIN_FIELDS = {
+    "books": [("author", "text"), ("year", "integer")], "events": [("date", "text"), ("location", "text")],
+    "tasks": [("due_date", "text")], "todos": [("due_date", "text")], "notes": [("content", "text")],
+    "products": [("price", "real"), ("stock", "integer")], "recipes": [("ingredients", "text"), ("instructions", "text")],
+    "appointments": [("date", "text"), ("note", "text")], "movies": [("year", "integer"), ("genre", "text")],
+    "pets": [("species", "text"), ("age", "integer")], "courses": [("instructor", "text"), ("date", "text")],
+    "classes": [("instructor", "text"), ("date", "text")], "rooms": [("capacity", "integer"), ("price", "real")],
+    "vehicles": [("model", "text"), ("plate", "text")], "cars": [("model", "text"), ("plate", "text")],
+    "expenses": [("amount", "real"), ("date", "text")], "posts": [("content", "text")],
+    "customers": [("phone", "text"), ("email", "text")], "patients": [("phone", "text")],
+    "students": [("number", "text")], "songs": [("artist", "text")], "employees": [("position", "text")],
+    "doctors": [("specialty", "text")], "menu_items": [("price", "real")], "dishes": [("price", "real")],
+}
+TITLE_TABLES = ("books", "events", "tasks", "todos", "notes", "recipes", "movies", "posts", "courses", "classes",
+                "songs", "jobs", "projects", "goals", "items")
+
+
+def _own_fields(entity: Dict[str, Any]) -> List[str]:
+    return [f for f in _field_names(entity) if f not in ("id", "user_id") and not f.endswith("_id")
+            and f not in STATE_FIELD_NAMES]
+
+
+def _enrich_fields(contract: Dict[str, Any]):
+    model = build_app_model(contract)
+    for entity in contract["entities"]:
+        table = ident(entity.get("table") or entity.get("name"))
+        info = model.tables.get(table)
+        if info is None or info["is_link"]:
+            continue
+        own = _own_fields(entity)
+        added = []
+        if not own:
+            name = "title" if table in TITLE_TABLES else "name"
+            _add_field(entity, name, "text")
+            added.append(name)
+        if len(own) < 3:
+            for name, kind in DOMAIN_FIELDS.get(table, []):
+                if name not in _field_names(entity):
+                    _add_field(entity, name, kind)
+                    added.append(name)
+        if not added:
+            continue
+        for ep in contract["endpoints"]:
+            found = model.endpoint(ep.get("method"), ep.get("path")) or {}
+            if found.get("role") in ("create", "update") and found.get("table") == table:
+                ep["request"] = list(dict.fromkeys(list(ep.get("request") or []) + added))
+
+
+def _req_name(item: Any) -> str:
+    return ident(item if isinstance(item, str) else (item or {}).get("name") if isinstance(item, dict) else item)
+
+
+def _personal_tables(contract: Dict[str, Any], text: str):
+    """4 Dec (live planner): a to-do app came back with tasks "shared" (copied from the prompt's books example),
+    so every user would see everyone's tasks. A personal record stays private unless the requirement talks
+    about a team / family / sharing."""
+    if TEAM_WORDS.search(text):
+        return
+    for entity in contract["entities"]:
+        table = ident(entity.get("table") or entity.get("name"))
+        if table in PERSONAL_TABLES and str(entity.get("visibility") or "").lower() == "shared":
+            entity["visibility"] = "private"
+
+
+def _done_flag_to_action(contract: Dict[str, Any]):
+    """4 Dec (live planner): "tamamlandı olarak işaretle" came back as tasks {completed} + PUT /tasks/{id}
+    {completed}. On the page that is a text box to type "true" into. The flag becomes the state column
+    (durum = 'tamamlandı', shown as a badge) and POST /tasks/{id}/complete (a 'Tamamla' button)."""
+    model = build_app_model(contract)
+    for entity in contract["entities"]:
+        table = ident(entity.get("table") or entity.get("name"))
+        flags = [f for f in _field_names(entity) if f in DONE_FIELDS]
+        info = model.tables.get(table)
+        if not flags or info is None or info["is_link"]:
+            continue
+        entity["fields"] = [f for f in entity["fields"] if ident(f.get("name")) not in flags]
+        kept = []
+        for ep in contract["endpoints"]:
+            found = model.endpoint(ep.get("method"), ep.get("path")) or {}
+            if found.get("table") == table and ep.get("request"):
+                before = list(ep["request"])
+                ep["request"] = [r for r in before if _req_name(r) not in flags]
+                if found.get("role") == "update" and not ep["request"]:
+                    continue  # it only marked the row done: POST /{table}/{id}/complete does that now
+            kept.append(ep)
+        contract["endpoints"] = kept
+        if not any(e.get("role") == "state" and e.get("table") == table for e in model.endpoints):
+            contract["endpoints"].append(_endpoint("POST", f"/{table}/{{id}}/complete",
+                                                   f"mark a {singular(table)} done", None, singular(table).title()))
+
+
+def _complete_data(contract: Dict[str, Any], text: str) -> Optional[Dict[str, Any]]:
+    _ensure_auth(contract)
+    _personal_tables(contract, text)
+    _done_flag_to_action(contract)
+    _enrich_fields(contract)
+    additions = _requirement_links(contract, text)
+    model = build_app_model(contract)
+    if not model.tables:
+        return None  # nothing to store: the plan is unusable
+    _cap(contract, additions)
+    model = build_app_model(contract)
+    _cap(contract, _core_endpoints(model))
+    model = build_app_model(contract)
+    _cap(contract, _action_endpoints(model, text))
+    model = build_app_model(contract)
+    _searchable(contract, model, text)
+    _declare(contract)
+    return contract
+
+
+# ------------------------------------------------------------------ tools
+def _complete_tool(contract: Dict[str, Any], text: str) -> Dict[str, Any]:
+    if USER_WORDS.search(text):
+        _ensure_auth(contract)
+    else:
+        _drop_auth(contract)
+    # 4 Dec (live planner): the calculator came back as POST /calculate {expression} -> result. A tool's logic
+    # runs in the page; the backend only stores results, so endpoints of tables nobody declared are dropped.
+    model = build_app_model(contract)
+    declared = {t for t, i in model.tables.items() if not i["implied"]}
+    contract["endpoints"] = [ep for ep in contract["endpoints"]
+                             if str(ep.get("path") or "").rstrip("/") in AUTH_PATHS
+                             or (model.endpoint(ep.get("method"), ep.get("path")) or {}).get("table") in declared]
+    if not declared:
+        if TWO_PLAYER_WORDS.search(text):
+            table, name, fields = "games", "Game", [("player1", "text"), ("player2", "text"), ("winner", "text")]
+        elif GAME_WORDS.search(text):
+            table, name, fields = "scores", "Score", [("player_name", "text"), ("score", "integer")]
+        else:
+            table, name, fields = "results", "Result", [("input", "text"), ("result", "text")]
+        contract["entities"] = [e for e in contract["entities"]
+                                if is_account_entity(e.get("table") or e.get("name"), _field_names(e))]
+        contract["entities"].append({"name": name, "table": table,
+                                     "fields": [{"name": n, "type": k} for n, k in fields]})
+    model = build_app_model(contract)
+    first = next(iter(model.tables))
+    info = model.tables[first]
+    additions = []
+    # the XOX plan saved {player1, player2} but never the winner: the save call carries every field
+    for ep in contract["endpoints"]:
+        found = model.endpoint(ep.get("method"), ep.get("path")) or {}
+        if found.get("role") == "create" and found.get("table") == first:
+            ep["request"] = list(dict.fromkeys(list(ep.get("request") or []) + _create_fields(info)))
+    if not _roles(model, first, ("create",)):
+        additions.append((1, _endpoint("POST", f"/{first}", f"save a {singular(first)}", _create_fields(info),
+                                       singular(first).title())))
+    if not _roles(model, first, ("list", "search", "mine")):
+        additions.append((1, _endpoint("GET", f"/{first}", f"list saved {first}", None,
+                                       f"list of {singular(first).title()}")))
+    _cap(contract, additions)
+    for entity in contract["entities"]:
+        if not is_account_entity(entity.get("table") or entity.get("name"), _field_names(entity)):
+            entity.setdefault("visibility", "shared")
+    _declare(contract)
+    return contract
+
+
+# ------------------------------------------------------------------ public
+def complete_contract(contract: Optional[Dict[str, Any]], requirement: str = "",
+                      title: str = "") -> Optional[Dict[str, Any]]:
+    """The planner's (normalised) contract made complete for the requirement; None when it has nothing to
+    store and is not a tool. The input is not changed."""
+    contract = copy.deepcopy(contract) if isinstance(contract, dict) else {}
+    contract["entities"] = [e for e in contract.get("entities") or [] if isinstance(e, dict)]
+    for entity in contract["entities"]:
+        entity["fields"] = [f if isinstance(f, dict) else {"name": ident(f), "type": "text"}
+                            for f in entity.get("fields") or [] if isinstance(f, dict) or ident(f) != "field"]
+    contract["endpoints"] = [ep for ep in contract.get("endpoints") or [] if isinstance(ep, dict)]
+    text = fold(f"{title} {requirement}")
+    kind = decide_kind(contract.get("kind"), text)
+    done = _complete_tool(contract, text) if kind == "tool" else _complete_data(contract, text)
+    if done is None:
+        return None
+    done["kind"] = kind
+    return {"kind": kind, "entities": done["entities"], "endpoints": done["endpoints"]}
+
+
+# The fallback plan's main table, by the first domain word of the requirement (the planner was not available)
+DOMAIN_TABLES = (
+    (_words(r"kitap\w*", r"kutuphane\w*", r"book\w*", r"library"), "books", "Book", "shared",
+     [("title", "text"), ("author", "text"), ("year", "integer")]),
+    (_words(r"etkinlik\w*", r"event\w*", r"konser\w*", r"seminer\w*", r"toplanti\w*"), "events", "Event",
+     "shared", [("title", "text"), ("date", "text"), ("location", "text")]),
+    (_words(r"yapilacak\w*", r"gorev\w*", r"todo\w*", r"to-do", r"task\w*"), "tasks", "Task", "private",
+     [("title", "text"), ("due_date", "text")]),
+    (_words(r"randevu\w*", r"appointment\w*"), "appointments", "Appointment", "private",
+     [("title", "text"), ("date", "text"), ("note", "text")]),
+    (_words(r"tarif\w*", r"yemek\w*", r"recipe\w*"), "recipes", "Recipe", "shared",
+     [("title", "text"), ("ingredients", "text"), ("instructions", "text")]),
+    (_words(r"urun\w*", r"stok\w*", r"magaza\w*", r"siparis\w*", r"product\w*", r"shop\w*", r"envanter\w*"),
+     "products", "Product", "shared", [("name", "text"), ("price", "real"), ("stock", "integer")]),
+    (_words(r"film\w*", r"dizi\w*", r"movie\w*"), "movies", "Movie", "shared",
+     [("title", "text"), ("year", "integer"), ("genre", "text")]),
+    (_words(r"arac\w*", r"araba\w*", r"otomobil\w*", r"vehicle\w*", r"car"), "vehicles", "Vehicle", "shared",
+     [("brand", "text"), ("model", "text"), ("plate", "text")]),
+    (_words(r"ders\w*", r"kurs\w*", r"course\w*", r"class\w*", r"egitim\w*"), "courses", "Course", "shared",
+     [("title", "text"), ("instructor", "text"), ("date", "text")]),
+    (_words(r"harcama\w*", r"gider\w*", r"butce\w*", r"expense\w*", r"budget\w*"), "expenses", "Expense",
+     "private", [("title", "text"), ("amount", "real"), ("date", "text")]),
+    (_words(r"notlar\w*", r"not defter\w*", r"note\w*", r"gunluk\w*"), "notes", "Note", "private",
+     [("title", "text"), ("content", "text")]),
+    (_words(r"musteri\w*", r"customer\w*", r"crm"), "customers", "Customer", "shared",
+     [("name", "text"), ("phone", "text"), ("company", "text")]),
+    (_words(r"oda\w*", r"otel\w*", r"hotel\w*", r"room\w*"), "rooms", "Room", "shared",
+     [("name", "text"), ("capacity", "integer"), ("price", "real")]),
+    (_words(r"hasta\w*", r"patient\w*"), "patients", "Patient", "shared",
+     [("name", "text"), ("phone", "text"), ("note", "text")]),
+    (_words(r"ogrenci\w*", r"student\w*"), "students", "Student", "shared",
+     [("name", "text"), ("number", "text"), ("class_name", "text")]),
+    (_words(r"sinav\w*", r"exam\w*"), "exams", "Exam", "shared",
+     [("title", "text"), ("date", "text"), ("score", "integer")]),
+    (_words(r"personel\w*", r"calisan\w*", r"employee\w*", r"staff"), "employees", "Employee", "shared",
+     [("name", "text"), ("position", "text"), ("phone", "text")]),
+    (_words(r"rehber\w*", r"kisiler\w*", r"contact\w*", r"adres defter\w*"), "contacts", "Contact", "private",
+     [("name", "text"), ("phone", "text"), ("email", "text")]),
+    (_words(r"antrenman\w*", r"egzersiz\w*", r"workout\w*"), "workouts", "Workout",
+     "private", [("title", "text"), ("date", "text"), ("duration", "integer")]),
+    (_words(r"aliskanlik\w*", r"habit\w*"), "habits", "Habit", "private", [("title", "text"), ("note", "text")]),
+)
+
+
+def fallback_contract(requirement: str = "", title: str = "") -> Dict[str, Any]:
+    """A plan that runs when the planner gave nothing usable: the requirement's main thing (books, events,
+    tasks... by its words; generic records otherwise) with the actions the requirement names, or a tool's
+    results table."""
+    text = fold(f"{title} {requirement}")
+    if decide_kind(None, text) == "tool":
+        return complete_contract({"kind": "tool", "entities": [], "endpoints": []}, requirement, title)
+    table, name, visibility, fields = "items", "Item", "shared", [("title", "text"), ("description", "text")]
+    for pattern, d_table, d_name, d_vis, d_fields in DOMAIN_TABLES:
+        if pattern.search(text):
+            table, name, visibility, fields = d_table, d_name, d_vis, d_fields
+            break
+    if visibility == "private" and TEAM_WORDS.search(text):
+        visibility = "shared"  # "ekip görev takibi": the team sees the same tasks
+    names = [n for n, _ in fields]
+    base = {
+        "kind": "data",
+        "entities": [{"name": name, "table": table, "visibility": visibility,
+                      "fields": [{"name": n, "type": k} for n, k in fields] + [{"name": "user_id", "type": "integer"}]}],
+        "endpoints": [_endpoint("POST", f"/{table}", f"add a {singular(table)}", names, name),
+                      _endpoint("GET", f"/{table}", f"list or search {table}", ["q"], f"list of {name}"),
+                      _endpoint("PUT", f"/{table}/{{id}}", f"edit a {singular(table)}", names, name),
+                      _endpoint("DELETE", f"/{table}/{{id}}", f"delete a {singular(table)}")],
+    }
+    return complete_contract(base, requirement, title)

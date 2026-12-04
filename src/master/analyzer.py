@@ -27,6 +27,8 @@ import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from src.agents.base_agent import TaskCategory
+from src.master import contract_completion
+from src.master.app_model import is_account_entity
 
 MAX_LLM_TASKS = 10  # raw model tasks accepted (same-category tasks are merged afterwards)
 # One task per worker role: every agent writes one file, all from the same contract.
@@ -54,6 +56,13 @@ MAX_PLANNER_CTX = 16384
 # took 174 s and a 2-page scanned brief hit the 180 s default timeout (3 Dec). A prompt with an attached
 # document, or one that needs a larger window, gets at least this long.
 LONG_PROMPT_TIMEOUT = 420
+# 4 Dec: a typed requirement took 98-147 s to plan and a long one 174 s, so 180 s left almost no margin
+DEFAULT_TIMEOUT = 300
+# One more try when the answer was cut off or unusable (the same prompt with seed 42 gives the same answer)
+RETRY_NOTE = ("\n(Your previous answer could not be used: {reason}. Answer again with ONE complete JSON object "
+              "that has both \"contract\" and \"tasks\". Keep it short: at most 4 entities, 10 endpoints and "
+              "one-sentence descriptions.)\n")
+RETRY_REASONS = ("EMPTY_RESPONSE", "INVALID_JSON", "INVALID_TASKS", "INVALID_CONTRACT")
 DOCUMENT_MARKER = "--- Ekli belge:"
 DOCUMENT_HINT = ("(The requirement contains attached document text between '--- Ekli belge' and '--- Belge sonu' "
                  "lines. Plan only the software the document asks for; ignore cover pages, course details, "
@@ -85,8 +94,19 @@ def _is_auth_endpoint(ep: Dict[str, Any], entities: List[Dict[str, Any]]) -> boo
     parts = [p.lower() for p in str(ep.get("path") or "").strip("/").split("/") if p]
     if any(p in AUTH_WORDS for p in parts):
         return True
-    return len(parts) == 1 and parts[0] in AUTH_TABLES
+    # 4 Dec: POST /customers {name, phone, company} in a CRM adds a customer, it is not signing up
+    return len(parts) == 1 and parts[0] in AUTH_TABLES and is_account_entity(parts[0], ep.get("request") or [])
 INDEPENDENT_CATEGORIES = ("DATABASE", "BACKEND", "FRONTEND")
+# 4 Dec: a game / calculator / converter ("tool") is the page itself; the contract only saves its results
+TOOL_RULES = {
+    "FRONTEND": ("This app is a TOOL: the page IS the game / calculator / converter of the requirement. Write one "
+                 "HTML5 page in Turkish, titled with the application's name, whose JavaScript implements ALL of "
+                 "its logic (rules, moves, calculation, timer) with buttons the user clicks and a visible result, "
+                 "using the Frontend agent's ready stylesheet classes. Save each finished result with fetch POST "
+                 "to the contract's endpoint (relative path) and show the saved results from its GET endpoint. "
+                 "Never hard-coded sample data."),
+    "NO_LOGIN": " This app has no login: do not call current_user and do not send an Authorization header.",
+}
 
 CATEGORY_RULES = {
     "REQUIREMENTS": "Keep it a concise FastAPI skeleton (under 45 lines) that follows the shared contract.",
@@ -115,7 +135,8 @@ PROMPT = """You are the Master Agent of a multi-agent software team. Plan the wo
 Return ONLY a JSON object with this shape:
 {{
   "contract": {{
-    "entities": [{{"name": "Book", "table": "books", "fields": [{{"name": "id", "type": "integer"}}, {{"name": "title", "type": "text"}}]}}],
+    "kind": "data",
+    "entities": [{{"name": "Book", "table": "books", "label": "Kitaplar", "visibility": "shared", "fields": [{{"name": "id", "type": "integer"}}, {{"name": "title", "type": "text"}}]}}],
     "endpoints": [{{"method": "POST", "path": "/books", "description": "add a book", "request": ["title"], "response": "Book"}},
                   {{"method": "GET", "path": "/books", "description": "list or search books", "request": ["title"], "response": "list of Book"}}]
   }},
@@ -125,12 +146,15 @@ Return ONLY a JSON object with this shape:
 }}
 
 Rules:
+- kind is "data" when the app stores records (most apps). It is "tool" for a game, calculator, converter or
+  timer that runs in the web page: its logic is in the page and the contract only saves its results
+  (e.g. scores: player_name, score).
 - category is one of: DATABASE, BACKEND, FRONTEND, TESTING.
 - Exactly one task per category: one DATABASE, one BACKEND, one FRONTEND, one TESTING.
   Each task covers ALL features of the requirement for its layer.
 - depends_on lists ids of tasks that must finish first. DATABASE, BACKEND and FRONTEND only need the contract,
   so they have no dependencies. TESTING depends on BACKEND.
-- If the requirement has users, accounts, sign up or log in, the contract includes POST /register and POST /login
+- A "data" app always has users: the contract includes POST /register and POST /login
   (request: username, password).
 - Every thing the user creates, rates, reviews, books or joins is its own entity with its own table
   (e.g. reviews with rating and comment, enrollments with user_id and class_id). Do not drop features.
@@ -144,6 +168,8 @@ Rules:
   the logged-in user's own rows (GET /attendances, GET /loans). "I can see what I joined / borrowed" needs it.
 - Tables of things a logged-in user creates or joins have a user_id field. The users table has no user_id.
   user_id is never a request field: the backend takes it from the login token.
+- visibility is "shared" when every user sees all rows (books, events, products, recipes) and "private" when
+  each user sees only their own rows (loans, orders, to-dos, notes). label is the table's Turkish name.
 - The contract is shared by every agent: 1 to 5 entities, snake_case table and field names, 3 to 10 endpoints
   that cover every feature in the requirement. Every entity users create or change has a POST (or PUT) endpoint,
   every list or search has a GET endpoint. "request" lists the body or query field names, "response" names what comes back.
@@ -204,7 +230,7 @@ class RequirementsAnalyzer:
         self.use_llm = _env_flag("MASTER_ANALYZER_USE_OLLAMA", False) if use_llm is None else bool(use_llm)
         self.model = model or os.getenv("OLLAMA_MODEL") or DEFAULT_MODEL
         self.host = (host or os.getenv("OLLAMA_HOST") or "http://localhost:11434").rstrip("/")
-        self.timeout = float(timeout or os.getenv("MASTER_ANALYZER_TIMEOUT") or 180)
+        self.timeout = float(timeout or os.getenv("MASTER_ANALYZER_TIMEOUT") or DEFAULT_TIMEOUT)
         self._llm_client = llm_client
 
     # ------------------------------------------------------------------ public
@@ -221,7 +247,13 @@ class RequirementsAnalyzer:
                 reason = None
             except DecompositionError as exc:
                 reason = exc.reason
-        if tasks is None:
+        if tasks is None and self.use_llm:
+            # 4 Dec: the planner was asked and failed (Ollama off, cut JSON twice). The old 6-task chain had no
+            # contract, so the run could not deliver an app. The Master plans it from the requirement's words.
+            contract = contract_completion.fallback_contract(requirement_text, project_title)
+            tasks = self._tool_rules(self.normalize_tasks(self._default_tasks()), contract)
+            mode, label = "template", f"Sabit şablon ({reason})"
+        elif tasks is None:
             tasks = self._template_tasks(project_title)
             mode, label = "template", f"Sabit şablon ({reason})"
         else:
@@ -244,14 +276,58 @@ class RequirementsAnalyzer:
         if DOCUMENT_MARKER in requirement:
             requirement = f"{DOCUMENT_HINT}\n{requirement}"
         prompt = PROMPT.format(max_tasks=MAX_LLM_TASKS, title=_short(project_title, 120), requirement=requirement)
-        raw = self._llm_client(prompt) if self._llm_client else self._call_ollama(prompt)
-        data = self._parse_json(raw)
-        tasks = self.normalize_tasks(data.get("tasks"))
-        contract = self.normalize_contract(data.get("contract"))
-        return tasks, contract
+        error: Optional[DecompositionError] = None
+        for attempt in range(2):
+            ask = prompt if attempt == 0 else prompt + RETRY_NOTE.format(reason=error.reason if error else "")
+            raw = self._llm_client(ask) if self._llm_client else self._call_ollama(ask, seed=42 + attempt)
+            try:
+                return self._plan_from_answer(raw, requirement_text, project_title)
+            except DecompositionError as exc:
+                error = exc
+                if exc.reason not in RETRY_REASONS:
+                    break
+        raise error
 
-    def _call_ollama(self, prompt: str) -> str:
-        options = {"temperature": 0.1, "seed": 42, "num_predict": PLANNER_NUM_PREDICT}
+    def _plan_from_answer(self, raw: Any, requirement_text: str, project_title: str):
+        """Tasks and the completed contract from one model answer (DecompositionError when unusable)."""
+        data = self._parse_json(raw)
+        contract = self.normalize_contract(data.get("contract"))
+        completed = contract_completion.complete_contract(contract, requirement_text, project_title) if contract else None
+        try:
+            tasks = self.normalize_tasks(data.get("tasks"))
+        except DecompositionError:
+            if completed is None:
+                raise
+            tasks = self.normalize_tasks(self._default_tasks())  # the contract is what matters; roles are fixed
+        if completed is None:
+            if contract is not None:
+                raise DecompositionError("INVALID_CONTRACT", "the contract has no table to store anything in")
+            # S4-07 behaviour: a plan without a contract still runs; the Master writes one from the requirement
+            completed = contract_completion.fallback_contract(requirement_text, project_title)
+        return self._tool_rules(tasks, completed), completed
+
+    @staticmethod
+    def _default_tasks() -> List[Dict[str, Any]]:
+        return [{"id": cat.lower(), "category": cat, "title": DEFAULT_TASKS[cat][0],
+                 "description": DEFAULT_TASKS[cat][1], "depends_on": []} for cat in CORE_CATEGORIES]
+
+    @staticmethod
+    def _tool_rules(tasks: List[Dict[str, Any]], contract: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """A tool's page holds the logic (not a CRUD screen); an app without /login must not ask for a token."""
+        if not contract:
+            return tasks
+        tool = contract.get("kind") == "tool"
+        login = any(str(ep.get("path") or "").rstrip("/") == "/login" for ep in contract.get("endpoints") or [])
+        for task in tasks:
+            category = task.get("category")
+            if tool and category == "FRONTEND":
+                task["description"] = task["description"].replace(CATEGORY_RULES["FRONTEND"], TOOL_RULES["FRONTEND"])
+            if not login and category in ("BACKEND", "FRONTEND", "TESTING"):
+                task["description"] += TOOL_RULES["NO_LOGIN"]
+        return tasks
+
+    def _call_ollama(self, prompt: str, seed: int = 42) -> str:
+        options = {"temperature": 0.1, "seed": seed, "num_predict": PLANNER_NUM_PREDICT}
         num_ctx = planner_num_ctx(prompt)
         if num_ctx:
             options["num_ctx"] = num_ctx
@@ -394,10 +470,17 @@ class RequirementsAnalyzer:
                     fields.append({"name": _snake(f.get("name")), "type": _short(f.get("type") or "text", 20).lower()})
                 elif isinstance(f, str) and _snake(f):
                     fields.append({"name": _snake(f), "type": "text"})
-            if table in AUTH_TABLES:  # 3 Dec: the planner gave users a user_id field
+            if is_account_entity(table, [f["name"] for f in fields]):  # 3 Dec: the planner gave users a user_id
                 fields = [f for f in fields if f["name"] != "user_id"]
             if name and table and fields:
-                entities.append({"name": name, "table": table, "fields": fields[:10]})
+                entity = {"name": name, "table": table, "fields": fields[:10]}
+                # 4 Dec: who sees the rows (shared catalogue vs one user's records) and the Turkish name
+                visibility = str(ent.get("visibility") or "").strip().lower()
+                if visibility in ("shared", "private"):
+                    entity["visibility"] = visibility
+                if _short(ent.get("label"), 40):
+                    entity["label"] = _short(ent.get("label"), 40)
+                entities.append(entity)
         endpoints = []
         for ep in raw.get("endpoints") or []:
             if not isinstance(ep, dict):
@@ -420,8 +503,8 @@ class RequirementsAnalyzer:
         # S5: an app with users needs real sign up / log in, not only "create user". 30 Nov: the planner also
         # wrote POST /users and /users/login next to them, so every agent picked a different one. Sign up and
         # log in are always exactly POST /register and POST /login (the backend skeleton serves those).
-        has_users = any(e["table"] in AUTH_TABLES for e in entities) or any(_is_auth_endpoint(ep, entities)
-                                                                            for ep in endpoints)
+        has_users = any(is_account_entity(e["table"], [f["name"] for f in e["fields"]]) for e in entities) or any(
+            _is_auth_endpoint(ep, entities) for ep in endpoints)
         if has_users:
             endpoints = [ep for ep in endpoints if not _is_auth_endpoint(ep, entities)]
             for path, desc, response in (("/register", "sign up", "User"), ("/login", "log in", "token")):
@@ -431,7 +514,11 @@ class RequirementsAnalyzer:
             # 26 Nov: the planner wrote "User" as the /login response and the backend returned the password hash
             if ep["method"] == "POST" and ep["path"].rstrip("/").endswith("/login"):
                 ep["response"] = "token"
-        return {"entities": entities[:5], "endpoints": endpoints[:12]}
+        contract = {"entities": entities[:5], "endpoints": endpoints[:12]}
+        kind = str(raw.get("kind") or "").strip().lower()
+        if kind in ("data", "tool"):
+            contract["kind"] = kind
+        return contract
 
     # ------------------------------------------------------------------ template
     @staticmethod

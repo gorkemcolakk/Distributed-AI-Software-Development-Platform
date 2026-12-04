@@ -24,10 +24,15 @@ from typing import Any, Dict, List, Optional
 DEFAULT_TIMEOUT = 90.0
 
 
+def is_test_file(name: str) -> bool:
+    """pytest's own naming rule: test_*.py or *_test.py (other files are never collected)."""
+    name = os.path.basename(str(name or "").replace("\\", "/")).lower()
+    return name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
+
+
 def find_test_files(workspace: Path) -> List[Path]:
     """Generated pytest files (test_*.py / *_test.py) in the workspace."""
-    return [p for p in sorted(workspace.rglob("*.py"))
-            if p.name.startswith("test_") or p.name.endswith("_test.py")]
+    return [p for p in sorted(workspace.rglob("*.py")) if is_test_file(p.name)]
 
 
 def _python_dirs(root: Path) -> List[str]:
