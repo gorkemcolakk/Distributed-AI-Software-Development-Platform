@@ -632,6 +632,31 @@ def update_output_file_reviews(run_id: str, status_by_path: Dict[str, str],
         conn.close()
 
 
+def refresh_output_file_hashes(run_id: str, delivered: Dict[str, Any], db_path: Optional[str] = None) -> int:
+    """
+    S5 (4 Dec): ``delivered`` maps relative_path -> (size_bytes, sha256) of the files as delivered.
+    A row whose hash differs was changed by the Master after the agent wrote it (repaired / Master backend):
+    its size and hash are updated, and its review goes back to PENDING because the Integration agent
+    reviewed the earlier content. Returns how many rows changed.
+    """
+    if not delivered:
+        return 0
+    conn = get_connection(db_path)
+    changed = 0
+    try:
+        for rel_path, (size, sha) in delivered.items():
+            cur = conn.execute('''
+                UPDATE output_files
+                SET size_bytes = ?, sha256 = ?, review_status = 'PENDING', updated_at = CURRENT_TIMESTAMP
+                WHERE run_id = ? AND relative_path = ? AND (sha256 IS NULL OR sha256 != ?)
+            ''', (int(size), sha, run_id, rel_path, sha))
+            changed += cur.rowcount
+        conn.commit()
+    finally:
+        conn.close()
+    return changed
+
+
 def save_run_telemetry(run_id: str, telemetry: Dict[str, Any], db_path: Optional[str] = None):
     """S5-01: planning / execution / check timings of a run (one row per run, replaced on rerun)."""
     conn = get_connection(db_path)

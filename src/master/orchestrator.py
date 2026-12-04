@@ -4,6 +4,7 @@ Main entrypoint connecting decomposition, capability evaluation, task scheduling
 contract envelope packaging (S3-01), and local/distributed agent execution.
 """
 
+import hashlib
 import logging
 import os
 import sqlite3
@@ -27,6 +28,8 @@ from src.agents.base_agent import BaseAgent, TaskCategory, TaskResult, AgentStat
 from src.contracts import (
     CONTRACT_VERSION,
     DEFAULT_TASK_TIMEOUT_SECONDS,
+    ArtifactManifest,
+    ManifestReportContract,
     DuplicateTaskTracker,
     OrchestratorTaskRecordContract_v1,
     OrchestratorTaskStatus,
@@ -297,6 +300,48 @@ _BROWSER_KEYS = ("status", "reason", "page", "problems", "notes", "browser", "bu
 
 def _browser_summary(report: Dict[str, Any]) -> Dict[str, Any]:
     return {k: report[k] for k in _BROWSER_KEYS if k in report}
+
+
+# Files a run folder holds that are not part of the app (the same rule as the UI's zip export)
+_MANIFEST_SKIP_SUFFIXES = (".db", ".db-wal", ".db-shm", ".db-journal", ".pyc", ".sqlite", ".sqlite3")
+_MANIFEST_SKIP_DIRS = {"__pycache__", ".pytest_cache"}
+
+
+def delivered_manifest(run_id: str, root: Any) -> Optional[Dict[str, Any]]:
+    """
+    S5 (4 Dec): SHA-256 catalogue of the files as DELIVERED. The Integration agent builds its manifest during
+    the run, but the Master changes the folder afterwards (repaired / hybrid / Master backend, the served
+    index.html, the run note), so that manifest no longer matched the zip: the backend's hash differed and
+    index.html was missing. This one is built from the folder after every Master step, with the same
+    contract (ManifestReportContract) and the same hash as the Integration agent and the workspace writer
+    (SHA-256 of the bytes on disk, i.e. the UTF-8 text the agent sent). Returns None when there is no folder.
+    """
+    if root is None:
+        return None
+    from pathlib import Path
+    base = Path(root)
+    if not base.is_dir():
+        return None
+    manifests, unreadable = [], []
+    for path in sorted(base.rglob("*")):
+        rel = path.relative_to(base)
+        if (not path.is_file() or any(part in _MANIFEST_SKIP_DIRS for part in rel.parts)
+                or path.name.lower().endswith(_MANIFEST_SKIP_SUFFIXES)):
+            continue
+        try:
+            data = path.read_bytes()
+        except OSError:
+            unreadable.append(rel.as_posix())
+            continue
+        if not data.strip():
+            unreadable.append(rel.as_posix())
+            continue
+        manifests.append(ArtifactManifest(file_name=path.name, relative_path=rel.as_posix(), size_bytes=len(data),
+                                          sha256_hash=hashlib.sha256(data).hexdigest()))
+    report = ManifestReportContract(run_id=run_id or "unknown_run", manifests=manifests,
+                                    missing_or_empty_files=unreadable,
+                                    catalog_status="COMPLETED" if not unreadable else "REVIEW_REQUIRED")
+    return report.model_dump()
 
 
 def _smoke_score(result: Optional[Dict[str, Any]]) -> int:
@@ -1015,6 +1060,11 @@ class MasterOrchestrator:
         page_result = self._final_page_check(workspace, contract, project_title, requirement_text, page_result)
         if smoke_result is not None and page_result is not None:
             smoke_result = dict(smoke_result, page=page_result)
+        artifact_manifest = delivered_manifest(run_id, workspace.path if workspace else None)
+        if artifact_manifest:
+            # the agents' rows in output_files carry the hash of what they wrote; the Master may have changed it
+            self._db(db_manager.refresh_output_file_hashes, run_id,
+                     {m["relative_path"]: (m["size_bytes"], m["sha256_hash"]) for m in artifact_manifest["manifests"]})
         smoke_ms = _ms(time.perf_counter() - checks_t0)
         tests_t0 = time.perf_counter()
         generated_tests_result = self._generated_tests(workspace)
@@ -1048,6 +1098,8 @@ class MasterOrchestrator:
             "delivery": (smoke_result or {}).get("delivery") or backend_delivery,
             # S5 (3 Dec): is the page usable, and which page GET / serves (the agent's or the Master's)
             "page_check": page_result,
+            # S5 (4 Dec): size + SHA-256 of every delivered file, built after the Master's last change
+            "artifact_manifest": artifact_manifest,
             # S5-01: where the time went (planning vs execution vs checks) and each task's start / end
             "telemetry": telemetry,
             # S5-06: how many of the generated tests pass against the generated backend (same opt-in)

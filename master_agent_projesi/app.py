@@ -1231,6 +1231,19 @@ def render_delivery(delivery):
         st.warning(f"🛟 Teslim edilen backend: Master'ın tam uygulaması ({delivery.get('file')}), çünkü {why}.{copy_note}")
 
 
+def render_manifest(manifest):
+    """S5 (4 Dec): size and SHA-256 of every delivered file, built after the Master's last change (= the zip)."""
+    if not manifest or not manifest.get("manifests"):
+        return
+    rows = [{"Dosya": m.get("relative_path"), "Boyut (bayt)": m.get("size_bytes"),
+             "SHA-256": str(m.get("sha256_hash") or "")[:16] + "…"} for m in manifest["manifests"]]
+    with st.expander(f"📦 Teslim edilen dosyalar ({len(rows)}, SHA-256)", expanded=False):
+        st.caption("Master'ın son değişikliğinden sonra klasördeki dosyalar; zip bunlardan oluşur.")
+        st.dataframe(rows, use_container_width=True, hide_index=True)
+        if manifest.get("missing_or_empty_files"):
+            st.warning("Boş dosya: " + ", ".join(manifest["missing_or_empty_files"]))
+
+
 def render_page_check(page):
     """S5 (3-4 Dec): which page GET / serves (the agent's or the Master's) and what a real browser saw on it."""
     if not page:
@@ -1714,6 +1727,7 @@ if state.report:
             if not report.get("smoke_test"):
                 render_delivery(report.get("delivery"))  # the Master's backend was written without a smoke test
             render_page_check(report.get("page_check"))
+            render_manifest(report.get("artifact_manifest"))
         render_generated_tests(report.get("generated_tests"))
         if state.mode != "engine" and not report.get("generated_tests"):
             st.info("Kod inceleme ve test sonuçları yalnızca canlı motor çalıştırmalarında üretilir.")
