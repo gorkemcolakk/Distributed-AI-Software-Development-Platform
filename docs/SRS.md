@@ -22,7 +22,7 @@ Rather than relying on a single monolithic cloud LLM, this platform distributes 
 - **Master Agent (`qwen2.5:7b`):** Requirement decomposition, shared domain contract extraction, capability routing, and parallel DAG orchestration.
 - **Database Agent (`llama3.2:3b`):** SQLite DDL schema design and migration generation.
 - **Backend Agent (`qwen2.5-coder:7b`):** FastAPI/REST backend endpoints and business logic.
-- **Frontend Agent (`qwen2.5-coder:3b`):** Web UI components and state layout.
+- **Frontend Agent (`qwen2.5-coder:7b`, 3b until Dec 5):** Web UI components and state layout.
 - **Testing Agent (`deepseek-coder:6.7b`):** Pytest automated unit and integration test generation.
 - **Integration Agent (`phi4-mini:3.8b`):** AST/SQL syntax review, conflict resolution, SHA-256 manifest aggregation, and project packaging.
 
@@ -42,7 +42,7 @@ Rather than relying on a single monolithic cloud LLM, this platform distributes 
 ### 2.4 Operating Environment
 * **Web Frontend:** Modern web browser accessing the Streamlit dashboard (`master_agent_projesi/app.py`, `review_panel.py`, `run_export.py`).
 * **Master Agent & Worker Runtime:** Python 3.10+ (verified on Python 3.13) running FastAPI (`uvicorn`), Streamlit, Pydantic v2, and SQLite (WAL mode).
-* **Local LLM Engine:** Ollama (`http://localhost:11434`) running open-weights models (`qwen2.5:7b`, `qwen2.5-coder:7b`, `qwen2.5-coder:3b`, `llama3.2:3b`, `deepseek-coder:6.7b`, `phi4-mini:3.8b`).
+* **Local LLM Engine:** Ollama (`http://localhost:11434`) running open-weights models (`qwen2.5:7b`, `qwen2.5-coder:7b`, `llama3.2:3b`, `deepseek-coder:6.7b`, `phi4-mini:3.8b`).
 * **Worker Agent Nodes:** Local processes or distributed developer machines connected over local LAN or Tailscale VPN (`100.x.y.z`).
 * **Project & CI Tools:** Trello for Scrum sprint planning and task tracking; GitHub and GitHub Actions (`.github/workflows/tests.yml`) for version control and automated CI quality gates.
 
@@ -84,7 +84,7 @@ The web interface (`master_agent_projesi/app.py` and `review_panel.py`) is built
 * **Streamlit Web UI (`master_agent_projesi/`):** Frontend application for user interactions, review inspection, and telemetry visualization.
 * **Master Agent Service (`src/master/`):** Python orchestration engine managing LLM decomposition, capability scoring, DAG scheduling, parallel dispatch, conflict resolution, and SQLite persistence (`state.db`).
 * **Worker Agent Nodes (`src/api/worker_server.py` & `src/agents/`):** FastAPI REST servers exposing `GET /health` and Bearer-protected `POST /task` endpoints backed by local Ollama models or labeled fallback generators.
-* **Local Ollama API (`http://localhost:11434`):** Local inference endpoint serving `qwen2.5:7b`, `qwen2.5-coder:7b`, `qwen2.5-coder:3b`, `llama3.2:3b`, `deepseek-coder:6.7b`, and `phi4-mini:3.8b`.
+* **Local Ollama API (`http://localhost:11434`):** Local inference endpoint serving `qwen2.5:7b`, `qwen2.5-coder:7b`, `llama3.2:3b`, `deepseek-coder:6.7b`, and `phi4-mini:3.8b`.
 
 ### 4.3 Communication Interfaces
 Network communication between the Master Agent and distributed worker agents uses HTTP/1.1 REST with JSON payloads governed by versioned Pydantic v2 contracts (`contract_version = "1.0"` in `src/contracts.py` and `src/a2a_protocol.py`), Bearer Token authentication (`Authorization: Bearer <token>`), per-task timeouts, and idempotent duplicate-task tracking (`DuplicateTaskTracker`).

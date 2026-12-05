@@ -67,7 +67,7 @@ The **Distributed AI Software Development Platform** is a multi-agent software e
 - **BaseAgent (`src/agents/base_agent.py`):** Abstract class defining state management, logging, execution lifecycle, and standard `TaskResult` structures.
 - **RemoteAgentProxy (`src/agents/remote_agent.py`) & A2A Protocol (`src/a2a_protocol.py`):** Transparent `BaseAgent` proxy that wraps any worker agent configured with a remote HTTP / Tailscale URL (`BACKEND_AGENT_URL`, `DATABASE_AGENT_URL`, `FRONTEND_AGENT_URL`, `TESTING_AGENT_URL`, `INTEGRATION_AGENT_URL`) and dispatches versioned `TaskPayloadContract_v1` envelopes over HTTP with Bearer Token authentication.
 - **Specialized Subclasses:**
-  - `FrontendAgent` (`qwen2.5-coder:3b`): UI/UX components (`src/agents/frontend_agent.py`).
+  - `FrontendAgent` (`qwen2.5-coder:7b`): UI/UX components (`src/agents/frontend_agent.py`).
   - `BackendAgent` (`qwen2.5-coder:7b`): FastAPI/REST API endpoints with AST validation (`src/agents/backend_agent.py`).
   - `DatabaseAgent` (`llama3.2:3b`): SQLite DDL generation with in-memory SQLite validation (`src/agents/database_agent.py`).
   - `TestingAgent` (`deepseek-coder:6.7b`): Pytest unit test generation with AST assertion checks (`src/agents/testing_agent.py` & `src/master/generated_tests.py`).

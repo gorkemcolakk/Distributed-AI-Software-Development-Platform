@@ -5,7 +5,7 @@
 * **Scrum Master:** İrem Yılmaz (Backend Agent — `qwen2.5-coder:7b`)
 * **Development Team:**
   - Eren Görkem Çolak (Master Agent — `qwen2.5:7b`)
-  - Kübra Hepcan (Frontend Agent — `qwen2.5-coder:3b`)
+  - Kübra Hepcan (Frontend Agent — `qwen2.5-coder:7b`, 3b until Dec 5)
   - Mahmut Karaalioğlu (Database Agent — `llama3.2:3b`)
   - Berat İnan (Testing Agent — `deepseek-coder:6.7b`)
   - İrem Yılmaz (Backend Agent — `qwen2.5-coder:7b`)

@@ -289,6 +289,8 @@ by assumption.
 **Selected model:** `qwen2.5-coder:3b` · **Date:** 2026-10-15 · **Decided by:** Kübra Hepcan & Technical Lead (Görkem)
 *Decision rationale: `qwen2.5-coder:3b` was selected for its coding specialization and 32K context window, eliminating the tight 8K limit of `gemma2:2b` for multi-file component generation.*
 
+**Change (2026-12-05, S5-03, PR #89):** the frontend agent now runs `qwen2.5-coder:7b` on Kübra's new machine (RTX 5050, 8 GB). Measured on the real frontend task (library page, 8192 context): 22-37 s, 100% GPU, 5.0 GB, accepted with no correction and every contract endpoint used, in both runs. The 3b model took 58.6 s, needed 2 corrections and still left out the return action (`DELETE /loans/{id}`). `FRONTEND_AGENT_MODEL=qwen2.5-coder:3b` switches back without a code change.
+
 ---
 
 ## 6. Decision: Local-First Model Assignment
@@ -311,7 +313,7 @@ All agents operate locally on developer machines using standard Ollama server in
 |---|---|---|---|---|---|---|
 | **1** | **Master Agent** | Eren Görkem Çolak | `qwen2.5:7b` | Qwen 2.5 | 32K | System decomposition, DAG routing, FitScore evaluation |
 | **2** | **IntegrationAgent** | Elif Yılmaz | `phi4-mini:3.8b` | Phi-4 | 128K | Code review, artifact inspection, integration packaging |
-| **3** | **FrontendAgent** | Kübra Hepcan | `qwen2.5-coder:3b` | Qwen2.5-Coder | 32K | React / Vanilla UI components, CSS design tokens |
+| **3** | **FrontendAgent** | Kübra Hepcan | `qwen2.5-coder:7b` | Qwen2.5-Coder | 32K | React / Vanilla UI components, CSS design tokens |
 | **4** | **BackendAgent** | İrem Yılmaz | `qwen2.5-coder:7b` | Qwen2.5-Coder | 32K | FastAPI REST endpoints, business logic, ORM integration |
 | **5** | **DatabaseAgent** | Mahmut Karaalioğlu | `llama3.2:3b` | Llama 3.2 | 128K | Relational schemas, DDL definitions, database migrations |
 | **6** | **TestingAgent** | Berat İnan | `deepseek-coder:6.7b` | DeepSeek-Coder | 16K | Pytest suites, assertions, automated test verification |
