@@ -348,7 +348,9 @@ class TestFilePathConflictDetection(unittest.TestCase):
 
         self.assertEqual(sorted(envelope["output_artifacts"]), ["app/api.py", "ui/index.html"])
         self.assertEqual(review["conflicts_detected"], [])
-        self.assertEqual(review["status"], "APPROVED")
+        # 5 Ara: bu düzenekte ortak sözleşme yok; tek bulgu sözleşme uyarısı, görev yine başarılı
+        self.assertEqual(review["status"], "REVIEW_REQUIRED")
+        self.assertEqual([f["file_path"] for f in review["findings"]], ["GENERAL"])
         self.assertEqual(by_id["t-int"]["status"], "COMPLETED")
         self.assertEqual(by_id["t-int"]["assigned_agent"], "Integration Agent")
 
