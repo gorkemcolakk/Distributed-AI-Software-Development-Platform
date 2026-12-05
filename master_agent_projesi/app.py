@@ -1065,7 +1065,8 @@ def run_engine(requirement, live, title=None):
                 live.write(f"↳ Başarısız: {res.error_message}")
 
         ag.execute_task = wrapped
-    title = title or " ".join(requirement.split())[:60] or "Generated Software System"
+    from src.master.app_model import short_title  # 6 Dec: "Etkinlik planlama", not the cut-off first 60 chars
+    title = title or short_title(requirement) or "Generated Software System"
     # S4-07: görevleri Master modeli (qwen2.5:7b) böler; MASTER_ANALYZER_USE_OLLAMA=false ise sabit şablon
     use_llm = os.getenv("MASTER_ANALYZER_USE_OLLAMA", "true").strip().lower() not in ("0", "false", "no", "off")
     if use_llm:  # 26 Nov: Ollama was closed and nobody noticed until the plan came from the template
