@@ -88,6 +88,101 @@ class TestBackendAgentFailover(unittest.TestCase):
             self.assertIn("timedelta", prompt)
             self.assertIn("CURRENT_TIMESTAMP", prompt)
 
+    def test_testing_prompt_includes_backend_import_testclient_and_auth_helper(self):
+        agent = BackendAgent(use_ollama=False)
+        prompt = agent._build_prompt({
+            "task_id": "t-qa",
+            "title": "API tests",
+            "category": "TESTING",
+            "description": "Test the pets API.",
+            "context_artifacts": {
+                "shared_contract": CONTRACT,
+                "code_under_test": {"backend_t_1.py": "from fastapi import FastAPI\napp = FastAPI()\n"},
+            },
+        })
+        self.assertIn("from backend_t_1 import app", prompt)
+        self.assertIn("client = TestClient(app)", prompt)
+        self.assertIn("def auth_headers():", prompt)
+        self.assertIn("Bearer", prompt)
+
+    def test_testing_task_rejects_url_testclient_and_missing_import_then_retries(self):
+        bad_reply = '''```python
+from fastapi.testclient import TestClient
+client = TestClient("http://localhost:8000")
+
+def test_pets():
+    assert client.get("/pets").status_code == 200
+```'''
+        good_reply = '''```python
+import uuid
+from fastapi.testclient import TestClient
+from backend_t_1 import app
+
+client = TestClient(app)
+
+def auth_headers():
+    username = "user_" + uuid.uuid4().hex[:8]
+    r = client.post("/register", json={"username": username, "password": "secret123"})
+    assert r.status_code in (200, 201)
+    data = client.post("/login", json={"username": username, "password": "secret123"}).json()
+    return {"Authorization": "Bearer " + (data.get("token") or data.get("access_token"))}
+
+def test_create_and_list_pets():
+    headers = auth_headers()
+    r = client.post("/pets", json={"name": "Boncuk", "species": "cat"}, headers=headers)
+    assert r.status_code in (200, 201)
+    assert client.get("/pets", headers=headers).status_code == 200
+```'''
+        prompts = []
+        replies = [bad_reply, good_reply]
+
+        def fake_llm(prompt):
+            prompts.append(prompt)
+            return replies[min(len(prompts) - 1, len(replies) - 1)]
+
+        agent = BackendAgent(llm_client=fake_llm, use_ollama=True)
+        result = agent.execute_task({
+            "task_id": "t-qa",
+            "title": "API tests",
+            "category": "TESTING",
+            "description": "Test pets API",
+            "dependencies": [],
+            "context_artifacts": {
+                "shared_contract": CONTRACT,
+                "code_under_test": {"backend_t_1.py": "from fastapi import FastAPI\napp = FastAPI()\n"},
+            },
+        })
+        self.assertEqual(result.status, "SUCCESS", result.error_message)
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("TestClient('http://localhost:8000') geçersiz", prompts[1])
+        self.assertIn("backend_t_1", prompts[1])
+        out = result.output_artifacts
+        self.assertEqual(out["synthesis_mode"], "ollama_inference")
+        self.assertEqual(out["delegated_to"], "TestingAgent")
+        self.assertEqual(out["validation_retries"], 1)
+        self.assertIn("from backend_t_1 import app", out["generated_code"])
+
+    def test_testing_template_keeps_its_fallback_label(self):
+        """When Ollama does not answer, TestingAgent returns its labelled template; the delegated result must
+        stay labelled so the Master's remote fallback guard (#63) does not accept it as model output."""
+        from src.agents.testing_agent import OllamaCallError as TestingOllamaCallError
+        from src.master.orchestrator import FALLBACK_MODES, _generation_mode
+
+        def no_ollama(prompt):
+            raise TestingOllamaCallError("connection refused", error_type="CONNECTION_REFUSED")
+
+        agent = BackendAgent(llm_client=no_ollama, use_ollama=True)
+        result = agent.execute_task({
+            "task_id": "t-qa", "title": "API tests", "category": "TESTING", "description": "Test pets API",
+            "dependencies": [], "context_artifacts": {"shared_contract": CONTRACT},
+        })
+        self.assertEqual(result.status, "SUCCESS", result.error_message)  # a labelled template, not a crash
+        out = result.output_artifacts
+        self.assertEqual(out["synthesis_mode"], "safe_fallback")
+        self.assertIn("CONNECTION_REFUSED", out["fallback_reason"])
+        self.assertIn(_generation_mode(result), FALLBACK_MODES)
+        self.assertTrue(out["files"][0]["filename"].startswith("test_"))
+
 
 if __name__ == "__main__":
     unittest.main()
