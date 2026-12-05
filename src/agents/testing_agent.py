@@ -516,6 +516,82 @@ def find_auth_problems(code: str, endpoints: List[Tuple[str, str]]) -> List[str]
     return problems
 
 
+def backend_module_name(context: Optional[Dict[str, Any]]) -> Optional[str]:
+    """Module stem of the backend .py file from code_under_test or generated_files, if present."""
+    context = context or {}
+    candidates: List[str] = []
+    code_under_test = context.get("code_under_test")
+    if isinstance(code_under_test, dict):
+        candidates.extend(str(p) for p in code_under_test.keys())
+    generated_files = context.get("generated_files")
+    if isinstance(generated_files, list):
+        candidates.extend(str(p) for p in generated_files)
+
+    py_files = []
+    for raw in candidates:
+        norm = raw.strip().replace("\\", "/")
+        name = PurePosixPath(norm).name.lower()
+        if not name.endswith(".py") or name.startswith("test_") or name.endswith("_test.py"):
+            continue
+        py_files.append(norm)
+
+    if not py_files:
+        return None
+    preferred = next((p for p in py_files if PurePosixPath(p).stem.lower() in ("main", "app")
+                      or PurePosixPath(p).stem.lower().startswith("backend")), py_files[0])
+    return PurePosixPath(preferred).stem or None
+
+
+def _imports_module(tree: ast.AST, module: str) -> bool:
+    """True when the AST imports `module` (or a dotted package ending with `.{module}`)."""
+    target = module.lower()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                name = alias.name.lower()
+                if name == target or name.endswith(f".{target}"):
+                    return True
+        elif isinstance(node, ast.ImportFrom):
+            mod = (node.module or "").lower()
+            if mod == target or mod.endswith(f".{target}"):
+                return True
+    return False
+
+
+def find_testclient_problems(code: str, context: Optional[Dict[str, Any]] = None) -> List[str]:
+    """
+    Rejects `TestClient("http://localhost:8000")` (a URL string instead of an ASGI app), and when
+    a backend module is in context and the tests use TestClient / client HTTP calls, requires
+    importing that backend module (`from <module> import app`).
+    """
+    tree = ast.parse(code)
+    problems: List[str] = []
+    uses_testclient = False
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func_name = (
+            node.func.id if isinstance(node.func, ast.Name)
+            else node.func.attr if isinstance(node.func, ast.Attribute)
+            else None
+        )
+        if func_name == "TestClient":
+            uses_testclient = True
+            if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                problems.append(
+                    f"TestClient('{node.args[0].value}') geçersiz: URL yerine FastAPI uygulaması "
+                    f"(client = TestClient(app)) geçilmelidir"
+                )
+
+    module = backend_module_name(context)
+    if module and (uses_testclient or find_endpoint_calls(code)) and not _imports_module(tree, module):
+        problems.append(
+            f"Test dosyası backend modülünü ('{module}') içe aktarmıyor; "
+            f"'from {module} import app' ve 'client = TestClient(app)' kullanın"
+        )
+    return problems
+
+
 # Categories this agent does not write tests for but delivers with the specialist's prompt (S5-06)
 DELEGATED_CATEGORIES = ("BACKEND", "FRONTEND", "DATABASE")
 
@@ -603,6 +679,10 @@ class TestingAgent(BaseAgent):
             try:
                 code = extract_python_code(raw)
                 test_count, assertion_count = validate_test_code(code)
+                client_problems = find_testclient_problems(code, task.get("context_artifacts"))
+                if client_problems:
+                    raise ModelOutputError(
+                        "Testler backend uygulamasını doğru içe aktarmıyor: " + "; ".join(client_problems))
                 if endpoints:
                     off_contract = find_off_contract_calls(code, endpoints)
                     if off_contract:
@@ -679,11 +759,26 @@ class TestingAgent(BaseAgent):
     def build_prompt(self, task: Dict[str, Any]) -> str:
         context = task.get("context_artifacts") or {}
         context_text = json.dumps(context, ensure_ascii=False, indent=2)[:6000] if context else "(yok)"
+        module = backend_module_name(context)
+        if module:
+            import_rule = (
+                f"- Import the FastAPI app from `{module}` and create an in-process TestClient "
+                f"(NEVER pass a URL like TestClient(\"http://localhost:8000\")):\n"
+                f"    from fastapi.testclient import TestClient\n"
+                f"    from {module} import app\n"
+                f"    client = TestClient(app)\n"
+            )
+        else:
+            import_rule = (
+                "- If testing a FastAPI app, import `app` from the backend file (`from <backend_module> import app`) "
+                "and use `client = TestClient(app)` (NEVER pass a URL string like `TestClient(\"http://localhost:8000\")`).\n"
+            )
         return (
             "You are a senior QA engineer. Write a single self-contained Python pytest test file.\n"
             "Rules:\n"
             "- Reply with exactly one ```python code block and nothing else.\n"
             "- Define at least three test functions whose names start with test_.\n"
+            f"{import_rule}"
             "- Use plain assert statements; mock any network, database or file system access.\n"
             "- Cover the normal case, an invalid input case and an edge case.\n\n"
             f"Task title: {task.get('title', '')}\n"
