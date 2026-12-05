@@ -111,7 +111,10 @@ def create_agent_by_role(role: Optional[str] = None) -> BaseAgent:
     if normalized in ("database", "db", "agent-database"):
         return DatabaseAgent(agent_id="agent-database")
     if normalized in ("frontend", "fe", "agent-frontend"):
-        return FrontendAgent(agent_id="agent-frontend")
+        # S5-03 (Dec 5): model from $env:FRONTEND_AGENT_MODEL, else the local .env, else the agent's
+        # default (qwen2.5-coder:7b). Same order as the token: the command line wins over .env.
+        model = (os.getenv("FRONTEND_AGENT_MODEL") or _read_local_env().get("FRONTEND_AGENT_MODEL") or "").strip()
+        return FrontendAgent(agent_id="agent-frontend", model_name=model or None)
     if normalized in ("testing", "qa", "test", "agent-testing"):
         return TestingAgent(agent_id="agent-testing")
     if normalized in ("integration", "int", "agent-integration"):

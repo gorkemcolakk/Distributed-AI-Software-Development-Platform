@@ -128,7 +128,7 @@ class TestFrontendAgentGeneration(unittest.TestCase):
         art = result.output_artifacts
         self.assertEqual(art["status"], "FRONTEND_UI_GENERATED")
         self.assertEqual(art["generation_mode"], "ollama")
-        self.assertEqual(art["model_used"], "qwen2.5-coder:3b")
+        self.assertEqual(art["model_used"], "qwen2.5-coder:7b")
         self.assertEqual(art["files"][0]["filename"], "ui_task_fe_1.html")
         self.assertEqual(art["ui_files_generated"], ["ui_task_fe_1.html"])
         self.assertIn("<form", art["files"][0]["content"])
@@ -213,6 +213,45 @@ class TestFrontendAgentGeneration(unittest.TestCase):
             self.assertEqual(written[0]["relative_path"], "ui_task_fe_1.html")
             self.assertGreater(written[0]["size_bytes"], 100)
             self.assertTrue(os.path.isfile(written[0]["path"]))
+
+
+class TestModelChoice(unittest.TestCase):
+    """S5-03 (Dec 5): qwen2.5-coder:7b is the default; FRONTEND_AGENT_MODEL can switch back to 3b."""
+
+    def setUp(self):
+        self.old = os.environ.pop("FRONTEND_AGENT_MODEL", None)
+
+    def tearDown(self):
+        os.environ.pop("FRONTEND_AGENT_MODEL", None)
+        if self.old is not None:
+            os.environ["FRONTEND_AGENT_MODEL"] = self.old
+
+    def test_default_is_7b(self):
+        self.assertEqual(FrontendAgent().model_name, "qwen2.5-coder:7b")
+
+    def test_env_overrides_the_default(self):
+        os.environ["FRONTEND_AGENT_MODEL"] = "qwen2.5-coder:3b"
+        self.assertEqual(FrontendAgent().model_name, "qwen2.5-coder:3b")
+
+    def test_explicit_model_wins_over_env(self):
+        """The Master passes the model from agents_config.json."""
+        os.environ["FRONTEND_AGENT_MODEL"] = "qwen2.5-coder:3b"
+        self.assertEqual(FrontendAgent(model_name="qwen2.5-coder:7b").model_name, "qwen2.5-coder:7b")
+
+    def test_worker_uses_env_model(self):
+        from src.api.worker_server import create_agent_by_role
+        self.assertEqual(create_agent_by_role("frontend").model_name, "qwen2.5-coder:7b")
+        os.environ["FRONTEND_AGENT_MODEL"] = "qwen2.5-coder:3b"
+        self.assertEqual(create_agent_by_role("frontend").model_name, "qwen2.5-coder:3b")
+
+    def test_config_lists_7b_for_the_frontend(self):
+        path = os.path.join(os.path.dirname(__file__), "..", "config", "agents_config.json")
+        with open(path, encoding="utf-8") as fh:
+            agents = json.load(fh)
+        agents = agents.get("agents", agents) if isinstance(agents, dict) else agents
+        frontend = next(a for a in agents if isinstance(a, dict) and a.get("agent_id") == "agent-frontend")
+        self.assertEqual(frontend["model"], "qwen2.5-coder:7b")
+        self.assertEqual(frontend["deployment"]["ollama_tag"], "qwen2.5-coder:7b")
 
 
 class TestOutputBudgetAndBaseCss(unittest.TestCase):

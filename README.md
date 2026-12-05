@@ -36,7 +36,7 @@ A web-based platform where a **Master Agent** receives software requirements doc
 | **2204012297** | **Elif Yılmaz** | Developer | Integration Agent · `phi4-mini:3.8b` | Inter-Agent Contracts, Artifact Manifest, AST/SQL Code Review & Packaging |
 | **2204012300** | **Mahmut Karaalioğlu** | Developer | Database Agent · `llama3.2:3b` | SQLite Persistence (`state.db`), Workspace Isolation, Conflict Resolution & Export |
 | **2204012301** | **İrem Yılmaz** | Scrum Master · Developer | Backend Agent · `qwen2.5-coder:7b` | Worker HTTP API, Backend Code Gen, Error Classification, Security & Scrum Governance |
-| **2204012302** | **Kübra Hepcan** | Developer | Frontend Agent · `qwen2.5-coder:3b` | Frontend Code Gen, Live Worker Monitor, Code Review UI & Telemetry Dashboard |
+| **2204012302** | **Kübra Hepcan** | Developer | Frontend Agent · `qwen2.5-coder:7b` | Frontend Code Gen, Live Worker Monitor, Code Review UI & Telemetry Dashboard |
 | **2204012303** | **Berat İnan** | Developer | Testing Agent · `deepseek-coder:6.7b` | Pytest Test Gen, Automated Unit/E2E Test Suite, Model Benchmarking & CI Quality Gate |
 
 ---
@@ -153,7 +153,7 @@ Pull the canonical models mapped in [`config/agents_config.json`](config/agents_
 ```bash
 ollama pull qwen2.5:7b            # Master Agent (Eren Görkem Çolak)
 ollama pull qwen2.5-coder:7b      # Backend Agent (İrem Yılmaz)
-ollama pull qwen2.5-coder:3b      # Frontend Agent (Kübra Hepcan)
+ollama pull qwen2.5-coder:7b      # Frontend Agent (Kübra Hepcan; 3b yerine, 5 Aralık)
 ollama pull llama3.2:3b           # Database Agent (Mahmut Karaalioğlu)
 ollama pull deepseek-coder:6.7b   # Testing Agent (Berat İnan)
 ollama pull phi4-mini:3.8b        # Integration Agent (Elif Yılmaz)

@@ -1,7 +1,7 @@
 """
 Frontend Specialist Agent implementation.
 Generates a self-contained HTML/CSS/JS page with local Ollama inference
-(default: qwen2.5-coder:3b).
+(default: qwen2.5-coder:7b since Dec 5; FRONTEND_AGENT_MODEL overrides it, e.g. back to 3b).
 
 S3-03 (Kübra Hepcan):
 - Sends a structured prompt to local Ollama and expects one ```html code block.
@@ -54,6 +54,12 @@ def _env_int(name: str, default: int, minimum: int = 1) -> int:
     except ValueError:
         return default
 
+
+# S5-03 (Dec 5): qwen2.5-coder:7b replaces 3b. Measured on the frontend worker (RTX 5050, 8 GB):
+# library page with the 8192 context in 22-37 s, 100% GPU, 5.0 GB, accepted with no correction and every
+# contract endpoint used (3b needed 2 corrections and still left out the return action).
+# The worker reads FRONTEND_AGENT_MODEL from .env; the Master passes the model from agents_config.json.
+DEFAULT_MODEL = "qwen2.5-coder:7b"
 
 # S5-03 (Nov 26 test): 2048 output tokens cut the page before </body></html>.
 DEFAULT_NUM_PREDICT = 4096
@@ -687,7 +693,7 @@ class FrontendAgent(BaseAgent):
     """Specialized Agent for Frontend UI/UX development."""
 
     def __init__(self, agent_id: str = None, name: str = "Frontend Specialist Agent",
-                 model_name: str = "qwen2.5-coder:3b", use_ollama: Optional[bool] = None,
+                 model_name: Optional[str] = None, use_ollama: Optional[bool] = None,
                  ollama_host: Optional[str] = None, timeout: Optional[float] = None,
                  fallback_enabled: Optional[bool] = None,
                  llm_client: Optional[Callable[[str], str]] = None,
@@ -698,6 +704,8 @@ class FrontendAgent(BaseAgent):
             context_capacity=95.0,
             specialties=["frontend", "ui_ux", "react", "css_design_system"]
         )
+        # explicit argument (Master: agents_config.json) > FRONTEND_AGENT_MODEL (.env, worker) > DEFAULT_MODEL
+        model_name = (model_name or os.getenv("FRONTEND_AGENT_MODEL", "").strip() or DEFAULT_MODEL)
         super().__init__(agent_id=agent_id, name=name, model_name=model_name, capability_profile=profile)
         self.use_ollama = _env_flag("FRONTEND_AGENT_USE_OLLAMA", True) if use_ollama is None else use_ollama
         self.ollama_host = (ollama_host or os.getenv("OLLAMA_HOST", "http://localhost:11434")).rstrip("/")
