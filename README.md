@@ -188,6 +188,7 @@ Tesseract is found in its default folder, on `PATH` or through `TESSERACT_CMD`; 
 | `MASTER_SMOKE_REPAIR` / `MASTER_SMOKE_REPAIR_ROUNDS` | `true` / `1` | Sends smoke failures back to the Backend agent for 1-3 rounds and keeps the best version. |
 | `MASTER_SAFETY_NET` | `true` | Uses the Master's implementation for endpoints that still fail. |
 | `MASTER_PAGE_BROWSER_CHECK` | `true` | Opens the page in a headless browser (needs `MASTER_SMOKE_TEST=true`). Without Edge / Chrome it is skipped. |
+| `MASTER_FINAL_REVIEW` | `true` | After delivery, re-runs the Integration agent's rule-based checks (contract, fallback template, stubs, undefined names) on the delivered folder; the Quality tab shows this first. |
 | `MASTER_BROWSER_PATH` | *(auto)* | Path to `msedge.exe` / `chrome.exe` when it is not in the usual place. |
 | `MASTER_TOOL_TEMPLATE` | `true` | Serves the Master's tested page for known games and tools. Set it to `false` to keep a usable agent page. |
 | `MASTER_ANALYZER_TIMEOUT` | `300` | Seconds the planner model (qwen2.5:7b) may take. Requests with a document get at least 420. |

@@ -215,6 +215,8 @@ def review_view(report: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
 def review_mode_text(view: Dict[str, Any]) -> tuple:
     """(text, color) saying who reviewed the code: the model, or only the static checks."""
     mode = view.get("mode")
+    if mode == "final":
+        return "Teslim edilen paketin son kontrolü (onarımdan sonra, kural tabanlı)", "#60A5FA"
     if mode == "llm" and view.get("model"):
         return f"Model incelemesi: {view['model']}", "#34D399"
     if mode == "fallback":
@@ -333,14 +335,24 @@ def render_task_attempts(st: Any, task_id: str, rows_by_task: Dict[str, List[Dic
 
 
 def render_review_panel(st: Any, report: Dict[str, Any], history: Iterable[Any]) -> None:
-    """Section 'Kod inceleme sonuçları': Integration findings table + warning cards."""
-    view = review_view(find_review_report(history))
+    """Section 'Kod inceleme sonuçları': Integration findings table + warning cards.
+
+    S5 (5 Dec): the Integration task reviews the agents' files before the Master repairs them. When the report
+    has ``final_review`` (the same checks on the delivered package) that is shown first; the agent's review
+    (with the model's findings) stays below in an expander."""
+    first = review_view(find_review_report(history))
+    final = review_view((report or {}).get("final_review"))
+    view = final or first
     cards = warning_cards(view, (report or {}).get("conflicts"))
     st.markdown('<div class="section-title">Kod inceleme sonuçları</div>', unsafe_allow_html=True)
     if view is None:
         st.caption("Bu çalıştırmada Integration Agent incelemesi yapılmadı (ya da sonucu alınamadı).")
     else:
         st.markdown(review_table_html(view), unsafe_allow_html=True)
+    if final is not None and first is not None:
+        txt, _color = REVIEW_STYLE.get(first["status"], REVIEW_STYLE["PENDING"])
+        with st.expander(f"Integration Agent'ın ilk incelemesi (ajan çıktıları, onarımdan önce): {txt}"):
+            st.markdown(review_table_html(first), unsafe_allow_html=True)
     if cards:
         st.markdown(f'<div class="section-title">Uyarılar ({len(cards)})</div>', unsafe_allow_html=True)
         for card in cards:

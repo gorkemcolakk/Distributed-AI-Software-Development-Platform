@@ -77,8 +77,10 @@ class TestManifestAfterTheMastersChanges(unittest.TestCase):
                        "description": "Backend API for the app", "dependencies": [], "required_specialty": "backend"},
                       {"task_id": "task-fe-1", "title": "Sayfa", "category": "FRONTEND",
                        "description": "Web page for the app", "dependencies": [], "required_specialty": "frontend"}]}
+        # the final review (test_final_review) would set the delivered backend's review again; here only the hash
         with patch.dict(os.environ, {"MASTER_SMOKE_TEST": "true", "MASTER_SMOKE_REPAIR": "false",
-                                     "MASTER_SAFETY_NET": "true", "MASTER_PAGE_BROWSER_CHECK": "false"}):
+                                     "MASTER_SAFETY_NET": "true", "MASTER_PAGE_BROWSER_CHECK": "false",
+                                     "MASTER_FINAL_REVIEW": "false"}):
             report = orch.process_requirement("Kütüphane", "Kütüphane")
         self.assertEqual(report["delivery"]["source"], "master")
         ws = Path(report["workspace_path"])
