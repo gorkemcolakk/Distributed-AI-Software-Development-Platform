@@ -162,6 +162,27 @@ def test_create_and_list_pets():
         self.assertEqual(out["validation_retries"], 1)
         self.assertIn("from backend_t_1 import app", out["generated_code"])
 
+    def test_testing_template_keeps_its_fallback_label(self):
+        """When Ollama does not answer, TestingAgent returns its labelled template; the delegated result must
+        stay labelled so the Master's remote fallback guard (#63) does not accept it as model output."""
+        from src.agents.testing_agent import OllamaCallError as TestingOllamaCallError
+        from src.master.orchestrator import FALLBACK_MODES, _generation_mode
+
+        def no_ollama(prompt):
+            raise TestingOllamaCallError("connection refused", error_type="CONNECTION_REFUSED")
+
+        agent = BackendAgent(llm_client=no_ollama, use_ollama=True)
+        result = agent.execute_task({
+            "task_id": "t-qa", "title": "API tests", "category": "TESTING", "description": "Test pets API",
+            "dependencies": [], "context_artifacts": {"shared_contract": CONTRACT},
+        })
+        self.assertEqual(result.status, "SUCCESS", result.error_message)  # a labelled template, not a crash
+        out = result.output_artifacts
+        self.assertEqual(out["synthesis_mode"], "safe_fallback")
+        self.assertIn("CONNECTION_REFUSED", out["fallback_reason"])
+        self.assertIn(_generation_mode(result), FALLBACK_MODES)
+        self.assertTrue(out["files"][0]["filename"].startswith("test_"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -723,6 +723,12 @@ def delete_item(item_id: str, current_user: Optional[Dict[str, Any]] = Depends(g
             )
             try:
                 result = testing._process(task, logs)
+                if result.get("generation_mode") != "ollama" or not result.get("files"):
+                    # Ollama did not answer: TestingAgent returned its labelled template, which has no files.
+                    # Use this agent's labelled fallback below, so the Master's remote fallback guard (#63)
+                    # sees safe_fallback instead of a crash on result["files"].
+                    reason = result.get("fallback_reason") or result.get("generation_mode") or "NO_FILES"
+                    raise TestingOllamaCallError(f"TestingAgent returned a template ({reason})", error_type=reason)
                 code = result["files"][0]["content"]
                 filename = result["files"][0]["filename"]
                 written_path = result.get("written_path")
