@@ -109,12 +109,12 @@ class TestMachineLabel(unittest.TestCase):
 
 
 class _Tags(BaseHTTPRequestHandler):
-    """Fake Ollama: only qwen2.5-coder:3b (Frontend) and llama3.2:3b (Database) are installed."""
+    """Fake Ollama: only qwen2.5-coder:7b (Frontend since Dec 5, and Backend) and llama3.2:3b (Database) are installed."""
 
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(json.dumps({"models": [{"name": "qwen2.5-coder:3b"}, {"name": "llama3.2:3b"}]}).encode())
+        self.wfile.write(json.dumps({"models": [{"name": "qwen2.5-coder:7b"}, {"name": "llama3.2:3b"}]}).encode())
 
     def log_message(self, *args):
         pass
@@ -167,9 +167,9 @@ class TestAgentCardStatus(unittest.TestCase):
         cards = self._cards()
         for name in ("Integration", "Frontend", "Backend", "Database", "Testing"):
             self.assertEqual(cards[name][0], "ONLINE - IDLE", name)
-        self.assertFalse(cards["Frontend"][1])
-        self.assertFalse(cards["Database"][1])
-        for name in ("Integration", "Backend", "Testing"):
+        for name in ("Frontend", "Backend", "Database"):
+            self.assertFalse(cards[name][1], name)
+        for name in ("Integration", "Testing"):
             self.assertTrue(cards[name][1], name)
 
     def test_ollama_down_local_agents_still_online_in_backup_mode(self):
