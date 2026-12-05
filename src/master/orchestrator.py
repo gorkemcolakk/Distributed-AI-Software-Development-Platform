@@ -717,6 +717,7 @@ class MasterOrchestrator:
         artifact_sources_by_path: Dict[str, List[str]] = {}
         schema_detector = SchemaConflictDetector()
         run_conflicts: List[Dict[str, Any]] = []
+        integration_review: Optional[Dict[str, Any]] = None  # the Integration agent's report (before the repair)
 
         self._db(db_manager.upsert_agents, self.evaluator.registered_agents)
         self._db(db_manager.create_run, run_id, project_title,
@@ -925,6 +926,8 @@ class MasterOrchestrator:
 
                     # Update SQLite review_status on output_files after IntegrationAgent inspects them
                     if category == TaskCategory.INTEGRATION and isinstance(artifacts_dict, dict):
+                        if artifacts_dict.get("status") in ("APPROVED", "REVIEW_REQUIRED", "REJECTED"):
+                            integration_review = artifacts_dict  # a review report, not another agent's output
                         review_map: Dict[str, str] = {}
                         for p in artifacts_dict.get("inspected_files") or []:
                             review_map[p] = "APPROVED"
@@ -1065,6 +1068,7 @@ class MasterOrchestrator:
             # the agents' rows in output_files carry the hash of what they wrote; the Master may have changed it
             self._db(db_manager.refresh_output_file_hashes, run_id,
                      {m["relative_path"]: (m["size_bytes"], m["sha256_hash"]) for m in artifact_manifest["manifests"]})
+        final_review = self._final_review(workspace, contract, run_id, integration_review)
         smoke_ms = _ms(time.perf_counter() - checks_t0)
         tests_t0 = time.perf_counter()
         generated_tests_result = self._generated_tests(workspace)
@@ -1100,6 +1104,8 @@ class MasterOrchestrator:
             "page_check": page_result,
             # S5 (4 Dec): size + SHA-256 of every delivered file, built after the Master's last change
             "artifact_manifest": artifact_manifest,
+            # S5 (5 Dec): Elif's rule-based review of the delivered package (the Integration task ran before the repair)
+            "final_review": final_review,
             # S5-01: where the time went (planning vs execution vs checks) and each task's start / end
             "telemetry": telemetry,
             # S5-06: how many of the generated tests pass against the generated backend (same opt-in)
@@ -1431,6 +1437,51 @@ class MasterOrchestrator:
         except Exception as exc:  # the browser check must never break the run report
             logger.warning("Browser page check failed: %s", exc)
             return dict(page_result, browser={"status": "SKIPPED", "reason": f"tarayıcı kontrolü çalışmadı: {exc}"})
+
+    def _final_review(self, workspace, contract, run_id: str,
+                      integration_review: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """
+        S5 (5 Dec): the Integration task runs inside the DAG, BEFORE the Master repairs the backend and writes
+        its page, so its verdict describes files that are no longer delivered (a working app could show
+        REJECTED). After the last change the Master runs the same rule-based checks (contract, fallback template,
+        stubs, undefined names; no model, no network) on the delivered folder with
+        IntegrationAgent.verify_final_package and keeps the first review for comparison.
+        MASTER_FINAL_REVIEW=false switches it off. Must never break the run report.
+        """
+        if workspace is None or os.environ.get("MASTER_FINAL_REVIEW", "true").strip().lower() in (
+                "0", "false", "no", "off"):
+            return None
+        try:
+            from src.agents.integration_agent import IntegrationAgent
+            reviewer = IntegrationAgent(agent_id="master-final-review", name="Master final review")
+            # the agent's replaced files kept under ajan_ciktilari/ are not part of the app
+            files = {p: c for p, c in reviewer._read_package_dir(workspace.path).items()
+                     if not p.startswith(AGENT_COPY_DIR + "/")}
+            if "index.html" in files:
+                # GET / serves index.html; other pages (the agent's page the Master replaced) are not opened
+                files = {p: c for p, c in files.items() if p == "index.html" or not p.lower().endswith((".html", ".htm"))}
+            if not files:
+                return None
+            report = reviewer.verify_final_package(files, shared_contract=contract,
+                                                   previous_report=integration_review, run_id=run_id)
+            result = report.model_dump(mode="json")
+            result["review_mode"] = "final"
+            result["first_review_status"] = (integration_review or {}).get("status")
+            statuses: Dict[str, str] = {p: "APPROVED" for p in files}
+            for f in result.get("findings") or []:
+                path = f.get("file_path")
+                if path in statuses:
+                    if f.get("severity") == "CRITICAL":
+                        statuses[path] = "REJECTED"
+                    elif f.get("severity") == "WARNING" and statuses[path] != "REJECTED":
+                        statuses[path] = "REVIEW_REQUIRED"
+            self._db(db_manager.update_output_file_reviews, run_id, statuses)
+            logger.info("Final review of the delivered package: %s (%d findings)", result.get("status"),
+                        len(result.get("findings") or []))
+            return result
+        except Exception as exc:
+            logger.warning("Final review failed: %s", exc)
+            return None
 
     @staticmethod
     def _generated_tests(workspace) -> Optional[Dict[str, Any]]:
