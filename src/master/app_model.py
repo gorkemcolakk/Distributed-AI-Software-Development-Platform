@@ -178,6 +178,19 @@ ACTION_LABELS = {
     "close": "Kapat", "reopen": "Yeniden aç", "resolve": "Çözüldü", "activate": "Etkinleştir",
     "deactivate": "Pasifleştir", "toggle": "Değiştir", "mark": "İşaretle", "check": "İşaretle",
 }
+# 6 Dec (event planning test): DELETE /events/{id}/attend kept the verb "attend", so the page showed two
+# "Katıl" buttons. The button that takes a link back says what it undoes.
+UNDO_LABELS = {
+    "attend": "Katılımı iptal et", "join": "Ayrıl", "participate": "Ayrıl", "enroll": "Kaydı sil",
+    "enrol": "Kaydı sil", "register": "Kaydı sil", "borrow": "İade et", "loan": "İade et", "checkout": "İade et",
+    "rent": "İade et", "like": "Beğeniyi geri al", "likes": "Beğeniyi geri al", "favorite": "Favorilerden çıkar",
+    "favorites": "Favorilerden çıkar", "follow": "Takibi bırak", "subscribe": "Abonelikten çık",
+    "book": "Rezervasyonu iptal et", "reserve": "Rezervasyonu iptal et", "vote": "Oyu geri al",
+    "apply": "Başvuruyu geri çek", "adopt": "Sahiplenmeyi iptal et",
+}
+UNDO_TEXTS = {"Ayrıl", "Kaydı sil", "İptal et", "Kaldır", "Takibi bırak", "Abonelikten çık", "Beğenme", "İade et"}
+
+
 ROLE_LABELS = {"create": "Ekle", "list": "Listele", "search": "Ara", "mine": "Benimkiler", "get": "Göster",
                "update": "Kaydet", "delete": "Sil", "unlink": "Kaldır", "link": "Ekle", "summary": "Özet",
                "me": "Profilim", "nested": "Göster", "close": "Kapat", "close_via": "Kapat", "state": "Güncelle"}
@@ -240,6 +253,36 @@ def action_label(verb: Optional[str], role: Optional[str] = None) -> str:
     return ROLE_LABELS.get(role or "", humanize(v) if v else "Gönder")
 
 
+def undo_label(verb: Optional[str]) -> str:
+    """Button text of an endpoint that takes a link back (DELETE /events/{id}/attend -> "Katılımı iptal et")."""
+    v = ident(verb or "") if verb else ""
+    for key in (v, _verb_stem(v) if v else ""):
+        if key in UNDO_LABELS:
+            return UNDO_LABELS[key]
+    label = action_label(verb, "unlink")
+    return label if label in UNDO_TEXTS else ROLE_LABELS["unlink"]
+
+
+def short_title(text: Any, limit: int = 60) -> str:
+    """
+    6 Dec: the UI used the first 60 characters of the requirement as the project title, so the page header and
+    the zip read "Etkinlik planlama: kullanıcılar kayıt olup giriş yapsın, etk". The title is the requirement's
+    first clause (before ':', '.', ',', ';', ' - ' or a new line) when that is a name, otherwise its first
+    words up to the limit, never cut inside a word.
+    """
+    text = " ".join(str(text or "").split())
+    if not text:
+        return ""
+    clause = re.split(r"\s*(?::|;|,|\.(?:\s|$)|\s[-–—]\s)\s*", text, maxsplit=1)[0].strip()
+    if 3 <= len(clause) <= limit:
+        text = clause
+    elif len(text) > limit:
+        cut = text[:limit + 1]
+        text = cut[:cut.rfind(" ")] if " " in cut else text[:limit]
+        text = text.rstrip(" ,;:-")
+    return text[:1].upper() + text[1:]
+
+
 def singular_label(label: str) -> str:
     return _singular_tr(label)
 
@@ -258,7 +301,9 @@ def endpoint_label(model: "AppModel", ep: Dict[str, Any]) -> str:
         return info.get("label") or humanize(table)
     if role == "link":
         return action_label(ep.get("verb") or singular(ep.get("link") or ""), "link")
-    if role in ("close", "close_via", "state", "unlink"):
+    if role == "unlink":
+        return undo_label(ep.get("verb"))
+    if role in ("close", "close_via", "state"):
         return action_label(ep.get("verb"), role)
     if role == "nested":
         return (model.tables.get(ep.get("link") or "") or {}).get("label") or ROLE_LABELS["nested"]

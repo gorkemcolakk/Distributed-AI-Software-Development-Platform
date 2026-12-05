@@ -189,7 +189,8 @@ def _page_model(contract: Dict[str, Any]) -> Dict[str, Any]:
         for fk, target in info["links"].items():  # the backend adds the linked name as "book" next to book_id
             labels.setdefault(singular(target), field_label(fk))
         tables[table] = {"label": info["label"], "labels": labels, "main": main, "one": singular(table),
-                         "state": info["state_field"], "visibility": info["visibility"], "links": info["links"]}
+                         "state": info["state_field"], "visibility": info["visibility"], "links": info["links"],
+                         "membership": bool(info.get("membership"))}
         for name, label in labels.items():
             fields.setdefault(name, label)
     fields.update({"q": "Ara", "query": "Ara", "search": "Ara", "username": "Kullanıcı adı", "password": "Parola",
@@ -209,7 +210,7 @@ def _page_model(contract: Dict[str, Any]) -> Dict[str, Any]:
         exclusive = role == "link" and bool(model.tables.get(ep.get("link") or "", {}).get("exclusive"))
         eps[f"{ep['method']} {ep['path']}"] = {"role": role, "table": ep.get("table"), "home": home,
                                                "link": ep.get("link"), "label": endpoint_label(model, ep),
-                                               "done": done, "exclusive": exclusive}
+                                               "done": done, "exclusive": exclusive, "fk": ep.get("fk")}
     return {"tables": tables, "eps": eps, "fields": fields, "kind": contract.get("kind") or "data",
             "inactive": list(INACTIVE_STATES)}
 
@@ -230,7 +231,8 @@ def page_skeleton(contract: Optional[Dict[str, Any]], title: str, requirement: s
         "model": _page_model(contract),
         "tool": {"name": tool, "title": tool_pages.tool_title(tool, f"{title} {requirement}")} if tool else None,
     }
-    safe_title = html_lib.escape(title or "Uygulama")
+    from src.master.app_model import short_title
+    safe_title = html_lib.escape(short_title(title) or "Uygulama")
     # "</" inside the JSON would end the <script> block early
     contract_json = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
     tool_code = tool_pages.tool_js(tool, f"{title} {requirement}").replace("</", "<\\/") if tool else ""
@@ -394,6 +396,24 @@ function linkActions(home, eps) {
   return out;
 }
 
+// 6 Dec (event planning test): rows of every list, by table. A loan / attendance row whose backend returns only
+// event_id shows the event's name, and an event the user already joined shows "Katılımı iptal et", not "Katıl".
+const ROWS = {};
+const NAME_KEYS = ["title", "name", "username", "full_name"];
+function nameOf(table, id) {
+  const r = (ROWS[table] || []).find(x => x && String(x.id) === String(id));
+  if (!r) return null;
+  const key = [tableInfo(table).main].concat(NAME_KEYS).find(k => k && r[k] !== undefined && r[k] !== null && r[k] !== "");
+  return key ? String(r[key]) : null;
+}
+// true / false when the user's rows of the link table are loaded (a private table lists only the user's rows),
+// null when the page cannot tell (then both buttons stay)
+function joined(link, fk, id) {
+  if (!link || !fk || !(link in ROWS) || tableInfo(link).visibility !== "private") return null;
+  const state = tableInfo(link).state || "durum";
+  return ROWS[link].some(x => x && String(x[fk]) === String(id) && !(MODEL.inactive || []).includes(String(x[state] ?? "")));
+}
+
 // One row: the main field (title / name, or the linked thing's name) as heading, the state as a badge,
 // the other filled fields with their Turkish names; ids, owners, passwords and tokens are not shown.
 function rowView(row, actions, table) {
@@ -403,14 +423,19 @@ function rowView(row, actions, table) {
   const shownKeys = plain.filter(([k]) => !(k.endsWith("_id") && row[k.slice(0, -3)] !== undefined));
   const linkedName = Object.keys(t.links || {}).map(fk => fk.slice(0, -3)).find(k => row[k] !== undefined && row[k] !== null);
   let headKey = t.main && row[t.main] !== undefined && row[t.main] !== null && row[t.main] !== "" ? t.main : linkedName;
+  let head = headKey ? String(row[headKey]) : null;
+  if (!headKey) {  // the backend sent only event_id: the event's name from the events list
+    const fk = Object.keys(t.links || {}).find(k => nameOf(t.links[k], row[k]));
+    if (fk) { headKey = fk; head = nameOf(t.links[fk], row[fk]); }
+  }
   if (!headKey) headKey = (shownKeys.find(([k]) => k !== t.state && k !== "durum") || [null])[0];
-  const head = headKey ? String(row[headKey]) : "#" + row.id;
+  if (head === null) head = headKey ? String(row[headKey]) : "#" + row.id;
   const stateKey = t.state && row[t.state] !== undefined ? t.state : (row.durum !== undefined ? "durum" : null);
   const title = el("strong", { textContent: head });
   const top = el("div", { className: "row-top" }, [title]);
   if (stateKey && row[stateKey] !== null && row[stateKey] !== "") top.append(el("span", { className: "badge", textContent: String(row[stateKey]) }));
   const meta = shownKeys.filter(([k]) => k !== headKey && k !== stateKey)
-    .map(([k, v]) => fieldLabel(k, table) + ": " + (k.endsWith("_id") ? "#" + v : v));
+    .map(([k, v]) => fieldLabel(k, table) + ": " + (k.endsWith("_id") ? (nameOf((t.links || {})[k], v) || "#" + v) : v));
   const li = el("li", {}, [top, el("div", { className: "meta", textContent: meta.join(" · ") })]);
   if (actions.length && row.id !== undefined) {
     const box = el("div", { className: "row-actions" });
@@ -420,7 +445,15 @@ function rowView(row, actions, table) {
       const role = info(ep).role;
       if (state !== undefined && (state === info(ep).done || (role === "close" && (MODEL.inactive || []).includes(state)))) continue;
       if (info(ep).exclusive && state !== undefined && state !== null && state !== "müsait") continue;  // already out
-      const fields = bodyFields(ep).filter(f => f !== ep.idField);
+      const linkTable = ["link", "unlink"].includes(role) ? info(ep).link : (ep.idField ? info(ep).table : null);
+      if (linkTable && tableInfo(linkTable).membership) {
+        const done = joined(linkTable, info(ep).fk || ep.idField, row.id);
+        if (done === true && role !== "unlink") continue;  // already joined: no second "Katıl"
+        if (done === false && role === "unlink") continue;  // not joined: nothing to cancel
+      }
+      // POST /events/{id}/attend {event_id}: the event is this row, the user is not asked for its number
+      const selfField = params(ep.path).length ? bodyFields(ep).find(f => f === info(ep).fk || f === singular(table) + "_id") : null;
+      const fields = bodyFields(ep).filter(f => f !== ep.idField && f !== selfField);
       const form = el("form", {}, fields.map(f => input(f, info(ep).link || table, role === "update" ? row[f] : undefined)));
       form.append(el("button", { type: "submit", textContent: opName(ep), className: ep.method === "DELETE" ? "danger" : "" }));
       const out = el("div", { className: "nested", hidden: true });
@@ -429,6 +462,7 @@ function rowView(row, actions, table) {
         try {
           let body = ep.method === "GET" || ep.method === "DELETE" ? undefined : readForm(form, fields);
           if (ep.idField) body = Object.assign(body || {}, { [ep.idField]: row.id });
+          if (selfField && body !== undefined) body[selfField] = row.id;
           const res = await api(ep.method, ep.idField ? ep.path : fill(ep.path, row), body);
           if (ep.method === "GET") {
             const rows = toRows(res);
@@ -450,16 +484,29 @@ function rowView(row, actions, table) {
 
 const toRows = (data) => Array.isArray(data) ? data : (data && typeof data === "object" ? (Object.values(data).find(Array.isArray) || [data]) : []);
 const LISTS = [];
-async function loadList(list, query) {
+async function fetchList(list, query) {
   const ep = query && list.searchEp ? list.searchEp : list.ep;
   const qs = query && Object.keys(query).length ? "?" + new URLSearchParams(query).toString() : "";
   try {
     const rows = toRows(await api("GET", ep.path + qs));
-    list.ul.replaceChildren(...rows.map(r => rowView(r, list.actions, list.home)));
-    if (!rows.length) list.ul.append(el("li", { className: "meta", textContent: query ? "Sonuç yok." : "Henüz kayıt yok." }));
-  } catch (err) { list.ul.replaceChildren(el("li", { className: "meta", textContent: "Yüklenemedi: " + err.message })); }
+    if (!query) ROWS[list.home] = rows;
+    return rows;
+  } catch (err) { return err; }
 }
-async function loadAll() { for (const list of LISTS) await loadList(list); }
+function showList(list, rows, query) {
+  if (rows instanceof Error) {
+    list.ul.replaceChildren(el("li", { className: "meta", textContent: "Yüklenemedi: " + rows.message }));
+    return;
+  }
+  list.ul.replaceChildren(...rows.map(r => rowView(r, list.actions, list.home)));
+  if (!rows.length) list.ul.append(el("li", { className: "meta", textContent: query ? "Sonuç yok." : "Henüz kayıt yok." }));
+}
+async function loadList(list, query) { showList(list, await fetchList(list, query), query); }
+async function loadAll() {
+  const results = [];
+  for (const list of LISTS) results.push(await fetchList(list));
+  LISTS.forEach((list, i) => showList(list, results[i]));
+}
 
 // 4 Dec: a game / tool saves each finished result: its outcome's names (winner, score, result...) are mapped
 // onto the contract's own request fields, so it lands in whatever table the planner made

@@ -174,7 +174,8 @@ def run_note(project_title: str, backend: Optional[str], tests: List[str], auth:
         first = "Kayıt olun, giriş yapın ve uygulamayı kullanın."
     else:
         first = "Uygulamayı kullanın."
-    lines = [f"# {project_title}", "",
+    from src.master.app_model import short_title
+    lines = [f"# {short_title(project_title) or project_title}", "",
              "Bu klasör Distributed AI Software Development Platform tarafından üretildi.", "",
              "## Çalıştırma", "",
              "1. Python 3.10 ya da üstü kurulu olmalı.",
