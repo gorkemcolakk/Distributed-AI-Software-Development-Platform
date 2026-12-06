@@ -65,6 +65,29 @@ AGENT_URL_ENV_VARS: Dict[str, str] = {
 }
 
 
+# S5 (6 Dec): roles whose task can take longer than WORKER_HTTP_TIMEOUT (180 s). The frontend agent asks its model
+# up to 3 times for one page and the testing agent runs validation retries; on 5-6 Dec both were cut at 180 s while
+# the worker was still working. Override per role with WORKER_HTTP_TIMEOUT_<ROLE>.
+ROLE_TIMEOUT_DEFAULTS: Dict[str, float] = {"integration": 300.0, "testing": 300.0, "frontend": 300.0}
+# S5 (6 Dec): after a timeout the Master asked the worker again and got 409 DUPLICATE_TASK because the first
+# request was still running. The worker caches the finished result per (run_id, task_id), so the proxy waits and
+# asks again until that cached answer comes back (no second model run).
+DUPLICATE_POLL_SECONDS = 10.0
+
+
+def role_timeout(agent_id: Optional[str]) -> Optional[float]:
+    """Seconds this role may take (env WORKER_HTTP_TIMEOUT_<ROLE> or ROLE_TIMEOUT_DEFAULTS), None for other roles."""
+    key = str(agent_id or "").lower()
+    for role, default in ROLE_TIMEOUT_DEFAULTS.items():
+        if role in key:
+            raw = (os.getenv(f"WORKER_HTTP_TIMEOUT_{role.upper()}") or "").strip()
+            try:
+                return float(raw) if raw else default
+            except ValueError:
+                return default
+    return None
+
+
 def get_remote_auth_token(override_token: Optional[str] = None) -> str:
     """Resolves Bearer token for worker communication from explicit value or environment."""
     if override_token is not None:
@@ -138,9 +161,17 @@ class RemoteAgentProxy(BaseAgent):
             if timeout is not None
             else os.getenv("WORKER_HTTP_TIMEOUT", str(DEFAULT_TASK_TIMEOUT_SECONDS))
         )
-        if timeout is None and "integration" in str(agent_id or "").lower():
-            # S5 (27 Nov): Integration's phi4-mini may use its own 150 s plus model loading; 180 s cut it off
-            self.timeout = max(self.timeout, float(os.getenv("WORKER_HTTP_TIMEOUT_INTEGRATION", "300")))
+        # S5 (27 Nov / 6 Dec): Integration, Testing and Frontend get longer than the 180 s default. This wait wins over
+        # the envelope's timeout_seconds (the Master's 180 s default), which used to cut it back to 180 s.
+        self.role_timeout: Optional[float] = None
+        if timeout is None:
+            extra = role_timeout(agent_id)
+            if extra is not None:
+                self.role_timeout = max(self.timeout, extra)
+                self.timeout = self.role_timeout
+        self.duplicate_poll_seconds = float(os.getenv("WORKER_DUPLICATE_POLL_SECONDS", str(DUPLICATE_POLL_SECONDS)))
+        self._sleep = time.sleep
+        self._last_timeout = self.timeout
         self.task_path = task_path if task_path.startswith("/") else f"/{task_path}"
         self.health_path = health_path if health_path.startswith("/") else f"/{health_path}"
         self.fallback_to_local = fallback_to_local
@@ -244,7 +275,9 @@ class RemoteAgentProxy(BaseAgent):
                 payload_dict[extra_key] = task[extra_key]
 
         self.last_envelope = payload_dict
-        effective_timeout = min(float(envelope.timeout_seconds), float(self.timeout))
+        effective_timeout = (float(self.role_timeout) if self.role_timeout is not None
+                             else min(float(envelope.timeout_seconds), float(self.timeout)))
+        self._last_timeout = effective_timeout
         use_a2a = self.use_a2a and self.agent_card is not None
         url = f"{self.endpoint_url}{a2a.SEND_MESSAGE_PATH if use_a2a else self.task_path}"
         logs = [
@@ -254,22 +287,7 @@ class RemoteAgentProxy(BaseAgent):
         ]
 
         try:
-            if use_a2a:
-                raw_response = a2a.result_payload_from_task(self._transport(
-                    "POST",
-                    url,
-                    a2a.build_send_message_request(payload_dict),
-                    self._headers(),
-                    effective_timeout,
-                ))
-            else:
-                raw_response = self._transport(
-                    "POST",
-                    url,
-                    payload_dict,
-                    self._headers(),
-                    effective_timeout,
-                )
+            raw_response = self._send_waiting_for_duplicate(url, payload_dict, use_a2a, effective_timeout, logs)
             result_contract = WorkerTaskResultContract_v1(
                 contract_version=str(raw_response.get("contract_version", CONTRACT_VERSION)),
                 run_id=raw_response.get("run_id", envelope.run_id),
@@ -336,6 +354,33 @@ class RemoteAgentProxy(BaseAgent):
                 execution_time_seconds=elapsed,
                 error_message=f"[{error_contract.error_code.value}] {error_contract.message}",
             )
+
+    def _send(self, url: str, payload_dict: Dict[str, Any], use_a2a: bool, timeout: float) -> Dict[str, Any]:
+        if use_a2a:
+            return a2a.result_payload_from_task(self._transport(
+                "POST", url, a2a.build_send_message_request(payload_dict), self._headers(), timeout))
+        return self._transport("POST", url, payload_dict, self._headers(), timeout)
+
+    def _send_waiting_for_duplicate(self, url: str, payload_dict: Dict[str, Any], use_a2a: bool,
+                                    timeout: float, logs: List[str]) -> Dict[str, Any]:
+        """
+        Sends the task. A 409 DUPLICATE_TASK means the worker is still running this (run_id, task_id) from an
+        earlier request (the Master timed out and asked again): wait and ask again until the worker answers with
+        its cached result, for at most `timeout` seconds; then the 409 is raised as before.
+        """
+        waited = 0.0
+        while True:
+            try:
+                return self._send(url, payload_dict, use_a2a, timeout)
+            except urllib.error.HTTPError as exc:
+                if exc.code != 409 or waited >= timeout or self.duplicate_poll_seconds <= 0:
+                    raise
+                if waited == 0:
+                    logs.append(f"[{self.name}] Worker is still running task '{payload_dict.get('task_id')}' from an "
+                                f"earlier request; waiting for its result (up to {round(timeout)}s).")
+                pause = min(self.duplicate_poll_seconds, timeout - waited)
+                self._sleep(pause)
+                waited += pause
 
     def _classify_exception(
         self,
@@ -406,7 +451,7 @@ class RemoteAgentProxy(BaseAgent):
                     task_id=task_id,
                     agent_id=self.agent_id,
                     error_code=WorkerErrorCode.TIMEOUT,
-                    message=f"Worker HTTP bağlantı/okuma zaman aşımı ({self.timeout}s)",
+                    message=f"Worker HTTP bağlantı/okuma zaman aşımı ({self._last_timeout}s)",
                     retryable=True,
                 )
             return WorkerErrorContract_v1(
@@ -424,7 +469,7 @@ class RemoteAgentProxy(BaseAgent):
                 task_id=task_id,
                 agent_id=self.agent_id,
                 error_code=WorkerErrorCode.TIMEOUT,
-                message=f"Worker HTTP zaman aşımı ({self.timeout}s)",
+                message=f"Worker HTTP zaman aşımı ({self._last_timeout}s)",
                 retryable=True,
             )
 
