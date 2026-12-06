@@ -94,7 +94,8 @@ def check_remote_backend_output(category: str, agent: Any, raw_files: List[Any])
     return f"[{WorkerErrorCode.CONTRACT_VIOLATION.value}] {agent.name} arka uç görevinde FastAPI uygulaması (.py) üretmedi"
 
 
-def check_testing_output(category: str, agent: Any, raw_files: List[Any]) -> Optional[str]:
+def check_testing_output(category: str, agent: Any, raw_files: List[Any],
+                         context: Optional[Dict[str, Any]] = None) -> Optional[str]:
     """
     S5 (4 Dec): the last of the category guards. When the TESTING task fails over to an agent that answers
     with something else (the Frontend agent writes ui_task_qa_1.html), there are no tests to run but the task
@@ -102,13 +103,31 @@ def check_testing_output(category: str, agent: Any, raw_files: List[Any]) -> Opt
     required, from a remote worker or a local agent alike (a page is never a test); otherwise
     CONTRACT_VIOLATION and the next agent is tried. No files at all (the Testing agent's labelled template)
     is left to the other checks.
+
+    S5 (6 Dec): in the course registration run the test file came from a failover agent and called
+    TestClient("http://localhost:8000") without importing the backend, so 0/4 tests could run. When the task's
+    context names the backend (code_under_test), a test file must import that module and pass the app to
+    TestClient (testing_agent.find_testclient_problems, the rule the agents check themselves since #93).
+    A test file that does not parse is left to pytest.
     """
     if category != "TESTING" or not raw_files:
         return None
-    for f in raw_files:
-        if isinstance(f, dict) and generated_tests.is_test_file(f.get("filename") or f.get("path") or ""):
+    tests = [f for f in raw_files
+             if isinstance(f, dict) and generated_tests.is_test_file(f.get("filename") or f.get("path") or "")]
+    if not tests:
+        return f"[{WorkerErrorCode.CONTRACT_VIOLATION.value}] {agent.name} test görevinde test dosyası (test_*.py) üretmedi"
+    from src.agents.testing_agent import find_testclient_problems
+    problems: List[str] = []
+    for f in tests:
+        try:
+            found = find_testclient_problems(str(f.get("content") or ""), context or {})
+        except SyntaxError:
             return None
-    return f"[{WorkerErrorCode.CONTRACT_VIOLATION.value}] {agent.name} test görevinde test dosyası (test_*.py) üretmedi"
+        if not found:
+            return None
+        problems.extend(found)
+    return (f"[{WorkerErrorCode.CONTRACT_VIOLATION.value}] {agent.name} test görevinde backend'i çalıştırmayan "
+            f"test yazdı: {problems[0]}")
 
 
 SKELETON_HEADER = "BACKEND SKELETON (complete it, keep the plumbing):"
@@ -556,7 +575,8 @@ class MasterOrchestrator:
                             is_successful = False
                             error_message = be_output_err
                     if is_successful:
-                        qa_output_err = check_testing_output(category, agent, raw_files)
+                        qa_output_err = check_testing_output(category, agent, raw_files,
+                                                             dispatch_task.get("context_artifacts") or {})
                         if qa_output_err is not None:
                             is_successful = False
                             error_message = qa_output_err
