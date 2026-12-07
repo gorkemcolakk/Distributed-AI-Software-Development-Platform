@@ -451,6 +451,22 @@ if "ui_theme" not in st.session_state:
     st.session_state.ui_theme = ui_theme.normalize(st.query_params.get(ui_theme.QUERY_KEY))
 THEME = st.session_state.ui_theme
 
+# Çalışma sürerken (8 Aralık): Streamlit'te herhangi bir girişe dokunmak sayfayı yeniden çalıştırır ve
+# süren orkestrasyonu yarıda keser (7 Aralık testinde kutuya yazı yazılınca run ABORTED oldu).
+# Düğmeye basınca önce bu işaret konur; sayfa girişler kapalı çizilir, iş bitince işaret kalkar.
+RUN_BUSY = bool(st.session_state.get("run_busy"))
+
+
+def _start_run():
+    st.session_state.run_busy = True
+
+
+def _run_notice(level, text):
+    """Çalışmayı uyarıyla bitirir: işaret kalkar, sayfa girişler açık yeniden çizilir, uyarı orada görünür."""
+    st.session_state.run_notice = (level, text)
+    st.session_state.run_busy = False
+    st.rerun()
+
 
 def _on_theme_switch():
     st.session_state.ui_theme = ui_theme.DARK if st.session_state.theme_switch else ui_theme.LIGHT
@@ -471,7 +487,7 @@ st.markdown("<style>" + ui_theme.css_variables(THEME) + "\n"
             + (ui_theme.light_overrides() if THEME == ui_theme.LIGHT else "") + "</style>", unsafe_allow_html=True)
 # sağ üstteki şalter (Streamlit üst çubuğunun yanında, sayfa kaydırılsa da yerinde kalır)
 st.toggle("🌙 Koyu mod" if THEME == ui_theme.DARK else "☀️ Açık mod", value=THEME == ui_theme.DARK,
-          key="theme_switch", on_change=_on_theme_switch, help="Açık / koyu tema")
+          key="theme_switch", on_change=_on_theme_switch, help="Açık / koyu tema", disabled=RUN_BUSY)
 st.markdown("""
 <style>
     @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;800&display=swap');
@@ -1550,9 +1566,9 @@ st.markdown('<div class="section-hint">Ne inşa etmek istediğinizi düz bir dil
             'ekleyin; Master Agent bunu görevlere bölüp uygun ajanlara dağıtır. Hızlı başlamak için bir örnek '
             'seçebilirsiniz.</div>', unsafe_allow_html=True)
 st.pills("Örnek gereksinimler", list(EXAMPLE_REQUIREMENTS), key="req_example", on_change=_use_example,
-         label_visibility="collapsed")
+         label_visibility="collapsed", disabled=RUN_BUSY)
 requirement_input = st.text_area(
-    "Gereksinim:", height=150, label_visibility="collapsed", key="req_text",
+    "Gereksinim:", height=150, label_visibility="collapsed", key="req_text", disabled=RUN_BUSY,
     placeholder="Örnek: Kullanıcıların hesap açabileceği, kitap arayabileceği bir kütüphane altyapısı istiyorum... "
                 "(Belge eklerseniz buraya kısa bir not yazabilir ya da boş bırakabilirsiniz.)")
 
@@ -1563,7 +1579,7 @@ if document_reader is not None:
                  if "max_upload_size" in inspect.signature(st.file_uploader).parameters else {})
     uploads = st.file_uploader(
         "📎 Proje belgesi ekle (isteğe bağlı)", type=[s.lstrip(".") for s in document_reader.SUPPORTED_SUFFIXES],
-        accept_multiple_files=True, key="req_files", **_size_arg,
+        accept_multiple_files=True, key="req_files", disabled=RUN_BUSY, **_size_arg,
         help="PDF, Word (.docx), TXT, MD ya da PNG/JPG. Belgenin metni gereksinim olarak Master Agent'a gider; "
              "taranmış (resim) sayfalar Tesseract OCR kuruluysa okunur.")
     for _up in uploads or []:
@@ -1593,54 +1609,60 @@ st.markdown(f'<div class="char-count{" warn" if _warn else ""}">{_count}</div>',
 if ENGINE_ERROR is not None:
     st.warning(f"Master Agent motoru yüklenemedi ({ENGINE_ERROR}). Sonuçlar DEMO VERİSİ olarak gösterilecek.")
 
-if st.button("🚀 Analiz et ve ajanlara dağıt", use_container_width=True, type="primary"):
-    run_title = None
-    if _readable:  # belge(ler) eklendi: not + belge metni tek gereksinim olur
-        run_title = document_reader.requirement_title(requirement_input or "", _readable)
-        requirement_input = document_reader.compose_requirement(requirement_input or "", _readable)
-    elif attachments and not (requirement_input or "").strip():
-        st.warning("📎 Eklenen belgeden metin okunamadı; belgenin altındaki uyarıya bakın ya da gereksinimi yazın.")
-        st.stop()
+st.button("🚀 Analiz et ve ajanlara dağıt", use_container_width=True, type="primary",
+          on_click=_start_run, disabled=RUN_BUSY)
+_notice = st.session_state.pop("run_notice", None)
+if _notice:
+    getattr(st, _notice[0])(_notice[1])
+if RUN_BUSY:
+    st.caption("⏳ Çalışma sürüyor: bitene kadar giriş alanları kilitli. Sayfayı yenilemeyin, sekmeyi kapatmayın.")
     try:
-        cleaned_req = validate_requirement_text(requirement_input) if ENGINE_ERROR is None else requirement_input.strip()
-        if not cleaned_req:
-            st.warning("✍️ Analiz için önce bir gereksinim metni girin, bir belge ekleyin ya da yukarıdan bir örnek seçin.")
-            st.stop()
-    except InputValidationError as val_err:
-        st.warning(f"⚠️ {val_err.reason}")
-        st.stop()
-
-    state.decomp, state.plan, state.decomp_label, state.decomp_demo = None, None, "", False
-    if ENGINE_ERROR is not None:  # motor yoksa eski etiketli 5 aşamalı ayrıştırma (DEMO)
-        with st.spinner("Master Agent gereksinimi ayrıştırıyor..."):
-            raw, d_demo, d_label = decompose_task(cleaned_req)  # S2-01: etiketli yerel/yedek ayrıştırma
-            try:
-                state.decomp = normalize_tasks(json.loads(raw), cleaned_req)
-            except Exception:
-                state.decomp = normalize_tasks({}, cleaned_req)
-                d_demo, d_label = True, "Ayrıştırma Hatası - Güvenli Yedek"
-            state.decomp_demo, state.decomp_label = d_demo, d_label
-    if ENGINE_ERROR is None:
-        live = st.status("Master Agent motoru çalışıyor...", expanded=True)
-        for _doc in _readable:
-            live.write(f"📎 Ekli belge: {_doc.name} ({_fmt(len(_doc.text))} karakter"
-                       + (f", {_doc.ocr_pages} sayfa OCR" if _doc.ocr_pages else "") + ")")
+        run_title = None
+        if _readable:  # belge(ler) eklendi: not + belge metni tek gereksinim olur
+            run_title = document_reader.requirement_title(requirement_input or "", _readable)
+            requirement_input = document_reader.compose_requirement(requirement_input or "", _readable)
+        elif attachments and not (requirement_input or "").strip():
+            _run_notice("warning", "📎 Eklenen belgeden metin okunamadı; belgenin altındaki uyarıya bakın ya da gereksinimi yazın.")
         try:
-            run_engine(cleaned_req, live, title=run_title)
-        except Exception as e:
-            live.update(label="Motor hata verdi", state="error")
-            safe_err = redact_secrets(f"{type(e).__name__}: {e}") if ENGINE_ERROR is None else f"{type(e).__name__}: {e}"
-            st.error(f"❌ Motor çalıştırılamadı: {safe_err}")
-            st.stop()
-        live.update(label="Motor çalıştırması bitti", state="complete")
-    else:
-        rep, meta = demo_report(cleaned_req)
-        state.report, state.meta, state.artifacts, state.snapshot = rep, meta, {}, {}
-        state.history, state.attempt_rows = [], {}
-        state.mode, state.elapsed, state.requirement = "demo", None, cleaned_req
-        state.log = build_log(rep, (), state.decomp_label, state.decomp_demo)
-    state.fresh = True
-    st.rerun()
+            cleaned_req = validate_requirement_text(requirement_input) if ENGINE_ERROR is None else requirement_input.strip()
+            if not cleaned_req:
+                _run_notice("warning", "✍️ Analiz için önce bir gereksinim metni girin, bir belge ekleyin ya da yukarıdan bir örnek seçin.")
+        except InputValidationError as val_err:
+            _run_notice("warning", f"⚠️ {val_err.reason}")
+
+        state.decomp, state.plan, state.decomp_label, state.decomp_demo = None, None, "", False
+        if ENGINE_ERROR is not None:  # motor yoksa eski etiketli 5 aşamalı ayrıştırma (DEMO)
+            with st.spinner("Master Agent gereksinimi ayrıştırıyor..."):
+                raw, d_demo, d_label = decompose_task(cleaned_req)  # S2-01: etiketli yerel/yedek ayrıştırma
+                try:
+                    state.decomp = normalize_tasks(json.loads(raw), cleaned_req)
+                except Exception:
+                    state.decomp = normalize_tasks({}, cleaned_req)
+                    d_demo, d_label = True, "Ayrıştırma Hatası - Güvenli Yedek"
+                state.decomp_demo, state.decomp_label = d_demo, d_label
+        if ENGINE_ERROR is None:
+            live = st.status("Master Agent motoru çalışıyor...", expanded=True)
+            for _doc in _readable:
+                live.write(f"📎 Ekli belge: {_doc.name} ({_fmt(len(_doc.text))} karakter"
+                           + (f", {_doc.ocr_pages} sayfa OCR" if _doc.ocr_pages else "") + ")")
+            try:
+                run_engine(cleaned_req, live, title=run_title)
+            except Exception as e:
+                live.update(label="Motor hata verdi", state="error")
+                safe_err = redact_secrets(f"{type(e).__name__}: {e}") if ENGINE_ERROR is None else f"{type(e).__name__}: {e}"
+                _run_notice("error", f"❌ Motor çalıştırılamadı: {safe_err}")
+            live.update(label="Motor çalıştırması bitti", state="complete")
+        else:
+            rep, meta = demo_report(cleaned_req)
+            state.report, state.meta, state.artifacts, state.snapshot = rep, meta, {}, {}
+            state.history, state.attempt_rows = [], {}
+            state.mode, state.elapsed, state.requirement = "demo", None, cleaned_req
+            state.log = build_log(rep, (), state.decomp_label, state.decomp_demo)
+        state.fresh = True
+        st.session_state.run_busy = False
+        st.rerun()
+    finally:  # bir istisna olsa da kilit takılı kalmasın
+        st.session_state.run_busy = False
 
 if not state.report:
     st.markdown(
