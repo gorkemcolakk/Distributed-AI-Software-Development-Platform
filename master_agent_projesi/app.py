@@ -671,11 +671,11 @@ def network_html(load=None, statuses=None):
         badge = a.get("badge", str(i + 2))
         model_label = a["short_name"]
         out.append(
-            f'<circle cx="{x}" cy="{y}" r="26" fill="{pal['card']}" stroke="{c}" stroke-width="2"/>'
+            f'<circle cx="{x}" cy="{y}" r="26" fill="{pal["card"]}" stroke="{c}" stroke-width="2"/>'
             f'<circle cx="{x}" cy="{y}" r="26" fill="none" stroke="{c}" class="ring"/>'
             f'<text x="{x}" y="{y + 5}" text-anchor="middle" fill="{ui_theme.ink(c, THEME)}" font-size="12" font-weight="800">{badge}</text>'
-            f'<text x="{x}" y="{y + 48}" text-anchor="middle" fill="{pal['text']}" font-size="12" font-weight="600">{model_label}</text>'
-            f'<text x="{x}" y="{y + 64}" text-anchor="middle" fill="{pal['muted']}" font-size="11">{sub}</text>')
+            f'<text x="{x}" y="{y + 48}" text-anchor="middle" fill="{pal["text"]}" font-size="12" font-weight="600">{model_label}</text>'
+            f'<text x="{x}" y="{y + 64}" text-anchor="middle" fill="{pal["muted"]}" font-size="11">{sub}</text>')
     out.append(f'<circle cx="400" cy="42" r="30" fill="{pal["card"]}" stroke="#818CF8" stroke-width="2.5"/>'
                '<circle cx="400" cy="42" r="30" fill="none" stroke="#818CF8" class="ring"/>'
                f'<text x="400" y="47" text-anchor="middle" fill="{ui_theme.ink("#818CF8", THEME)}" font-size="13" font-weight="800">MASTER</text>'
