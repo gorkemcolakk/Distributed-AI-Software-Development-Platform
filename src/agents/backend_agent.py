@@ -220,6 +220,10 @@ def validate_cross_category_output(category: str, code: str) -> Tuple[int, List[
     return validate_backend_code(code)
 
 
+DEFAULT_NUM_PREDICT = 2048
+PAGE_TASK_NUM_PREDICT = 4096
+
+
 class BackendAgent(BaseAgent):
     """Specialized Agent for Backend API & Business Logic development (with cross-category failover support)."""
 
@@ -247,12 +251,19 @@ class BackendAgent(BaseAgent):
         self.ollama_host = (ollama_host or os.getenv("OLLAMA_HOST", "http://localhost:11434")).rstrip("/")
         self.timeout = int(timeout or os.getenv("BACKEND_OLLAMA_TIMEOUT") or os.getenv("OLLAMA_TIMEOUT", "45"))
         self.num_ctx = int(num_ctx if num_ctx is not None else (os.getenv("BACKEND_NUM_CTX") or os.getenv("OLLAMA_NUM_CTX", "8192")))
-        self.num_predict = int(num_predict if num_predict is not None else (os.getenv("BACKEND_NUM_PREDICT") or os.getenv("OLLAMA_NUM_PREDICT", "2048")))
+        self.num_predict = int(num_predict if num_predict is not None else (os.getenv("BACKEND_NUM_PREDICT") or os.getenv("OLLAMA_NUM_PREDICT", str(DEFAULT_NUM_PREDICT))))
         self.use_ollama = _env_flag("BACKEND_AGENT_USE_OLLAMA", True) if use_ollama is None else use_ollama
         self.fallback_enabled = _env_flag("FALLBACK_ENABLED", True) if fallback_enabled is None else fallback_enabled
         self.output_dir = output_dir if output_dir is not None else os.getenv("BACKEND_AGENT_OUTPUT_DIR", "")
         self._injected_llm_client = llm_client
-        self.llm_client = llm_client or self._call_ollama
+        self._default_llm_client = self._call_ollama
+        self.llm_client = llm_client or self._default_llm_client
+
+    def _num_predict_for_category(self, category: str) -> int:
+        """Page (FRONTEND) tasks require 4096 output tokens so HTML is not truncated before </body></html>."""
+        if (category or "").strip().upper() == "FRONTEND":
+            return max(self.num_predict, PAGE_TASK_NUM_PREDICT)
+        return self.num_predict
 
     def _testing_specialist(self):
         # Imported here to avoid circular import between BackendAgent and TestingAgent
@@ -350,7 +361,7 @@ class BackendAgent(BaseAgent):
             "8. Output ONLY executable Python code enclosed in ```python ``` markdown fences.\n"
         )
 
-    def _call_ollama(self, prompt: str) -> str:
+    def _call_ollama(self, prompt: str, num_predict: Optional[int] = None) -> str:
         """Sends request to local Ollama model instance."""
         if not _is_ollama_reachable(self.ollama_host, timeout=1.0):
             raise OllamaCallError(
@@ -358,6 +369,7 @@ class BackendAgent(BaseAgent):
                 error_type="CONNECTION_REFUSED"
             )
 
+        effective_num_predict = self.num_predict if num_predict is None else int(num_predict)
         body = json.dumps({
             "model": self.model_name,
             "prompt": prompt,
@@ -366,7 +378,7 @@ class BackendAgent(BaseAgent):
                 "temperature": 0.2,
                 "seed": 42,
                 "num_ctx": self.num_ctx,
-                "num_predict": self.num_predict,
+                "num_predict": effective_num_predict,
             }
         }).encode("utf-8")
 
@@ -818,17 +830,22 @@ def delete_item(item_id: str, current_user: Optional[Dict[str, Any]] = Depends(g
         synthesis_mode = "ollama_inference"
         fallback_reason: Optional[str] = None
 
+        effective_num_predict = self._num_predict_for_category(category)
+
         if self.use_ollama:
             prompt = self._build_prompt(task)
             limits_info = (
                 f"model={self.model_name}, num_ctx={self.num_ctx}, "
-                f"num_predict={self.num_predict}, timeout={self.timeout}s, prompt_chars={len(prompt)}"
+                f"num_predict={effective_num_predict}, timeout={self.timeout}s, prompt_chars={len(prompt)}"
             )
             start_msg = f"[{self.name}] Sending prompt to local Ollama ({limits_info}) at {self.ollama_host}..."
             logs.append(start_msg)
             print(start_msg, flush=True)
             try:
-                raw_response = self.llm_client(prompt)
+                if self.llm_client == self._default_llm_client:
+                    raw_response = self._call_ollama(prompt, num_predict=effective_num_predict)
+                else:
+                    raw_response = self.llm_client(prompt)
                 extracted_code = extract_fenced_code(raw_response)
                 validate_cross_category_output(category, extracted_code)
                 code = extracted_code
@@ -854,10 +871,10 @@ def delete_item(item_id: str, current_user: Optional[Dict[str, Any]] = Depends(g
         else:
             fb_msg = (
                 f"[{self.name}] [FALLBACK] BACKEND_AGENT_USE_OLLAMA is false "
-                f"(model={self.model_name}, num_ctx={self.num_ctx}, num_predict={self.num_predict}). "
+                f"(model={self.model_name}, num_ctx={self.num_ctx}, num_predict={effective_num_predict}). "
                 "Generating deterministic code template."
             )
-            fallback_reason = f"BACKEND_AGENT_USE_OLLAMA is false (model={self.model_name}, num_ctx={self.num_ctx}, num_predict={self.num_predict})"
+            fallback_reason = f"BACKEND_AGENT_USE_OLLAMA is false (model={self.model_name}, num_ctx={self.num_ctx}, num_predict={effective_num_predict})"
             logs.append(fb_msg)
             print(fb_msg, flush=True)
             code = self._generate_fallback_for_category(task)

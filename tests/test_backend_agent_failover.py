@@ -183,6 +183,56 @@ def test_create_and_list_pets():
         self.assertIn(_generation_mode(result), FALLBACK_MODES)
         self.assertTrue(out["files"][0]["filename"].startswith("test_"))
 
+    def test_page_task_uses_4096_num_predict_while_backend_keeps_2048(self):
+        """FRONTEND (page) tasks must send num_predict=4096 to Ollama so HTML is not truncated at 2048 tokens."""
+        import io
+        import json
+
+        captured_bodies = []
+
+        def fake_urlopen(req, timeout=None):
+            payload = json.loads(req.data.decode("utf-8"))
+            captured_bodies.append(payload)
+            prompt_text = payload.get("prompt", "")
+            if "Turkish web page" in prompt_text:
+                reply = "```html\n<!DOCTYPE html><html lang=\"tr\"><head><meta charset=\"utf-8\"><title>Kitap</title></head><body><h1>Kitap</h1></body></html>\n```"
+            else:
+                reply = "```python\nfrom fastapi import FastAPI\napp = FastAPI()\n@app.get('/health')\ndef h():\n    return {'status': 'HEALTHY'}\n```"
+            raw = json.dumps({"response": reply}).encode("utf-8")
+            resp = io.BytesIO(raw)
+            resp.__enter__ = lambda s=resp: s
+            resp.__exit__ = lambda *args: False
+            return resp
+
+        env_clean = {k: v for k, v in os.environ.items() if k not in ("BACKEND_NUM_PREDICT", "OLLAMA_NUM_PREDICT")}
+        with patch.dict(os.environ, env_clean, clear=True), \
+                patch.object(backend_agent, "_is_ollama_reachable", return_value=True), \
+                patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            agent = BackendAgent(use_ollama=True, fallback_enabled=False)
+
+            fe_res = agent.execute_task({
+                "task_id": "t-fe-1",
+                "title": "Arayüz",
+                "category": "FRONTEND",
+                "description": "Kitap kulübü sayfası",
+                "dependencies": [],
+            })
+            be_res = agent.execute_task({
+                "task_id": "t-be-1",
+                "title": "API",
+                "category": "BACKEND",
+                "description": "Kitap kulübü API",
+                "dependencies": [],
+            })
+
+        self.assertEqual(fe_res.status, "SUCCESS", fe_res.error_message)
+        self.assertEqual(be_res.status, "SUCCESS", be_res.error_message)
+        self.assertEqual(len(captured_bodies), 2)
+        self.assertEqual(captured_bodies[0]["options"]["num_predict"], 4096)
+        self.assertEqual(captured_bodies[1]["options"]["num_predict"], 2048)
+        self.assertIn("num_predict=4096", " ".join(fe_res.logs))
+        self.assertIn("num_predict=2048", " ".join(be_res.logs))
+
 
 if __name__ == "__main__":
     unittest.main()
