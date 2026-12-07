@@ -25,6 +25,11 @@ try:  # çalıştırmanın dosyalarını proje adıyla zip olarak indirme
 except ImportError:  # app.py repo kökünden import edildiğinde (testler)
     from master_agent_projesi import run_export
 
+try:  # S5: açık / koyu tema
+    import theme as ui_theme
+except ImportError:  # app.py repo kökünden import edildiğinde (testler)
+    from master_agent_projesi import theme as ui_theme
+
 try:  # S5-03: seçilen run_id için state.db telemetri paneli
     import run_dashboard
 except ImportError:  # app.py repo kökünden import edildiğinde (testler)
@@ -440,14 +445,39 @@ if CONFIG_ERROR is not None:
     st.stop()
 
 # ==========================================
+# 2b. TEMA (açık / koyu): sağ üstteki şalter; seçim adres çubuğunda (?tema=acik) durur
+# ==========================================
+if "ui_theme" not in st.session_state:
+    st.session_state.ui_theme = ui_theme.normalize(st.query_params.get(ui_theme.QUERY_KEY))
+THEME = st.session_state.ui_theme
+
+
+def _on_theme_switch():
+    st.session_state.ui_theme = ui_theme.DARK if st.session_state.theme_switch else ui_theme.LIGHT
+    if st.session_state.ui_theme == ui_theme.LIGHT:
+        st.query_params[ui_theme.QUERY_KEY] = ui_theme.QUERY_LIGHT
+    else:
+        st.query_params.pop(ui_theme.QUERY_KEY, None)
+
+
+# Streamlit temayı çalıştırmanın başında gönderir: seçenek değiştiyse bir kez daha çalıştır ki tarayıcıya ulaşsın
+if ui_theme.apply_streamlit_theme(THEME):
+    st.rerun()
+
+# ==========================================
 # 3. TASARIM (CSS)
 # ==========================================
+st.markdown("<style>" + ui_theme.css_variables(THEME) + "\n"
+            + (ui_theme.light_overrides() if THEME == ui_theme.LIGHT else "") + "</style>", unsafe_allow_html=True)
+# sağ üstteki şalter (Streamlit üst çubuğunun yanında, sayfa kaydırılsa da yerinde kalır)
+st.toggle("🌙 Koyu mod" if THEME == ui_theme.DARK else "☀️ Açık mod", value=THEME == ui_theme.DARK,
+          key="theme_switch", on_change=_on_theme_switch, help="Açık / koyu tema")
 st.markdown("""
 <style>
     @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;800&display=swap');
 
     html, body, .stApp { font-family: 'Inter', 'Segoe UI', sans-serif; }
-    .stApp { background-color: #0B0F19; color: #E5E7EB; }
+    .stApp { background-color: var(--bg); color: var(--text); }
     /* Kayan ızgara */
     .stApp::before { content: ""; position: fixed; inset: 0; z-index: 0; pointer-events: none;
         background-image: linear-gradient(rgba(79,172,254,.07) 1px, transparent 1px), linear-gradient(90deg, rgba(79,172,254,.07) 1px, transparent 1px);
@@ -463,61 +493,61 @@ st.markdown("""
     header[data-testid="stHeader"] { background: transparent !important; z-index: 99999 !important; }
     .stDeployButton, [data-testid="stAppDeployButton"], [data-testid="stToolbarActions"] { display: none !important; }
     button[data-testid="stSidebarCollapseButton"], button[data-testid="collapsedControl"], [data-testid="stSidebarHeader"] button {
-        display: flex !important; visibility: visible !important; color: #4FACFE !important; background: #121828 !important; border: 1px solid #1F2937 !important; border-radius: 8px !important;
+        display: flex !important; visibility: visible !important; color: var(--primary) !important; background: var(--card) !important; border: 1px solid var(--border) !important; border-radius: 8px !important;
     }
     .block-container { padding-top: 2rem; max-width: 1200px; }
 
-    section[data-testid="stSidebar"] { background-color: #0A0E17; border-right: 1px solid #1F2937; }
+    section[data-testid="stSidebar"] { background-color: var(--bg-2); border-right: 1px solid var(--border); }
 
     .main-header { font-size: 2.8rem; font-weight: 800; letter-spacing: -0.02em;
-        background: linear-gradient(45deg, #00F2FE, #4FACFE); -webkit-background-clip: text; -webkit-text-fill-color: transparent; margin-bottom: 0.2rem; }
-    .sub-header { color: #8B949E; font-size: 1.05rem; margin-bottom: 1.8rem; }
-    .section-title { font-size: 1.15rem; font-weight: 600; color: #F3F4F6; margin: 1.6rem 0 0.8rem 0; }
+        background: linear-gradient(45deg, #00F2FE, var(--primary)); -webkit-background-clip: text; -webkit-text-fill-color: transparent; margin-bottom: 0.2rem; }
+    .sub-header { color: var(--muted); font-size: 1.05rem; margin-bottom: 1.8rem; }
+    .section-title { font-size: 1.15rem; font-weight: 600; color: var(--text); margin: 1.6rem 0 0.8rem 0; }
 
-    div[data-testid="stMetric"] { background-color: #121828; border: 1px solid #1F2937; border-radius: 12px; padding: 16px 20px; }
-    div[data-testid="stMetricValue"] { color: #4FACFE; font-weight: 700; font-size: 1.45rem !important; overflow: visible !important; white-space: nowrap !important; }
+    div[data-testid="stMetric"] { background-color: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px 20px; }
+    div[data-testid="stMetricValue"] { color: var(--primary); font-weight: 700; font-size: 1.45rem !important; overflow: visible !important; white-space: nowrap !important; }
     div[data-testid="stMetricValue"] > div { overflow: visible !important; text-overflow: clip !important; white-space: nowrap !important; }
 
     div.stButton > button:first-child { background: linear-gradient(90deg, #0052D4, #4364F7 55%, #6FB1FC); color: white; border: none;
         border-radius: 10px; height: 3.2rem; font-size: 1.05rem; font-weight: 600; transition: transform .2s, box-shadow .2s; }
     div.stButton > button:first-child:hover { transform: translateY(-2px); box-shadow: 0 6px 20px rgba(67,100,247,.5); }
 
-    .stTextArea textarea { background-color: #121828 !important; color: #FFFFFF !important; border: 1px solid #2A3550 !important; border-radius: 10px !important; }
-    .stTextArea textarea:focus { border-color: #4FACFE !important; box-shadow: 0 0 0 1px #4FACFE !important; }
+    .stTextArea textarea { background-color: var(--card) !important; color: var(--text) !important; border: 1px solid var(--border-strong) !important; border-radius: 10px !important; }
+    .stTextArea textarea:focus { border-color: var(--primary) !important; box-shadow: 0 0 0 1px var(--primary) !important; }
 
     /* Ajan kartları (sidebar) */
-    .agent-card { background: #121828; border: 1px solid #1F2937; border-left: 4px solid var(--c); border-radius: 10px; padding: 14px; margin-bottom: 14px; }
-    .agent-name { color: var(--c); font-weight: 800; font-size: 1.05em; }
-    .agent-spec { color: #9CA3AF; font-size: .85em; margin: 2px 0 10px 0; }
-    .bar-row { display: flex; align-items: center; gap: 8px; margin-top: 6px; font-size: .8em; color: #CBD5E1; }
+    .agent-card { background: var(--card); border: 1px solid var(--border); border-left: 4px solid var(--c); border-radius: 10px; padding: 14px; margin-bottom: 14px; }
+    .agent-name { color: var(--cx); font-weight: 800; font-size: 1.05em; }
+    .agent-spec { color: var(--muted); font-size: .85em; margin: 2px 0 10px 0; }
+    .bar-row { display: flex; align-items: center; gap: 8px; margin-top: 6px; font-size: .8em; color: var(--text-2); }
     .bar-label { width: 70px; }
-    .bar-track { flex: 1; height: 6px; background: #1F2937; border-radius: 4px; overflow: hidden; }
+    .bar-track { flex: 1; height: 6px; background: var(--border); border-radius: 4px; overflow: hidden; }
     .bar-fill { height: 100%; background: var(--c); border-radius: 4px; }
     .bar-val { width: 24px; text-align: right; font-weight: 600; }
 
     /* Görev kartları: sol şerit = atanan ajanın rengi */
-    .task-card { background: #121828; border: 1px solid #1F2937; border-left: 5px solid var(--c); border-radius: 12px; padding: 20px 22px; margin-bottom: 16px; }
+    .task-card { background: var(--card); border: 1px solid var(--border); border-left: 5px solid var(--c); border-radius: 12px; padding: 20px 22px; margin-bottom: 16px; }
     .task-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
-    .task-title { font-size: 1.15rem; font-weight: 700; color: #F9FAFB; }
-    .task-desc { color: #B6BFCC; font-size: .95rem; line-height: 1.65; margin: 12px 0 16px 0; max-width: 75ch; }
-    .task-foot { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; border-top: 1px solid #1F2937; padding-top: 14px; }
-    .chip { padding: 4px 10px; border-radius: 6px; font-size: .85em; font-weight: 600; background: rgba(99,102,241,.18); color: #A5B4FC; }
-    .chip-cx { background: color-mix(in srgb, var(--c) 18%, transparent); color: var(--c); }
+    .task-title { font-size: 1.15rem; font-weight: 700; color: var(--text); }
+    .task-desc { color: var(--text-2); font-size: .95rem; line-height: 1.65; margin: 12px 0 16px 0; max-width: 75ch; }
+    .task-foot { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; border-top: 1px solid var(--border); padding-top: 14px; }
+    .chip { padding: 4px 10px; border-radius: 6px; font-size: .85em; font-weight: 600; background: var(--chip-bg); color: var(--chip-ink); }
+    .chip-cx { background: color-mix(in srgb, var(--c) 18%, transparent); color: var(--cx); }
     .assign { margin-left: auto; padding: 6px 12px; border-radius: 8px; font-weight: 700; font-size: .92em;
-        color: var(--c); border: 1px solid var(--c); background: color-mix(in srgb, var(--c) 10%, transparent); }
-    .assign small { color: #9CA3AF; font-weight: 500; margin-left: 6px; }
+        color: var(--cx); border: 1px solid var(--c); background: color-mix(in srgb, var(--c) 10%, transparent); }
+    .assign small { color: var(--muted); font-weight: 500; margin-left: 6px; }
 
     /* Yük dağılımı */
     .load-row { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; }
-    .load-name { width: 150px; color: #E5E7EB; font-weight: 600; font-size: .9em; }
-    .load-track { flex: 1; height: 10px; background: #1F2937; border-radius: 6px; overflow: hidden; }
+    .load-name { width: 150px; color: var(--text); font-weight: 600; font-size: .9em; }
+    .load-track { flex: 1; height: 10px; background: var(--border); border-radius: 6px; overflow: hidden; }
     .load-fill { height: 100%; background: var(--c); border-radius: 6px; }
-    .load-pts { width: 70px; text-align: right; color: #CBD5E1; font-size: .9em; }
+    .load-pts { width: 70px; text-align: right; color: var(--text-2); font-size: .9em; }
 
-    .prog { height: 4px; background: #1F2937; border-radius: 3px; margin-top: 12px; overflow: hidden; }
+    .prog { height: 4px; background: var(--border); border-radius: 3px; margin-top: 12px; overflow: hidden; }
     .prog div { height: 100%; border-radius: 3px; transition: width .4s; }
     [class*="st-key-adv_"] button { height: 2.4rem !important; font-size: .95rem !important; }
-    div[data-baseweb="select"] > div { background-color: #121828 !important; border-color: #2A3550 !important; }
+    div[data-baseweb="select"] > div { background-color: var(--card) !important; border-color: var(--border-strong) !important; }
 
     .title-row { display: flex; align-items: center; gap: 14px; }
     .title-row .emo { font-size: 2.4rem; line-height: 1; }
@@ -528,12 +558,12 @@ st.markdown("""
     @keyframes shine { to { background-position: 200% center; } }
     @keyframes rise { from { opacity: 0; transform: translateY(16px); } to { opacity: 1; transform: none; } }
     @keyframes blink { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
-    .main-header { background: linear-gradient(90deg, #00F2FE, #4FACFE, #A78BFA, #00F2FE) !important; background-size: 200% auto !important;
+    .main-header { background: var(--title-grad) !important; background-size: 200% auto !important;
         -webkit-background-clip: text !important; animation: shine 9s linear infinite; }
     .task-card.fresh { animation: rise .6s cubic-bezier(.2,.8,.2,1) both; }
     .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--c); margin-right: 8px; box-shadow: 0 0 8px var(--c); animation: blink 2.2s ease-in-out infinite; }
     div[data-testid="stMetric"] { transition: border-color .25s, box-shadow .25s; }
-    div[data-testid="stMetric"]:hover { border-color: #4FACFE; box-shadow: 0 0 20px rgba(79,172,254,.25); }
+    div[data-testid="stMetric"]:hover { border-color: var(--primary); box-shadow: 0 0 20px rgba(79,172,254,.25); }
     @media (prefers-reduced-motion: reduce) { .stApp::before, .stApp::after, .main-header, .task-card, .dot { animation: none !important; } }
 
     /* ---------- Kullanılabilirlik katmanı ---------- */
@@ -542,74 +572,75 @@ st.markdown("""
     .block-container { max-width: 1240px; padding-bottom: 4rem; }
     .stApp p, .stApp li { line-height: 1.6; }
     .section-title { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 1.1rem;
-        padding-bottom: 8px; border-bottom: 1px solid #1F2937; }
-    .section-hint { color: #8B949E; font-size: .88rem; margin: -4px 0 12px 0; }
+        padding-bottom: 8px; border-bottom: 1px solid var(--border); }
+    .section-hint { color: var(--muted); font-size: .88rem; margin: -4px 0 12px 0; }
 
     /* Bildirim kutuları (başarı / hata / uyarı / bilgi) */
     div[data-testid="stAlert"] { border-radius: 12px !important; border: 1px solid transparent; }
     div[data-testid="stAlert"] > div { border-radius: 12px !important; }
-    div[data-testid="stAlertContentSuccess"] { color: #D1FAE5; }
-    div[data-testid="stAlertContentError"] { color: #FEE2E2; }
-    div[data-testid="stAlertContentWarning"] { color: #FEF3C7; }
-    div[data-testid="stAlertContentInfo"] { color: #DBEAFE; }
 
     /* Açılır paneller kart gibi */
-    div[data-testid="stExpander"] details { background: #0F1524; border: 1px solid #1F2937 !important; border-radius: 12px !important;
+    div[data-testid="stExpander"] details { background: var(--card-2); border: 1px solid var(--border) !important; border-radius: 12px !important;
         transition: border-color .2s; }
-    div[data-testid="stExpander"] details:hover { border-color: #2A3B5F !important; }
+    div[data-testid="stExpander"] details:hover { border-color: var(--border-hover) !important; }
     div[data-testid="stExpander"] summary { font-weight: 600; }
 
     /* Sekmeler */
-    div[data-baseweb="tab-list"] { gap: 6px; border-bottom: 1px solid #1F2937; }
-    button[data-baseweb="tab"] { background: #111827 !important; border-radius: 10px 10px 0 0 !important; padding: 10px 18px !important;
-        border: 1px solid #1F2937 !important; border-bottom: none !important; }
-    button[data-baseweb="tab"][aria-selected="true"] { background: #16213A !important; color: #4FACFE !important; }
+    div[data-baseweb="tab-list"] { gap: 6px; border-bottom: 1px solid var(--border); }
+    button[data-baseweb="tab"] { background: var(--card-2) !important; border-radius: 10px 10px 0 0 !important; padding: 10px 18px !important;
+        border: 1px solid var(--border) !important; border-bottom: none !important; }
+    button[data-baseweb="tab"][aria-selected="true"] { background: var(--tab-active) !important; color: var(--primary) !important; }
     button[data-baseweb="tab"] p { font-weight: 600 !important; font-size: .95rem !important; }
 
     /* İndirme ve ikincil butonlar */
-    div.stDownloadButton > button { border-radius: 10px; border: 1px solid #2A3550; background: #121828; color: #E5E7EB; font-weight: 600; }
-    div.stDownloadButton > button:hover { border-color: #4FACFE; color: #4FACFE; }
+    div.stDownloadButton > button { border-radius: 10px; border: 1px solid var(--border-strong); background: var(--card); color: var(--text); font-weight: 600; }
+    div.stDownloadButton > button:hover { border-color: var(--primary); color: var(--primary); }
     div[data-testid="stButtonGroup"] button { border-radius: 999px !important; }
 
     /* Özet kutucukları */
     .kpi-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin: 4px 0 14px 0; }
-    .kpi { background: #121828; border: 1px solid #1F2937; border-top: 3px solid var(--c); border-radius: 12px; padding: 12px 16px; }
-    .kpi b { display: block; font-size: 1.6rem; color: var(--c); line-height: 1.2; }
-    .kpi span { color: #9CA3AF; font-size: .82rem; text-transform: uppercase; letter-spacing: .04em; }
+    .kpi { background: var(--card); border: 1px solid var(--border); border-top: 3px solid var(--c); border-radius: 12px; padding: 12px 16px; }
+    .kpi b { display: block; font-size: 1.6rem; color: var(--cx); line-height: 1.2; }
+    .kpi span { color: var(--muted); font-size: .82rem; text-transform: uppercase; letter-spacing: .04em; }
 
     /* Sonuç bandı */
     .result-banner { display: flex; align-items: center; gap: 14px; padding: 14px 18px; border-radius: 12px; margin: 6px 0 16px 0;
-        background: color-mix(in srgb, var(--c) 12%, #0F1524); border: 1px solid color-mix(in srgb, var(--c) 45%, transparent); }
+        background: color-mix(in srgb, var(--c) 12%, var(--card-2)); border: 1px solid color-mix(in srgb, var(--c) 45%, transparent); }
     .result-banner .ico { font-size: 1.6rem; }
-    .result-banner .t { font-weight: 700; color: #F9FAFB; }
-    .result-banner .d { color: #CBD5E1; font-size: .9rem; }
+    .result-banner .t { font-weight: 700; color: var(--text); }
+    .result-banner .d { color: var(--text-2); font-size: .9rem; }
 
     /* Boş durum: nasıl çalışır */
     .steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; margin: 18px 0 6px 0; }
-    .step { background: #0F1524; border: 1px dashed #2A3550; border-radius: 12px; padding: 16px; }
+    .step { background: var(--card-2); border: 1px dashed var(--border-strong); border-radius: 12px; padding: 16px; }
     .step .n { display: inline-flex; width: 26px; height: 26px; border-radius: 50%; align-items: center; justify-content: center;
-        background: rgba(79,172,254,.15); color: #4FACFE; font-weight: 800; font-size: .85rem; margin-bottom: 8px; }
-    .step .h { font-weight: 700; color: #F3F4F6; margin-bottom: 4px; }
-    .step .p { color: #9CA3AF; font-size: .88rem; }
+        background: rgba(79,172,254,.15); color: var(--primary); font-weight: 800; font-size: .85rem; margin-bottom: 8px; }
+    .step .h { font-weight: 700; color: var(--text); margin-bottom: 4px; }
+    .step .p { color: var(--muted); font-size: .88rem; }
 
-    .char-count { text-align: right; color: #6B7280; font-size: .8rem; margin-top: -6px; }
-    .char-count.warn { color: #FBBF24; }
+    .char-count { text-align: right; color: var(--faint); font-size: .8rem; margin-top: -6px; }
+    .char-count.warn { color: var(--warn); }
 
     /* S5: gereksinime eklenen belgeler (sohbet eki gibi) */
-    .att { display: flex; align-items: flex-start; gap: 10px; background: #0F1524; border: 1px solid #1F2A40;
+    .att { display: flex; align-items: flex-start; gap: 10px; background: var(--card-2); border: 1px solid var(--border);
         border-radius: 10px; padding: 9px 12px; margin: 6px 0; }
     .att .ico { font-size: 1.25rem; line-height: 1.4; }
     .att .body { flex: 1; min-width: 0; }
-    .att .name { color: #F3F4F6; font-weight: 600; overflow-wrap: anywhere; }
-    .att .meta { color: #9CA3AF; font-size: .82rem; }
+    .att .name { color: var(--text); font-weight: 600; overflow-wrap: anywhere; }
+    .att .meta { color: var(--muted); font-size: .82rem; }
     .att .badge { display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: .72rem; font-weight: 700;
-        margin-left: 6px; background: rgba(79,172,254,.15); color: #4FACFE; vertical-align: 1px; }
-    .att .note { color: #FBBF24; font-size: .82rem; margin-top: 3px; }
+        margin-left: 6px; background: rgba(79,172,254,.15); color: var(--primary); vertical-align: 1px; }
+    .att .note { color: var(--warn); font-size: .82rem; margin-top: 3px; }
     .att.bad { border-color: rgba(248,113,113,.45); }
-    .att.bad .note { color: #F87171; }
-    .task-card:hover { border-color: #2A3B5F; }
+    .att.bad .note { color: var(--bad); }
+    .task-card:hover { border-color: var(--border-hover); }
     .task-card .task-reason { margin: -6px 0 14px 0; padding: 8px 12px; border-radius: 8px; font-size: .9rem;
-        background: color-mix(in srgb, var(--sc) 10%, transparent); color: var(--sc); }
+        background: color-mix(in srgb, var(--sc) 10%, transparent); color: color-mix(in srgb, var(--sc) var(--acc-k), var(--acc-base)); }
+    /* Tema şalteri: sağ üst, Streamlit üst çubuğunun solunda */
+    .st-key-theme_switch { position: fixed; top: .6rem; right: 9rem; z-index: 1000000; width: auto !important;
+        background: var(--card); border: 1px solid var(--border-strong); border-radius: 999px; padding: 3px 14px 3px 10px;
+        box-shadow: 0 2px 10px rgba(0,0,0,.12); }
+    .st-key-theme_switch label p { font-weight: 600; font-size: .88rem; color: var(--text); white-space: nowrap; }
     @media (max-width: 640px) { .main-header { font-size: 2rem; } .assign { margin-left: 0; } .load-name { width: 100px; } }
 </style>
 """, unsafe_allow_html=True)
@@ -618,6 +649,7 @@ st.markdown("""
 def network_html(load=None, statuses=None):
     """Master -> 5 Model/Ajan bağlantılarını gösteren canlı SVG. load verilirse çizgi kalınlığı ve akış hızı iş yüküne göre değişir."""
     # 5 model için 800px genişlik üzerinde simetrik ve dengeli konumlar
+    pal = ui_theme.PALETTES[THEME]
     n_ag = len(agents_data)
     pos = [(400, 225)] if n_ag == 1 else [(round(90 + i * 620 / (n_ag - 1), 1), 225) for i in range(n_ag)]
     peak = max(load.values()) if load and max(load.values()) else 1
@@ -639,17 +671,17 @@ def network_html(load=None, statuses=None):
         badge = a.get("badge", str(i + 2))
         model_label = a["short_name"]
         out.append(
-            f'<circle cx="{x}" cy="{y}" r="26" fill="#121828" stroke="{c}" stroke-width="2"/>'
+            f'<circle cx="{x}" cy="{y}" r="26" fill="{pal["card"]}" stroke="{c}" stroke-width="2"/>'
             f'<circle cx="{x}" cy="{y}" r="26" fill="none" stroke="{c}" class="ring"/>'
-            f'<text x="{x}" y="{y + 5}" text-anchor="middle" fill="{c}" font-size="12" font-weight="800">{badge}</text>'
-            f'<text x="{x}" y="{y + 48}" text-anchor="middle" fill="#E5E7EB" font-size="12" font-weight="600">{model_label}</text>'
-            f'<text x="{x}" y="{y + 64}" text-anchor="middle" fill="#9CA3AF" font-size="11">{sub}</text>')
-    out.append('<circle cx="400" cy="42" r="30" fill="#121828" stroke="#818CF8" stroke-width="2.5"/>'
+            f'<text x="{x}" y="{y + 5}" text-anchor="middle" fill="{ui_theme.ink(c, THEME)}" font-size="12" font-weight="800">{badge}</text>'
+            f'<text x="{x}" y="{y + 48}" text-anchor="middle" fill="{pal["text"]}" font-size="12" font-weight="600">{model_label}</text>'
+            f'<text x="{x}" y="{y + 64}" text-anchor="middle" fill="{pal["muted"]}" font-size="11">{sub}</text>')
+    out.append(f'<circle cx="400" cy="42" r="30" fill="{pal["card"]}" stroke="#818CF8" stroke-width="2.5"/>'
                '<circle cx="400" cy="42" r="30" fill="none" stroke="#818CF8" class="ring"/>'
-               '<text x="400" y="47" text-anchor="middle" fill="#818CF8" font-size="13" font-weight="800">MASTER</text>'
-               '<text x="400" y="86" text-anchor="middle" fill="#E5E7EB" font-size="13" font-weight="600">' + html.escape(
+               f'<text x="400" y="47" text-anchor="middle" fill="{ui_theme.ink("#818CF8", THEME)}" font-size="13" font-weight="800">MASTER</text>'
+               f'<text x="400" y="86" text-anchor="middle" fill="{pal["text"]}" font-size="13" font-weight="600">' + html.escape(
         MASTER["Model"]) + '</text>'
-                           '<text x="400" y="102" text-anchor="middle" fill="#9CA3AF" font-size="11">Master Agent / Nexus Core</text>')
+                           f'<text x="400" y="102" text-anchor="middle" fill="{pal["muted"]}" font-size="11">Master Agent / Nexus Core</text>')
     style = ("<style>body{margin:0;background:transparent;font-family:Inter,'Segoe UI',sans-serif}"
              ".flow{animation:dash 1.1s linear infinite}@keyframes dash{to{stroke-dashoffset:-12}}"
              ".ring{transform-box:fill-box;transform-origin:center;animation:pulse 2.6s ease-out infinite}"
@@ -666,18 +698,19 @@ def skill_bar(label, value):
 
 
 def terminal_html(lines, animate):
+    pal = ui_theme.PALETTES[THEME]
     colors = {"MASTER": "#4FACFE", "ROUTER": "#A78BFA", "SYSTEM": "#34D399", "ENGINE": "#FBBF24", "CONFIG": "#38BDF8",
               "FALLBACK": "#F59E0B"}
     rows = "".join(
         f'<div class="ln" style="animation-delay:{(k * 0.6) if animate else 0}s">'
-        f'<span style="color:{colors.get(tag, "#9CA3AF")}">[{tag}]</span> {html.escape(msg)}</div>'
+        f'<span style="color:{ui_theme.ink(colors.get(tag, "#9CA3AF"), THEME)}">[{tag}]</span> {html.escape(msg)}</div>'
         for k, (tag, msg) in enumerate(lines))
     style = ("<style>body{margin:0;background:transparent}"
-             ".t{background:#0A0E17;border:1px solid #1F2937;border-radius:12px;padding:14px 18px;"
-             "font-family:'JetBrains Mono',Consolas,monospace;font-size:13px;line-height:22px;color:#CBD5E1}"
+             f".t{{background:{pal['bg-2']};border:1px solid {pal['border']};border-radius:12px;padding:14px 18px;"
+             f"font-family:'JetBrains Mono',Consolas,monospace;font-size:13px;line-height:22px;color:{pal['text-2']}}}"
              + (".ln{white-space:nowrap;overflow:hidden;width:0;animation:type .55s steps(50) forwards}"
                 "@keyframes type{to{width:100%}}" if animate else ".ln{white-space:nowrap;overflow:hidden}")
-             + ".cur{color:#00F2FE;animation:b 1s steps(2) infinite}@keyframes b{50%{opacity:0}}</style>")
+             + ".cur{color:" + ui_theme.ink("#00F2FE", THEME) + ";animation:b 1s steps(2) infinite}@keyframes b{50%{opacity:0}}</style>")
     return style + f'<div class="t">{rows}<div class="cur">▌</div></div>'
 
 
