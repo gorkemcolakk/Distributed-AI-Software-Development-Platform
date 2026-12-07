@@ -36,7 +36,7 @@ import socket
 import urllib.error
 import urllib.request
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Dict, Any, List, Optional, Callable, Tuple
+from typing import Dict, Any, List, Optional, Callable, Set, Tuple
 
 from src.agents.api_contract import (  # noqa: F401 (re-exported for existing imports)
     ALWAYS_ALLOWED_ENDPOINTS, HTTP_METHODS, contract_endpoints, off_contract, path_matches,
@@ -107,10 +107,19 @@ def extract_python_code(raw_response: str) -> str:
     return raw_response.strip()
 
 
-def validate_test_code(code: str) -> Tuple[int, int]:
+def validate_test_code(code: str,
+                       backend_names: Optional[Dict[str, Optional[Set[str]]]] = None) -> Tuple[int, int]:
     """
     Checks that the code parses and defines at least one test function.
     Returns (test_function_count, assertion_count).
+
+    S5-06 (event run, 7 Dec):
+    - Two test_ functions with the same name in one scope are rejected: Python keeps only the last
+      definition, so the first never runs (test_cancel_attendance was defined twice).
+    - With backend_names ({module stem: names defined in that backend file}, see backend_defined_names)
+      every name imported from a backend module must be defined there; otherwise pytest stops at an
+      ImportError and no test runs ('from backend_task_be_1 import app, auth_headers': 8 tests never ran).
+      A module whose names are unknown (None) is not judged.
     """
     try:
         tree = ast.parse(code)
@@ -130,7 +139,101 @@ def validate_test_code(code: str) -> Tuple[int, int]:
 
     if test_functions == 0:
         raise ModelOutputError("Model çıktısında hiçbir test_ fonksiyonu bulunamadı.")
+
+    duplicates = find_duplicate_tests(tree)
+    if duplicates:
+        raise ModelOutputError(
+            "Aynı adlı test fonksiyonları var: " + ", ".join(duplicates)
+            + ". Python yalnızca son tanımı tutar, öncekiler hiç koşmaz; her teste farklı bir ad ver.")
+
+    missing = find_missing_backend_imports(tree, backend_names or {})
+    if missing:
+        raise ModelOutputError(
+            "Backend'de tanımlı olmayan adlar içe aktarılıyor: " + "; ".join(missing)
+            + ". ImportError yüzünden hiçbir test koşmaz; backend'den yalnızca app'i al, "
+              "auth_headers gibi yardımcıları test dosyasının içinde tanımla.")
     return test_functions, assertions
+
+
+def find_duplicate_tests(tree: ast.AST) -> List[str]:
+    """'test_x (2 kez)' for every test function defined more than once at module level or in one class."""
+    scopes = [tree] + [n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)]
+    found: List[str] = []
+    for scope in scopes:
+        counts: Dict[str, int] = {}
+        for node in getattr(scope, "body", []):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
+                counts[node.name] = counts.get(node.name, 0) + 1
+        prefix = f"{scope.name}." if isinstance(scope, ast.ClassDef) else ""
+        found += [f"{prefix}{name} ({count} kez)" for name, count in counts.items() if count > 1]
+    return found
+
+
+def find_missing_backend_imports(tree: ast.AST, backend_names: Dict[str, Optional[Set[str]]]) -> List[str]:
+    """`from <backend> import a, b` lines that name something the backend file does not define."""
+    known = {module.lower(): names for module, names in backend_names.items()}
+    missing: List[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ImportFrom) or node.level or not node.module:
+            continue
+        module = node.module.split(".")[-1].lower()
+        names = known.get(module)
+        if names is None:
+            continue
+        absent = [a.name for a in node.names if a.name != "*" and a.name not in names]
+        if absent:
+            missing.append(f"'from {node.module} import {', '.join(a.name for a in node.names)}': "
+                           f"{', '.join(absent)} '{node.module}' içinde yok")
+    return missing
+
+
+_TOP_DEF_RE = re.compile(r"^(?:async[ \t]+def|def|class)[ \t]+(\w+)", re.M)
+_TOP_ASSIGN_RE = re.compile(r"^([A-Za-z_]\w*)[ \t]*(?::[^=\n]*)?=(?!=)", re.M)
+_TOP_FROM_RE = re.compile(r"^from[ \t]+\S+[ \t]+import[ \t]+\(?([^)\n]+)\)?", re.M)
+_TOP_IMPORT_RE = re.compile(r"^import[ \t]+([^\n]+)", re.M)
+
+
+def top_level_names(code: str) -> Set[str]:
+    """Names a module defines at top level (functions, classes, assignments, imports); works on excerpts."""
+    names = set(_TOP_DEF_RE.findall(code or "")) | set(_TOP_ASSIGN_RE.findall(code or ""))
+    for group in _TOP_FROM_RE.findall(code or ""):
+        for part in group.split(","):
+            words = part.strip().split()
+            if words:
+                names.add(words[-1])  # 'x as y' -> y
+    for group in _TOP_IMPORT_RE.findall(code or ""):
+        for part in group.split(","):
+            words = part.strip().split()
+            if words:
+                names.add(words[-1].split(".")[0] if len(words) == 1 else words[-1])
+    return names
+
+
+def backend_defined_names(context: Optional[Dict[str, Any]]) -> Dict[str, Optional[Set[str]]]:
+    """
+    {module stem: names defined in it} for the backend modules in code_under_test. The orchestrator sends
+    only the first 1500 characters: a backend built on the Master's skeleton is completed from the same
+    contract (its names come after the plumbing); for any other cut file the names are unknown (None).
+    """
+    context = context or {}
+    code_under_test = context.get("code_under_test")
+    if not isinstance(code_under_test, dict):
+        return {}
+    result: Dict[str, Optional[Set[str]]] = {}
+    for path, code in code_under_test.items():
+        name = PurePosixPath(str(path).replace("\\", "/")).name
+        if not name.endswith(".py") or name.startswith("test_") or name.endswith("_test.py"):
+            continue
+        code = str(code or "")
+        names = top_level_names(code)
+        if SKELETON_MARKER in code and context.get("shared_contract"):
+            from src.master import scaffold
+            names |= top_level_names(scaffold.backend_skeleton(context["shared_contract"]))
+        elif "(truncated)" in code[-60:]:
+            result[PurePosixPath(name).stem] = None
+            continue
+        result[PurePosixPath(name).stem] = names
+    return result
 
 
 def _literal_path(node: ast.AST) -> Optional[str]:
@@ -678,7 +781,8 @@ class TestingAgent(BaseAgent):
             code = None
             try:
                 code = extract_python_code(raw)
-                test_count, assertion_count = validate_test_code(code)
+                test_count, assertion_count = validate_test_code(
+                    code, backend_defined_names(task.get("context_artifacts")))
                 client_problems = find_testclient_problems(code, task.get("context_artifacts"))
                 if client_problems:
                     raise ModelOutputError(
@@ -767,6 +871,8 @@ class TestingAgent(BaseAgent):
                 f"    from fastapi.testclient import TestClient\n"
                 f"    from {module} import app\n"
                 f"    client = TestClient(app)\n"
+                f"- Import ONLY `app` from `{module}`. Helpers such as auth_headers do not exist there: define them\n"
+                f"  in this test file (an import of a missing name stops the whole file with ImportError).\n"
             )
         else:
             import_rule = (
@@ -777,7 +883,8 @@ class TestingAgent(BaseAgent):
             "You are a senior QA engineer. Write a single self-contained Python pytest test file.\n"
             "Rules:\n"
             "- Reply with exactly one ```python code block and nothing else.\n"
-            "- Define at least three test functions whose names start with test_.\n"
+            "- Define at least three test functions whose names start with test_; give each a different name\n"
+            "  (a second def with the same name replaces the first, which then never runs).\n"
             f"{import_rule}"
             "- Use plain assert statements; mock any network, database or file system access.\n"
             "- Cover the normal case, an invalid input case and an edge case.\n\n"
