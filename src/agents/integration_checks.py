@@ -1198,6 +1198,610 @@ def check_undefined_names(files: Dict[str, str]) -> List[IntegrationFinding]:
 
 
 # ---------------------------------------------------------------------------
+# 9. Test dosyası teslim edilen backend'i gerçekten test ediyor mu?
+# ---------------------------------------------------------------------------
+# 6 Aralık (kurs run'ı): üretilen test dosyası backend'i hiç import etmiyor ya da TestClient'a `app` yerine
+# bir URL veriyordu; testler 0/4 geçti ama orkestratör dosyaya bulgu gelmediği için APPROVED yazdı
+# (dosya başına inceleme durumu, file_path'i dosyayla birebir aynı olan bulgudan okunur).
+# Önem WARNING: şemada ERROR yok; CRITICAL paketi REJECTED yapar ve check_undefined_names'teki gibi test
+# dosyası sorunları uygulamayı başlatmayı engellemediği için WARNING'de tutulur. WARNING dosyayı ve paketi
+# REVIEW_REQUIRED yapar, model yanıtı bunu kaldıramaz (inspect_artifacts'taki kural tabanı).
+# Muhafazakâr: dinamik import (değişkenle importlib/__import__/exec/runpy) varsa kural 1 atlanır; conftest.py
+# backend'i import ediyorsa (fixture ile) bütün test dosyaları backend'e erişiyor sayılır; TestClient'a verilen
+# ad dosyada yalnızca metin olarak atanmışsa bulgu üretilir (os.getenv, config.X, import edilen ad serbest).
+TEST_CHECK_SEVERITY = "WARNING"
+_DYNAMIC_IMPORT_CALLS = {"import_module", "__import__", "spec_from_file_location", "run_path", "run_module",
+                         "exec", "SourceFileLoader", "load_source"}
+
+
+def _path_parts(path: str) -> List[str]:
+    return [p for p in _norm(path).split("/") if p not in ("", ".")]
+
+
+def _is_pytest_file(path: str, tree: Optional[ast.AST] = None) -> bool:
+    """test_*.py / *_test.py (pytest'in toplama kuralı) ya da tests/ altında test fonksiyonu içeren dosya."""
+    parts = _path_parts(path)
+    if not parts or not parts[-1].lower().endswith(".py"):
+        return False
+    name = parts[-1].lower()
+    if name in ("conftest.py", "__init__.py"):
+        return False
+    if name.startswith("test_") or name.endswith("_test.py"):
+        return True
+    if any(p.lower() == "tests" for p in parts[:-1]) and tree is not None:
+        return any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("test")
+                   for n in ast.walk(tree))
+    return False
+
+
+def _is_test_side(path: str) -> bool:
+    """Test tarafındaki dosyalar (backend modülü sayılmaz): test dosyaları, conftest.py, tests/ altı."""
+    parts = _path_parts(path)
+    name = parts[-1].lower() if parts else ""
+    return (_is_test_file(path) or name.endswith("_test.py") or name == "conftest.py"
+            or any(p.lower() == "tests" for p in parts[:-1]))
+
+
+def _defines_fastapi(tree: Optional[ast.AST], code: str) -> bool:
+    if tree is None:
+        return bool(re.search(r"\b(?:FastAPI|APIRouter)\s*\(", code))
+    return any(isinstance(n, ast.Call) and _call_name(n) in ("FastAPI", "APIRouter") for n in ast.walk(tree))
+
+
+def _module_from_path_text(text: str) -> Optional[str]:
+    t = _norm(text).strip()
+    return _dotted(t.lstrip("./")) if t.endswith(".py") else None
+
+
+def _imported_modules(tree: ast.AST) -> Tuple[Set[str], bool]:
+    """(import edilen modül adı adayları, çözülemeyen dinamik import var mı)."""
+    mods: Set[str] = set()
+    dynamic = False
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            mods.update(a.name for a in n.names)
+        elif isinstance(n, ast.ImportFrom):
+            if n.module:
+                mods.add(n.module)
+                mods.update(f"{n.module}.{a.name}" for a in n.names if a.name != "*")  # from pkg import mod
+            else:
+                mods.update(a.name for a in n.names)  # from . import main
+        elif isinstance(n, ast.Call) and _call_name(n) in _DYNAMIC_IMPORT_CALLS:
+            texts = [_str_value(a) for a in n.args[:2]]
+            resolved = [t for t in texts if t]
+            if not resolved:
+                dynamic = True
+                continue
+            for t in resolved:
+                mods.add(_module_from_path_text(t) or t)
+    return mods, dynamic
+
+
+def _imports_any(imported: Set[str], local_modules: Set[str]) -> bool:
+    """`main` ↔ `backend.main`, `app.main` ↔ `backend/app/main.py` gibi önek farklarını tolere eder."""
+    return any(m == d or d.endswith("." + m) or m.endswith("." + d)
+               for m in imported for d in local_modules)
+
+
+def _string_names(tree: ast.AST) -> Dict[str, int]:
+    """Dosyada YALNIZCA metin (str / f-string) atanan adlar -> ilk atama satırı."""
+    assigned: Dict[str, int] = {}
+    other: Set[str] = set()
+    for n in ast.walk(tree):
+        if isinstance(n, (ast.Assign, ast.AnnAssign)):
+            targets = n.targets if isinstance(n, ast.Assign) else [n.target]
+            value = n.value
+            is_text = value is not None and (_str_value(value) is not None or isinstance(value, ast.JoinedStr))
+            for t in targets:
+                if isinstance(t, ast.Name):
+                    if is_text:
+                        assigned.setdefault(t.id, n.lineno)
+                    else:
+                        other.add(t.id)
+                else:
+                    other.update(x.id for x in ast.walk(t) if isinstance(x, ast.Name))
+    # adı başka biçimde bağlayan her şey (import, parametre, for/with hedefi, AugAssign...) belirsizdir
+    for n in ast.walk(tree):
+        if isinstance(n, (ast.Import, ast.ImportFrom)):
+            other.update(a.asname or a.name.split(".")[0] for a in n.names)
+        elif isinstance(n, ast.arg):
+            other.add(n.arg)
+        elif isinstance(n, (ast.AugAssign, ast.For, ast.AsyncFor, ast.withitem, ast.NamedExpr, ast.comprehension)):
+            target = getattr(n, "target", None) or getattr(n, "optional_vars", None)
+            if target is not None:
+                other.update(x.id for x in ast.walk(target) if isinstance(x, ast.Name))
+        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            other.add(n.name)
+        elif isinstance(n, (ast.Global, ast.Nonlocal)):
+            other.update(n.names)
+    return {k: v for k, v in assigned.items() if k not in other}
+
+
+def _testclient_names(tree: ast.AST) -> Set[str]:
+    names = {"TestClient"}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.ImportFrom):
+            names.update(a.asname for a in n.names if a.name == "TestClient" and a.asname)
+    return names
+
+
+def _test_files(files: Dict[str, str], skip: Optional[Set[str]] = None
+                ) -> Tuple[Dict[str, str], Dict[str, Optional[ast.AST]], List[str]]:
+    """(.py dosyaları, AST'leri, ayrıştırılabilen test dosyaları); skip'teki dosyalar test listesine girmez."""
+    py = {p: c for p, c in files.items() if p.lower().endswith(".py") and isinstance(c, str)}
+    trees = {p: _parse(c) for p, c in py.items()}
+    tests = [p for p in py if trees[p] is not None and _is_pytest_file(p, trees[p]) and p not in (skip or ())]
+    return py, trees, tests
+
+
+def check_tests_target_backend(files: Dict[str, str], skip: Optional[Set[str]] = None) -> List[IntegrationFinding]:
+    """
+    Kural 1: test dosyası teslimattaki backend modüllerinden hiçbirini import etmiyor (backend varsa).
+    Kural 2: TestClient(...)'a FastAPI uygulaması yerine metin (URL) ya da metin atanmış bir ad veriliyor.
+    skip: raporlanmayacak test dosyaları (ör. zaten yedek şablon bulgusu olanlar: önerilen çözüm görevi yeniden
+    çalıştırmaktır, şablonun importunu düzeltmek değil).
+    """
+    py, trees, tests = _test_files(files, skip)
+    if not tests:
+        return []
+
+    local_modules = {_dotted(p) for p in py if not _is_test_side(p)}
+    backend_present = any(_defines_fastapi(trees[p], py[p]) for p in py if not _is_test_side(p))
+    # conftest.py backend'i import ediyorsa testler ona fixture üzerinden erişebilir
+    conftest_reaches = False
+    for p in py:
+        if _path_parts(p)[-1].lower() == "conftest.py" and trees[p] is not None:
+            mods, dynamic = _imported_modules(trees[p])
+            conftest_reaches = conftest_reaches or dynamic or _imports_any(mods, local_modules)
+    fix = "`from main import app` ve `client = TestClient(app)`"
+
+    findings: List[IntegrationFinding] = []
+    for path in tests:
+        tree = trees[path]
+        client_names = _testclient_names(tree)
+        client_calls = sorted((n for n in ast.walk(tree) if isinstance(n, ast.Call)
+                               and (_dotted_expr(n.func) or "").split(".")[-1] in client_names),
+                              key=lambda n: n.lineno)
+
+        # Kural 1
+        if backend_present and not conftest_reaches:
+            mods, dynamic = _imported_modules(tree)
+            if not dynamic and not _imports_any(mods, local_modules):
+                first_test = next((n.lineno for n in ast.walk(tree)
+                                   if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                                   and n.name.startswith("test")), None)
+                line = client_calls[0].lineno if client_calls else (first_test or 1)
+                candidates = sorted(p for p in py if not _is_test_side(p) and _defines_fastapi(trees[p], py[p]))
+                module = _dotted(candidates[0]).split(".")[-1] if candidates else "main"
+                findings.append(_contract_finding(
+                    path, TEST_CHECK_SEVERITY,
+                    f"{path} teslim edilen backend modüllerinden hiçbirini import etmiyor (satır {line}); "
+                    f"testler teslim edilen kodu değil başka bir şeyi (ör. çalışan bir sunucuyu) deniyor. "
+                    f"Backend dosyaları: {_short_list(candidates)}.",
+                    f"Test dosyasında backend'i import edin: `from {module} import app` ve "
+                    f"`client = TestClient(app)`.",
+                ))
+
+        # Kural 2
+        strings = _string_names(tree)
+        for call in client_calls:
+            arg = call.args[0] if call.args else _keyword(call, "app")
+            if arg is None:
+                continue
+            if _str_value(arg) is not None or isinstance(arg, ast.JoinedStr):
+                shown = repr(_str_value(arg)) if _str_value(arg) is not None else "f-string"
+                what = f"metin veriliyor ({shown[:60]})"
+            elif isinstance(arg, ast.Name) and arg.id in strings:
+                what = f"metin atanmış '{arg.id}' değişkeni veriliyor (satır {strings[arg.id]})"
+            else:
+                continue
+            findings.append(_contract_finding(
+                path, TEST_CHECK_SEVERITY,
+                f"{path} satır {call.lineno}: TestClient'a FastAPI app nesnesi yerine {what}; "
+                f"TestClient bir URL'ye bağlanamaz, bu dosyadaki bütün istekler hata verir.",
+                f"TestClient'a FastAPI app nesnesi verilmeli: {fix}.",
+            ))
+    return findings[:MAX_FINDINGS]
+
+
+# ---------------------------------------------------------------------------
+# 10. Test dosyası kalite kuralları (7 Ara kör nokta ölçümü)
+# ---------------------------------------------------------------------------
+# Etkinlik run'ından türetilen varyantlarda aşağıdaki hatalar "bulgu yok -> APPROVED" geçiyordu; testleri
+# çalıştırmak (MASTER_SMOKE_TEST) da bazılarını göstermez (çift ad: pytest ilkini sessizce siler, 7/7 yeşil).
+# Hepsi WARNING (TEST_CHECK_SEVERITY) ve muhafazakâr: bağlanamayan / dinamik durumda bulgu üretilmez.
+_HTTP_CALL_METHODS = {"get", "post", "put", "delete", "patch", "head", "options"}
+_NETWORK_MODULES = ("requests", "httpx")
+_AUTO_ROUTES = {"/docs", "/redoc", "/openapi.json", "/docs/oauth2-redirect", "/favicon.ico"}
+
+
+def _test_functions(body: List[ast.stmt]) -> List[ast.AST]:
+    return [n for n in body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("test")]
+
+
+def check_tests_without_test_functions(files: Dict[str, str],
+                                       skip: Optional[Set[str]] = None) -> List[IntegrationFinding]:
+    """Kural 1: test_*.py / *_test.py dosyasında hiç `def test...` yok (pytest 0 test toplar, sonuç 'yeşil')."""
+    py, trees, _tests = _test_files(files, skip)
+    imported: Set[str] = set()
+    for tree in trees.values():
+        if tree is not None:
+            imported |= _imported_modules(tree)[0]
+    findings: List[IntegrationFinding] = []
+    for path, tree in trees.items():
+        name = _path_parts(path)[-1].lower() if _path_parts(path) else ""
+        if tree is None or path in (skip or ()) or not (name.startswith("test_") or name.endswith("_test.py")):
+            continue
+        if any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("test")
+               for n in ast.walk(tree)):
+            continue
+        stem = _dotted(path)
+        if any(m == stem or stem.endswith("." + m) or m.endswith("." + stem) for m in imported):
+            continue  # başka bir dosyanın import ettiği yardımcı modül
+        findings.append(_contract_finding(
+            path, TEST_CHECK_SEVERITY,
+            f"{path} (satır 1): dosyada hiç test fonksiyonu (`def test_...`) yok; pytest bu dosyadan 0 test "
+            f"toplar ve hiçbir şey denetlenmez.",
+            "Her senaryo için adı `test_` ile başlayan bir fonksiyon yazın (ör. `def test_list_items(): ...`); "
+            "dosya yalnızca yardımcıysa adını `test_` ile başlatmayın.",
+        ))
+    return findings[:MAX_FINDINGS]
+
+
+def check_duplicate_test_names(files: Dict[str, str], skip: Optional[Set[str]] = None) -> List[IntegrationFinding]:
+    """Kural 2: aynı kapsamda (modül ya da sınıf gövdesi) aynı adlı iki `def test...`; ilki sessizce silinir."""
+    _py, trees, tests = _test_files(files, skip)
+    findings: List[IntegrationFinding] = []
+    for path in tests:
+        tree = trees[path]
+        scopes = [(None, tree.body)] + [(n.name, n.body) for n in ast.walk(tree) if isinstance(n, ast.ClassDef)]
+        for owner, body in scopes:
+            first: Dict[str, int] = {}
+            for func in _test_functions(body):
+                if func.name not in first:
+                    first[func.name] = func.lineno
+                    continue
+                label = f"{owner}.{func.name}" if owner else func.name
+                findings.append(_contract_finding(
+                    path, TEST_CHECK_SEVERITY,
+                    f"{path} satır {func.lineno}: '{label}' ikinci kez tanımlanıyor (ilki satır "
+                    f"{first[func.name]}); Python ilk tanımı sessizce siliyor, o test hiç çalışmaz.",
+                    f"Satır {func.lineno}'deki testi benzersiz bir adla yeniden adlandırın "
+                    f"(ör. `{func.name}_2` yerine ne denediğini anlatan bir ad).",
+                ))
+    return findings[:MAX_FINDINGS]
+
+
+def _import_aliases(tree: ast.AST) -> Dict[str, str]:
+    """{yerel ad: tam ad}: `import requests as r` -> {r: requests}, `from requests import get` -> {get: requests.get}."""
+    out: Dict[str, str] = {}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            for a in n.names:
+                out[a.asname or a.name.split(".")[0]] = a.name if a.asname else a.name.split(".")[0]
+        elif isinstance(n, ast.ImportFrom) and n.module and not n.level:
+            for a in n.names:
+                out[a.asname or a.name] = f"{n.module}.{a.name}"
+    return out
+
+
+def _module_level_calls(tree: ast.AST) -> List[ast.Call]:
+    """Modül yüklenirken çalışan çağrılar (fonksiyon / sınıf / lambda gövdeleri ve __main__ bloğu hariç)."""
+    calls: List[ast.Call] = []
+
+    def walk(node: ast.AST) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            return
+        if isinstance(node, ast.If) and _is_main_guard(node.test):
+            for s in node.orelse:
+                walk(s)
+            return
+        if isinstance(node, ast.Call):
+            calls.append(node)
+        for child in ast.iter_child_nodes(node):
+            walk(child)
+
+    for stmt in tree.body:
+        walk(stmt)
+    return calls
+
+
+def check_import_time_network(files: Dict[str, str], skip: Optional[Set[str]] = None) -> List[IntegrationFinding]:
+    """Kural 3: modül düzeyinde requests.* / httpx.* istek ya da urlopen; sunucu yoksa dosya hiç yüklenmez."""
+    _py, trees, tests = _test_files(files, skip)
+    findings: List[IntegrationFinding] = []
+    for path in tests:
+        tree = trees[path]
+        aliases = _import_aliases(tree)
+        for call in _module_level_calls(tree):
+            name = _dotted_expr(call.func)
+            if not name:
+                continue
+            head, _, rest = name.partition(".")
+            full = aliases.get(head, head) + ("." + rest if rest else "")
+            parts = full.split(".")
+            network = (parts[0] in _NETWORK_MODULES and len(parts) == 2 and parts[1] in _HTTP_CALL_METHODS | {"request"}) \
+                or parts[-1] == "urlopen"
+            if not network:
+                continue
+            findings.append(_contract_finding(
+                path, TEST_CHECK_SEVERITY,
+                f"{path} satır {call.lineno}: modül düzeyinde ağ isteği ({name}(...)); dosya import edilirken "
+                f"çalışır, sunucu yoksa pytest dosyayı hiç yükleyemez ve testlerin hiçbiri çalışmaz.",
+                "İsteği bir test fonksiyonunun içine taşıyın ve canlı sunucu yerine "
+                "`client = TestClient(app)` ile backend'i doğrudan çağırın.",
+            ))
+    return findings[:MAX_FINDINGS]
+
+
+def _url_pattern(node: Optional[ast.AST]) -> Optional[str]:
+    """'/x/1', f'/x/{id}', '/x/' + str(id) -> yol kalıbı (dinamik parçalar '{x}'); çözülemezse None."""
+    if node is None:
+        return None
+    text = _str_value(node)
+    if text is not None:
+        return text
+    if isinstance(node, ast.JoinedStr):
+        return "".join(v.value if isinstance(v, ast.Constant) and isinstance(v.value, str) else "{x}"
+                       for v in node.values)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _url_pattern(node.left)
+        if left is None:
+            return None
+        right = _url_pattern(node.right)
+        return left + (right if right is not None else "{x}")
+    return None
+
+
+def _client_names(tree: ast.AST) -> Set[str]:
+    """TestClient(...) atanan adlar + test fonksiyonlarının `client` parametresi (conftest fixture'ı)."""
+    tc = _testclient_names(tree)
+    names: Set[str] = set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Assign) and isinstance(n.value, ast.Call) and _call_name(n.value) in tc:
+            names.update(t.id for t in n.targets if isinstance(t, ast.Name))
+        elif isinstance(n, ast.withitem) and isinstance(n.context_expr, ast.Call) \
+                and _call_name(n.context_expr) in tc and isinstance(n.optional_vars, ast.Name):
+            names.add(n.optional_vars.id)
+        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("test"):
+            names.update(a.arg for a in n.args.args if a.arg == "client")
+    return names
+
+
+def _client_call(node: ast.AST, clients: Set[str]) -> Optional[Tuple[str, str]]:
+    """client.get('/x') -> ('GET', '/x'); TestClient çağrısı değilse ya da yol çözülemezse None."""
+    if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name) and node.func.value.id in clients):
+        return None
+    attr = node.func.attr.lower()
+    if attr in _HTTP_CALL_METHODS and node.args:
+        method, url = attr.upper(), _url_pattern(node.args[0])
+    elif attr == "request" and len(node.args) >= 2 and _str_value(node.args[0]):
+        method, url = str(_str_value(node.args[0])).upper(), _url_pattern(node.args[1])
+    else:
+        return None
+    if url is None:
+        return None
+    url = re.sub(r"^https?://[^/]+", "", url)  # http://testserver/x -> /x
+    return (method, url) if url.startswith("/") else None
+
+
+def _backend_route_state(py: Dict[str, str], trees: Dict[str, Optional[ast.AST]]
+                         ) -> Optional[Tuple[List[Tuple[str, str, str, Optional[int]]], List[str]]]:
+    """
+    (rota indeksi, mount önekleri); rotalar güvenle çıkarılamıyorsa None: backend yok / ayrıştırılamıyor,
+    yol değişkenle veriliyor (`@app.get(PATH)`, add_api_route(path...)), ya da dışarıdan router bağlanıyor.
+    """
+    backend = {p: c for p, c in py.items() if not _is_test_side(p)}
+    if not backend or any(trees[p] is None for p in backend):
+        return None
+    local = {_dotted(p) for p in backend}
+    mounts: List[str] = []
+    for path in backend:
+        tree = trees[path]
+        aliases = _import_aliases(tree)
+        for n in ast.walk(tree):
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for deco in n.decorator_list:
+                    if isinstance(deco, ast.Call) and isinstance(deco.func, ast.Attribute) \
+                            and deco.func.attr in _ROUTE_METHODS and _route_call(deco) is None:
+                        return None
+            if not (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)):
+                continue
+            attr = n.func.attr
+            first = n.args[0] if n.args else _keyword(n, "path")
+            if attr in ("add_api_route", "add_route", "add_websocket_route") and _str_value(first) is None:
+                return None
+            if attr in _ROUTE_METHODS | {"add_api_route"} and ":path}" in str(_str_value(first) or ""):
+                return None  # /{rest:path} her yolu yakalar (SPA yedeği): eşleşmeyen yol 404 olmaz
+            if attr == "mount":
+                if _str_value(first) is None:
+                    return None
+                mounts.append(_str_value(first))
+            if attr == "include_router" and n.args:
+                arg = n.args[0]
+                ref = _dotted_expr(arg)
+                if ref is None:
+                    return None  # include_router(fabrika()) — rotaları bilinmiyor
+                origin = aliases.get(ref.split(".")[0])  # göreli importlar listede yok: yerel sayılır
+                if origin:
+                    candidates = {origin, origin.rsplit(".", 1)[0]}  # `import pkg.mod` / `from pkg.mod import r`
+                    if not any(d == c or d.endswith("." + c) for c in candidates for d in local):
+                        return None  # üçüncü parti router (ör. fastapi_users): rotaları bilinmiyor
+    routes = _route_index(backend)
+    return (routes, mounts) if routes else None
+
+
+def _test_path_matches(test: List[str], route: List[str]) -> bool:
+    """
+    TestClient yolu olduğu gibi çağırır: segment sayısı aynı olmalı ('/bookings/{x}', '/events/{id}/attend' ile
+    eşleşmez). Tek tolerans: testte baştaki sabit fazla segmentler (çözülemeyen bir router öneki ihtimali);
+    hizalanan kısım rotanın sabit ilk segmentiyle birebir başlamalı ('/bookings/{x}' -> '/register' olmaz).
+    """
+    if _seg_match(test, route):
+        return True
+    extra = len(test) - len(route)
+    return (extra > 0 and bool(route) and route[0] != "*" and "*" not in test[:extra]
+            and test[extra] == route[0] and _seg_match(test[extra:], route))
+
+
+def check_test_routes_exist(files: Dict[str, str], skip: Optional[Set[str]] = None) -> List[IntegrationFinding]:
+    """Kural 4: test, backend'de karşılığı olmayan bir yolu çağırıyor (yanıt 404, test kalır)."""
+    py, trees, tests = _test_files(files, skip)
+    if not tests:
+        return []
+    state = _backend_route_state(py, trees)
+    if state is None:
+        return []
+    routes, mounts = state
+    route_segs = [_segments(p) for _f, _m, p, _l in routes]
+    known = _short_list(sorted({p for _f, _m, p, _l in routes}))
+    findings: List[IntegrationFinding] = []
+    for path in tests:
+        tree = trees[path]
+        clients = _client_names(tree)
+        seen: Set[str] = set()
+        for node in sorted((n for n in ast.walk(tree) if isinstance(n, ast.Call)), key=lambda n: n.lineno):
+            found = _client_call(node, clients)
+            if not found:
+                continue
+            method, url = found
+            base = url.split("?", 1)[0].split("#", 1)[0]
+            segs = _segments(base)
+            if not segs or _join_paths(base) in _AUTO_ROUTES or base in seen:
+                continue
+            if any(_join_paths(base).startswith(_join_paths(m).rstrip("/") + "/") for m in mounts if m.strip("/")):
+                continue  # StaticFiles vb. bağlanmış alt uygulama
+            if any(_test_path_matches(segs, rs) for rs in route_segs):
+                continue
+            seen.add(base)
+            findings.append(_contract_finding(
+                path, TEST_CHECK_SEVERITY,
+                f"{path} satır {node.lineno}: test '{method} {base}' çağırıyor ama backend'de bu yola karşılık "
+                f"gelen bir rota yok (yanıt 404 olur). Backend'deki rotalar: {known}.",
+                f"Testte backend'de tanımlı bir yolu çağırın ya da '{base}' rotasını backend'e ekleyin.",
+            ))
+    return findings[:MAX_FINDINGS]
+
+
+def _overrides_status(func: ast.AST) -> bool:
+    """Handler yanıt kodunu kendisi belirliyor mu (JSONResponse(status_code=...), response.status_code = ...)."""
+    for n in ast.walk(func):
+        # HTTPException(status_code=...) yalnızca hata yolunu değiştirir; başarı kodu decorator'daki kalır
+        if isinstance(n, ast.Call) and _call_name(n).endswith("Response") and (
+                _keyword(n, "status_code") is not None or len(n.args) >= 2):
+            return True
+        if isinstance(n, ast.Assign) and any(isinstance(t, ast.Attribute) and t.attr == "status_code"
+                                             for t in n.targets):
+            return True
+    return False
+
+
+def _created_routes(py: Dict[str, str], trees: Dict[str, Optional[ast.AST]]
+                    ) -> List[Tuple[str, List[str], str]]:
+    """Decorator'ında status_code=201 olan rotalar: [(METOD, yol segmentleri, gösterim)]."""
+    backend = {p: c for p, c in py.items() if not _is_test_side(p)}
+    by_line: Dict[Tuple[str, int], List[Tuple[str, str]]] = {}
+    for f, m, p, line in _route_index(backend):
+        if line is not None:
+            by_line.setdefault((f, line), []).append((m, p))
+    out = []
+    for path in backend:
+        tree = trees.get(path)
+        if tree is None:
+            continue
+        for n in ast.walk(tree):
+            if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) or _overrides_status(n):
+                continue
+            for deco in n.decorator_list:
+                found = _route_call(deco) if isinstance(deco, ast.Call) else None
+                code = _keyword(deco, "status_code") if found else None
+                is_201 = (isinstance(code, ast.Constant) and code.value == 201) or \
+                    (isinstance(code, ast.Attribute) and code.attr.startswith("HTTP_201"))
+                if not is_201:
+                    continue
+                for m, p in by_line.get((path, n.lineno), []):
+                    if m in [x.upper() for x in found[1]]:
+                        out.append((m, _segments(p), f"{m} {p}"))
+    return out
+
+
+def _bound_status_checks(func: ast.AST, clients: Set[str]):
+    """
+    (assert satırı, (METOD, yol), beklenen kod) — yalnızca fonksiyon gövdesinin doğrudan (koşulsuz) satırları:
+    `r = client.post(...)` ardından `assert r.status_code == 200`, ya da `assert client.post(...).status_code == 200`.
+    Değişken yeniden atanırsa bağ kopar; if/for/try içindeki atamalar bağlanmaz (muhafazakâr).
+    """
+    responses: Dict[str, Tuple[str, str]] = {}
+    for stmt in func.body:
+        if isinstance(stmt, ast.Assign):
+            found = _client_call(stmt.value, clients)
+            for t in stmt.targets:
+                if isinstance(t, ast.Name):
+                    if found:
+                        responses[t.id] = found
+                    else:
+                        responses.pop(t.id, None)
+            continue
+        if not isinstance(stmt, ast.Assert) or not isinstance(stmt.test, ast.Compare):
+            for n in ast.walk(stmt):  # başka bir yerde yeniden bağlanan adlar artık güvenilmez
+                if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                    responses.pop(n.id, None)
+            continue
+        cmp = stmt.test
+        left = cmp.left
+        if not (isinstance(left, ast.Attribute) and left.attr == "status_code") or len(cmp.ops) != 1 \
+                or not isinstance(cmp.ops[0], ast.Eq):
+            continue
+        right = cmp.comparators[0]
+        if not (isinstance(right, ast.Constant) and isinstance(right.value, int)):
+            continue
+        if isinstance(left.value, ast.Name):
+            found = responses.get(left.value.id)
+        else:
+            found = _client_call(left.value, clients)
+        if found:
+            yield stmt.lineno, found, right.value
+
+
+def check_created_status_expectations(files: Dict[str, str],
+                                      skip: Optional[Set[str]] = None) -> List[IntegrationFinding]:
+    """Kural 5: backend rotası status_code=201 dönüyor, test o isteğin yanıtında `== 200` bekliyor."""
+    py, trees, tests = _test_files(files, skip)
+    if not tests:
+        return []
+    created = _created_routes(py, trees)
+    if not created:
+        return []
+    backend = {p: c for p, c in py.items() if not _is_test_side(p)}
+    all_routes = [(m, _segments(p)) for _f, m, p, _l in _route_index(backend)]
+    findings: List[IntegrationFinding] = []
+    for path in tests:
+        tree = trees[path]
+        clients = _client_names(tree)
+        for func in ast.walk(tree):
+            if not (isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)) and func.name.startswith("test")):
+                continue
+            for line, (method, url), expected in _bound_status_checks(func, clients):
+                if expected != 200:
+                    continue
+                segs = _segments(url)
+                candidates = [(m, s) for m, s in all_routes if _method_match(m, method) and _seg_match(segs, s)]
+                if len(candidates) != 1:
+                    continue  # isteği tek bir rotaya bağlayamıyoruz
+                hit = next((label for m, s, label in created if (m, s) == candidates[0]), None)
+                if hit is None:
+                    continue
+                findings.append(_contract_finding(
+                    path, TEST_CHECK_SEVERITY,
+                    f"{path} satır {line}: {func.name} '{method} {url.split('?', 1)[0]}' yanıtında 200 bekliyor ama "
+                    f"backend'deki '{hit}' rotası status_code=201 dönüyor; bu assert her zaman kalır.",
+                    "Beklentiyi `assert response.status_code == 201` (ya da `in (200, 201)`) yapın.",
+                ))
+    return findings[:MAX_FINDINGS]
+
+
+# ---------------------------------------------------------------------------
 # Giriş noktası
 # ---------------------------------------------------------------------------
 _CROSS_FILE_LABELS = {
