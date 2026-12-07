@@ -451,9 +451,50 @@ def _literal_url(arg: str) -> Optional[Tuple[str, str]]:
     literal = _STRING.match(head)
     if not literal:
         return None
-    rest = head[literal.end():]
-    path = _normalize_fetch_path(literal.group(2), has_tail=rest.lstrip().startswith("+"))
+    url, rest = literal.group(2), head[literal.end():]
+    # Dec 7 (real model): '/reservations/' + id + '/cancel' was read as /reservations/{} and a page that
+    # called a contract endpoint was rejected as off-contract. Follow every '+' piece, not only the first.
+    while True:
+        plus = re.match(r"\s*\+\s*", rest)
+        if not plus:
+            break
+        rest = rest[plus.end():]
+        piece = _STRING.match(rest)
+        if piece:
+            url += re.sub(r"\$\{[^}]*\}", "{}", piece.group(2))
+            rest = rest[piece.end():]
+            continue
+        end = _expression_end(rest)
+        if end == 0:
+            break
+        url = url.rstrip("/") + "/{}"
+        rest = rest[end:]
+    path = _normalize_fetch_path(url, has_tail=False)
     return (path, rest) if path is not None else None
+
+
+def _expression_end(text: str) -> int:
+    """Length of one JS operand (id, row.id, encodeURIComponent(x), a[0]) up to a top-level + , or )."""
+    depth, quote, i = 0, None, 0
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == "\\":
+                i += 1
+            elif ch == quote:
+                quote = None
+        elif ch in "'\"`":
+            quote = ch
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            if depth == 0:
+                break
+            depth -= 1
+        elif depth == 0 and ch in "+,":
+            break
+        i += 1
+    return len(text[:i].rstrip())
 
 
 def _split_args(args: str) -> List[str]:

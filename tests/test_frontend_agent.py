@@ -513,6 +513,18 @@ class TestFetchContractCheck(unittest.TestCase):
         self.assertEqual(calls, [("GET", "/products"), ("POST", "/orders"), ("GET", "/orders/{}"),
                                  ("POST", "/login"), ("PUT", "/api/v1/cart")])
 
+    def test_concatenated_path_keeps_its_tail(self):
+        """Dec 7 (gym): '/reservations/' + id + '/cancel' was read as /reservations/{} and the page rejected."""
+        script = ("fetch('/reservations/' + r.id + '/cancel', {method: 'POST'});"
+                  "fetch(API + '/books/' + encodeURIComponent(b.id) + '/borrow', {method: 'POST'});"
+                  "fetch('/reservations/' + id, {method: 'DELETE'});")
+        self.assertEqual(find_fetch_calls(script), [("POST", "/reservations/{}/cancel"),
+                                                    ("POST", "/books/{}/borrow"),
+                                                    ("DELETE", "/reservations/{}")])
+        endpoints = [("POST", "/reservations/{id}/cancel"), ("POST", "/books/{id}/borrow"),
+                     ("DELETE", "/reservations/{id}")]
+        self.assertEqual(check_fetch_against_contract(script, endpoints)["contract_warnings"], [])
+
     def test_off_contract_call_is_rejected_and_asked_again(self):
         """Nov 30 (book club): /cart and /checkout are not in the contract -> rejected, model asked again."""
         off = page_with(GOOD_BODY, script="fetch('/cart', {method: 'POST'}); fetch('/checkout', {method: 'POST'});"
