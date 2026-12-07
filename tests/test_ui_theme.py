@@ -116,7 +116,7 @@ class TestAppSwitch(unittest.TestCase):
             self.assertFalse(at.exception)
             self.assertEqual(at.session_state["ui_theme"], theme.LIGHT)
             self.assertIn("--bg: #F4F6FB;", "".join(m.value for m in at.markdown))
-            self.assertEqual(at.query_params.get("tema"), ["acik"])
+            self.assertIn(at.query_params.get("tema"), ("acik", ["acik"]))  # list or str by Streamlit version
 
 
 if __name__ == "__main__":
