@@ -131,6 +131,9 @@ def check_testing_output(category: str, agent: Any, raw_files: List[Any],
 
 
 SKELETON_HEADER = "BACKEND SKELETON (complete it, keep the plumbing):"
+RULES_HEADER = {
+    TaskCategory.BACKEND: "BUSINESS RULES of the requirement (enforce each one in the endpoint logic, raise HTTPException with the given code when it is broken):",
+}
 # S5 (3 Dec): an attached document can make the requirement tens of thousands of characters long. The
 # planner reads all of it; the agents get its beginning only, because they cut their whole context to
 # 4000-6000 characters and the shared contract comes after the requirement there.
@@ -868,6 +871,12 @@ class MasterOrchestrator:
                     dispatch_task["description"] = (
                         f"{dispatch_task.get('description', '')}\n\n{SKELETON_HEADER}\n"
                         f"```python\n{scaffold.model_skeleton(project_context['shared_contract'])}\n```")
+                rules = (project_context.get("shared_contract") or {}).get("rules") or []
+                if rules and category == TaskCategory.BACKEND:
+                    # 9 Dec: the requirement's business rules, which the agents' 1500 characters may not reach
+                    dispatch_task["description"] = (
+                        f"{dispatch_task.get('description', '')}\n\n{RULES_HEADER[category]}\n"
+                        + "\n".join(f"- {r}" for r in rules))
                 if category == TaskCategory.FRONTEND and project_context.get("shared_contract"):
                     brief = page_scaffold.ui_brief(project_context["shared_contract"])
                     if brief:

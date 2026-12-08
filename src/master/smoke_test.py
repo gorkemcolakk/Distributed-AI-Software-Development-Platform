@@ -349,6 +349,21 @@ try:
                 main_field = (tables.get(target) or {}).get("main")
                 if main_field in body:
                     created[target] = {"id": None, "actor": actor, "main": (main_field, body[main_field])}
+            if kind == "link" and row_id is not None and (tables.get(link_table) or {}).get("exclusive"):
+                # 8 Dec: a book on loan must not be borrowed again by someone else (409 expected)
+                other = "B" if actor == "A" else "A"
+                if tokens.get(other):
+                    try:
+                        dup = client.request(method, url, json=body, headers=headers_for(other))
+                        code3, text3 = dup.status_code, dup.text[:120]
+                    except Exception as exc:
+                        code3, text3 = 500, str(exc)[:120]
+                    if code3 < 300:
+                        record(ep, code3, False, "ödünçteki / alınmış kayıt başka kullanıcı tarafından yeniden "
+                               "alınabiliyor (409 bekleniyordu)", kind="behavior", routes=[[method, path]])
+                    elif code3 >= 500:
+                        record(ep, code3, False, "alınmış kaydı tekrar alma denemesi sunucu hatası verdi: " + text3,
+                               kind="behavior", routes=[[method, path]])
         elif kind in ("list", "mine") and table and not param:
             rows = rows_of(data)
             rec = created.get(table)
