@@ -543,7 +543,10 @@ def complete_contract(contract: Optional[Dict[str, Any]], requirement: str = "",
     if done is None:
         return None
     done["kind"] = kind
-    return {"kind": kind, "entities": done["entities"], "endpoints": done["endpoints"]}
+    out = {"kind": kind, "entities": done["entities"], "endpoints": done["endpoints"]}
+    if contract.get("rules"):
+        out["rules"] = list(contract["rules"])
+    return out
 
 
 # The fallback plan's main table, by the first domain word of the requirement (the planner was not available)

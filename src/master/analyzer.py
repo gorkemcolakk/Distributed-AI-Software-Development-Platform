@@ -50,6 +50,8 @@ DEFAULT_MODEL = "qwen2.5:7b"
 # and the answer; a short typed requirement keeps Ollama's default window, so the loaded model is reused.
 DEFAULT_MAX_REQUIREMENT_CHARS = 16000
 PLANNER_NUM_PREDICT = 1500
+MAX_RULES = 6
+MAX_RULE_CHARS = 160
 OLLAMA_DEFAULT_CTX = 4096
 MAX_PLANNER_CTX = 16384
 # On the Master PC (GTX 1650, 4 GB: qwen2.5:7b runs half on the CPU, ~5 tokens/s) a 4.7k-character brief
@@ -138,7 +140,8 @@ Return ONLY a JSON object with this shape:
     "kind": "data",
     "entities": [{{"name": "Book", "table": "books", "label": "Kitaplar", "visibility": "shared", "fields": [{{"name": "id", "type": "integer"}}, {{"name": "title", "type": "text"}}]}}],
     "endpoints": [{{"method": "POST", "path": "/books", "description": "add a book", "request": ["title"], "response": "Book"}},
-                  {{"method": "GET", "path": "/books", "description": "list or search books", "request": ["title"], "response": "list of Book"}}]
+                  {{"method": "GET", "path": "/books", "description": "list or search books", "request": ["title"], "response": "list of Book"}}],
+    "rules": ["a book that is on loan cannot be borrowed again (409)"]
   }},
   "tasks": [
     {{"id": "t1", "category": "DATABASE", "title": "short title", "description": "what to build for THIS requirement", "depends_on": []}}
@@ -173,6 +176,9 @@ Rules:
 - The contract is shared by every agent: 1 to 5 entities, snake_case table and field names, 3 to 10 endpoints
   that cover every feature in the requirement. Every entity users create or change has a POST (or PUT) endpoint,
   every list or search has a GET endpoint. "request" lists the body or query field names, "response" names what comes back.
+- "rules" lists the business rules the requirement states (limits, required or positive values, what is an
+  error, what is not allowed, who may do what), at most 6, one short English sentence each with the HTTP error
+  code. Use [] when the requirement states none. Do not invent rules.
 - Descriptions name the concrete entities, fields and endpoints. No code in the JSON.
 
 Project: {title}
@@ -515,6 +521,11 @@ class RequirementsAnalyzer:
             if ep["method"] == "POST" and ep["path"].rstrip("/").endswith("/login"):
                 ep["response"] = "token"
         contract = {"entities": entities[:5], "endpoints": endpoints[:12]}
+        # 8 Dec: the document's business rules (section 6 of the meeting-room brief) never reached the agents,
+        # who see only the first 1500 characters of the requirement. The planner reads the whole text.
+        rules = [_short(r, MAX_RULE_CHARS) for r in (raw.get("rules") or []) if isinstance(r, str) and _short(r, 5)]
+        if rules:
+            contract["rules"] = rules[:MAX_RULES]
         kind = str(raw.get("kind") or "").strip().lower()
         if kind in ("data", "tool"):
             contract["kind"] = kind
