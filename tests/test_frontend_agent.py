@@ -321,6 +321,13 @@ def page_with(body, title="Kafe Sipariş", script=""):
 
 GOOD_BODY = "<section class=\"section\"><h2>Ürünler</h2><div class=\"grid\" id=\"g\"></div></section>"
 
+# Dec 9: a contract with /register and /login needs sign-up / log-in with {username, password} and the Bearer
+# token (page_scaffold.check_page); "good" pages in these tests carry this snippet.
+AUTH_JS = ("const token = localStorage.getItem('token');"
+           "fetch('/register', {method: 'POST', body: JSON.stringify({username, password})});"
+           "fetch('/login', {method: 'POST', body: JSON.stringify({username, password})});"
+           "const headers = {Authorization: 'Bearer ' + token};")
+
 
 def sequence_reply(*texts):
     calls = []
@@ -500,7 +507,7 @@ class TestFetchContractCheck(unittest.TestCase):
                          [("DELETE", "/loans/{}"), ("GET", "/books"), ("POST", "/loans"), ("PUT", "/books/{}")])
 
     def test_helper_calls_count_for_lists_and_actions(self):
-        script = ("async function fetchData(path) { return (await fetch(path)).json(); }"
+        script = (AUTH_JS + "async function fetchData(path) { return (await fetch(path)).json(); }"
                   "fetchData('/products'); fetch('/orders', {method: 'POST'});")
         art = FrontendAgent(use_ollama=True, llm_client=fixed_reply(page_with(GOOD_BODY, script=script))
                             ).execute_task(CONTRACT_TASK).output_artifacts
@@ -529,7 +536,7 @@ class TestFetchContractCheck(unittest.TestCase):
         """Nov 30 (book club): /cart and /checkout are not in the contract -> rejected, model asked again."""
         off = page_with(GOOD_BODY, script="fetch('/cart', {method: 'POST'}); fetch('/checkout', {method: 'POST'});"
                                           "fetch('/products');")
-        fixed = page_with(GOOD_BODY, script="fetch('/products'); fetch('/orders', {method: 'POST'});")
+        fixed = page_with(GOOD_BODY, script=AUTH_JS + "fetch('/products'); fetch('/orders', {method: 'POST'});")
         client = sequence_reply(off, fixed)
         result = FrontendAgent(use_ollama=True, llm_client=client).execute_task(CONTRACT_TASK)
         self.assertEqual(result.status, "SUCCESS")
@@ -539,7 +546,7 @@ class TestFetchContractCheck(unittest.TestCase):
         self.assertIn("GET /products", retry_prompt)
         art = result.output_artifacts
         self.assertEqual(art["validation_retries"], 1)
-        self.assertEqual(art["fetch_calls"], ["GET /products", "POST /orders"])
+        self.assertEqual(art["fetch_calls"], ["GET /products", "POST /login", "POST /orders", "POST /register"])
         self.assertEqual(art["contract_warnings"], [])
 
     def test_still_off_contract_after_retry_fails_the_task(self):
@@ -573,7 +580,7 @@ class TestFetchContractCheck(unittest.TestCase):
     def test_page_that_never_loads_the_main_list_is_asked_again(self):
         """Dec 1 (real model): the book club page never called GET /books, so no book was shown."""
         no_list = page_with(GOOD_BODY, script="fetch('/login', {method: 'POST'});")
-        with_list = page_with(GOOD_BODY, script="fetch('/login', {method: 'POST'}); fetch('/products');"
+        with_list = page_with(GOOD_BODY, script=AUTH_JS + "fetch('/products');"
                                                 "fetch('/orders', {method: 'POST'});")
         client = sequence_reply(no_list, with_list)
         art = FrontendAgent(use_ollama=True, llm_client=client).execute_task(CONTRACT_TASK).output_artifacts
@@ -584,7 +591,7 @@ class TestFetchContractCheck(unittest.TestCase):
         self.assertEqual(art["contract_warnings"], [])
 
     def test_still_missing_list_is_kept_with_warning(self):
-        page = page_with(GOOD_BODY, script="fetch('/login', {method: 'POST'});")
+        page = page_with(GOOD_BODY, script=AUTH_JS)
         client = sequence_reply(page)
         result = FrontendAgent(use_ollama=True, llm_client=client).execute_task(CONTRACT_TASK)
         self.assertEqual(result.status, "SUCCESS")
@@ -616,7 +623,7 @@ class TestFetchContractCheck(unittest.TestCase):
         """Dec 2 (library): books were listed but there was no 'Ödünç Al'; POST /loans was never called."""
         no_borrow = page_with(GOOD_BODY, title="Kütüphane", script="fetch('/books');")
         borrow = page_with(GOOD_BODY, title="Kütüphane",
-                           script="fetch('/books'); fetch('/loans', {method: 'POST', body: JSON.stringify({book_id})});"
+                           script=AUTH_JS + "fetch('/books'); fetch('/loans', {method: 'POST', body: JSON.stringify({book_id})});"
                                   "fetch('/loans/' + loanId, {method: 'DELETE'});")
         client = sequence_reply(no_borrow, borrow)
         result = FrontendAgent(use_ollama=True, llm_client=client).execute_task(self.LIBRARY_TASK)
@@ -627,11 +634,10 @@ class TestFetchContractCheck(unittest.TestCase):
         self.assertIn("POST /loans (alanlar: book_id)", retry)
         self.assertIn("DELETE /loans/{loan_id}", retry)
         self.assertEqual(result.output_artifacts["contract_warnings"], [])
-        # sign-up / log-in were never called and that is fine (a note, not a retry)
-        self.assertEqual(result.output_artifacts["unused_endpoints"], ["POST /register", "POST /login"])
+        self.assertEqual(result.output_artifacts["unused_endpoints"], [])
 
     def test_missing_action_after_corrections_is_a_warning(self):
-        page = page_with(GOOD_BODY, title="Kütüphane", script="fetch('/books');")
+        page = page_with(GOOD_BODY, title="Kütüphane", script=AUTH_JS + "fetch('/books');")
         client = sequence_reply(page)
         result = FrontendAgent(use_ollama=True, llm_client=client).execute_task(self.LIBRARY_TASK)
         self.assertEqual(result.status, "SUCCESS")
@@ -642,7 +648,8 @@ class TestFetchContractCheck(unittest.TestCase):
 
     def test_broken_last_correction_keeps_the_earlier_usable_page(self):
         """Dec 3 (real model): pages 1-2 only missed the return button, page 3 came back truncated."""
-        usable = page_with(GOOD_BODY, title="Kütüphane", script="fetch('/books'); fetch('/loans', {method: 'POST'});")
+        usable = page_with(GOOD_BODY, title="Kütüphane",
+                           script=AUTH_JS + "fetch('/books'); fetch('/loans', {method: 'POST'});")
         truncated = "```html\n" + usable.split("<script>")[0] + "<script>fetch('/books'"
         client = sequence_reply(usable, usable, truncated)
         result = FrontendAgent(use_ollama=True, llm_client=client).execute_task(self.LIBRARY_TASK)
@@ -662,7 +669,8 @@ class TestFetchContractCheck(unittest.TestCase):
     def test_list_and_action_are_asked_in_one_message(self):
         page = page_with(GOOD_BODY, title="Kütüphane", script="fetch('/login', {method: 'POST'});")
         fixed = page_with(GOOD_BODY, title="Kütüphane",
-                          script="fetch('/books'); fetch('/loans', {method: 'POST'}); fetch('/loans/1', {method: 'DELETE'});")
+                          script=AUTH_JS + "fetch('/books'); fetch('/loans', {method: 'POST'});"
+                                 "fetch('/loans/1', {method: 'DELETE'});")
         client = sequence_reply(page, fixed)
         FrontendAgent(use_ollama=True, llm_client=client).execute_task(self.LIBRARY_TASK)
         self.assertEqual(len(client.calls), 2)
@@ -677,28 +685,130 @@ class TestFetchContractCheck(unittest.TestCase):
         self.assertNotIn("/register", line)
         self.assertNotIn("/login", line)
 
+    # ---- Dec 9: the agent runs the Master's page check (page_scaffold.check_page) before delivery ----
+    MEETING_TASK = dict(FE_TASK, context_artifacts={
+        "requirement": "Bir toplantı odası rezervasyon sistemi istiyorum.",
+        "shared_contract": {"endpoints": [
+            {"method": "POST", "path": "/register", "request": ["username", "password"]},
+            {"method": "POST", "path": "/login", "request": ["username", "password"]},
+            {"method": "GET", "path": "/rooms"},
+            {"method": "POST", "path": "/rooms/{room_id}/book", "request": ["date"]},
+        ]},
+    })
+    MEETING_OK = (AUTH_JS + "fetch('/rooms', {headers});"
+                  "fetch('/rooms/' + room.id + '/book', {method: 'POST', headers, body: JSON.stringify({date})});")
+
+    def test_page_without_sign_up_and_log_in_is_asked_again(self):
+        """Dec 8 (meeting room): the page had no sign-up / log-in, so the Master served its own page."""
+        no_auth = page_with(GOOD_BODY, title="Toplantı Odası Rezervasyon",
+                            script="fetch('/rooms'); fetch('/rooms/' + id + '/book', {method: 'POST'});")
+        ok = page_with(GOOD_BODY, title="Toplantı Odası Rezervasyon", script=self.MEETING_OK)
+        client = sequence_reply(no_auth, ok)
+        result = FrontendAgent(use_ollama=True, llm_client=client).execute_task(self.MEETING_TASK)
+        self.assertEqual(result.status, "SUCCESS")
+        self.assertEqual(len(client.calls), 2)
+        retry = client.calls[1]
+        self.assertIn("kayıt ve giriş var ama sayfa bunları kullanmıyor", retry)
+        self.assertIn("JSON.stringify({username, password})", retry)
+        self.assertIn("'Bearer ' + token", retry)
+        art = result.output_artifacts
+        self.assertEqual(art["master_check_problems"], [])
+        self.assertEqual(art["contract_warnings"], [])
+
+    def test_sign_up_with_wrong_field_names_is_asked_again(self):
+        """page_scaffold: {registerUsername, registerPassword} gets 422 from the backend."""
+        wrong = page_with(GOOD_BODY, title="Toplantı Odası Rezervasyon", script=self.MEETING_OK.replace(
+            "fetch('/register', {method: 'POST', body: JSON.stringify({username, password})})",
+            "fetch('/register', {method: 'POST', body: JSON.stringify({registerUsername, registerPassword})})"))
+        ok = page_with(GOOD_BODY, title="Toplantı Odası Rezervasyon", script=self.MEETING_OK)
+        client = sequence_reply(wrong, ok)
+        FrontendAgent(use_ollama=True, llm_client=client).execute_task(self.MEETING_TASK)
+        self.assertEqual(len(client.calls), 2)
+        self.assertIn("registerUsername", client.calls[1])
+        self.assertIn("alan adları tam olarak username ve password", client.calls[1])
+
+    def test_missing_row_action_gets_per_card_instructions(self):
+        """Dec 8 (library): the book rows had no 'Ödünç al' (POST /books/{id}/borrow)."""
+        library = dict(FE_TASK, context_artifacts={
+            "requirement": "Bir kütüphane uygulaması istiyorum.",
+            "shared_contract": {"endpoints": [
+                {"method": "POST", "path": "/register"}, {"method": "POST", "path": "/login"},
+                {"method": "GET", "path": "/books"},
+                {"method": "POST", "path": "/books/{book_id}/borrow", "request": ["book_id"]},
+            ]},
+        })
+        no_borrow = page_with(GOOD_BODY, title="Kütüphane", script=AUTH_JS + "fetch('/books', {headers});")
+        borrow = page_with(GOOD_BODY, title="Kütüphane", script=AUTH_JS + "fetch('/books', {headers});"
+                           "fetch(`/books/${b.id}/borrow`, {method: 'POST', headers});")
+        client = sequence_reply(no_borrow, borrow)
+        result = FrontendAgent(use_ollama=True, llm_client=client).execute_task(library)
+        self.assertEqual(result.status, "SUCCESS")
+        retry = client.calls[1]
+        self.assertIn("POST /books/{book_id}/borrow", retry)
+        self.assertIn("HER kartta bir buton", retry)
+        self.assertEqual(result.output_artifacts["master_check_problems"], [])
+
+    def test_still_failing_master_check_is_delivered_with_warnings(self):
+        """After the corrections the page is kept (the Master serves its own); the task does not fail."""
+        no_auth = page_with(GOOD_BODY, title="Toplantı Odası Rezervasyon",
+                            script="fetch('/rooms'); fetch('/rooms/' + id + '/book', {method: 'POST'});")
+        client = sequence_reply(no_auth)
+        result = FrontendAgent(use_ollama=True, llm_client=client).execute_task(self.MEETING_TASK)
+        self.assertEqual(result.status, "SUCCESS")
+        self.assertEqual(len(client.calls), 3)
+        art = result.output_artifacts
+        self.assertIn("sayfa /register çağırmıyor (kullanıcı kayıt olamaz)", art["master_check_problems"])
+        self.assertTrue(any(w.startswith("Master kontrolü: sayfa /login") for w in art["contract_warnings"]))
+
+    def test_agent_check_matches_the_masters_check(self):
+        """What the agent accepts, the orchestrator keeps: both run page_scaffold.check_page."""
+        from src.master import page_scaffold
+        page = page_with(GOOD_BODY, title="Toplantı Odası Rezervasyon", script=self.MEETING_OK)
+        contract = self.MEETING_TASK["context_artifacts"]["shared_contract"]
+        self.assertEqual(FrontendAgent.master_page_problems(self.MEETING_TASK, page),
+                         page_scaffold.check_page(page, contract))
+        self.assertEqual(page_scaffold.check_page(page, contract), [])
+
+    def test_prompt_has_sign_up_and_row_action_rules(self):
+        prompt = FrontendAgent(use_ollama=True).build_prompt(self.MEETING_TASK)
+        self.assertIn("MUST SIGN UP / LOG IN", prompt)
+        self.assertIn("ROW ACTIONS", prompt)
+        self.assertIn("POST /rooms/{room_id}/book", prompt.split("ROW ACTIONS", 1)[1].split("\n", 1)[0])
+        no_auth = dict(FE_TASK, context_artifacts={"shared_contract": {"endpoints": [
+            {"method": "GET", "path": "/menu"}]}})
+        self.assertNotIn("MUST SIGN UP", FrontendAgent(use_ollama=True).build_prompt(no_auth))
+
+    def test_tool_page_is_not_asked_for_sign_up(self):
+        """A game / tool keeps the orchestrator's rule: only tool_page_problems plus lists and actions."""
+        tool = dict(FE_TASK, context_artifacts={"requirement": "XOX oyunu", "shared_contract": {
+            "kind": "tool", "endpoints": [{"method": "POST", "path": "/register"}, {"method": "POST", "path": "/login"},
+                                          {"method": "GET", "path": "/scores"}, {"method": "POST", "path": "/scores"}]}})
+        page = page_with("<button id=\"c0\">.</button>", title="XOX",
+                         script="fetch('/scores'); fetch('/scores', {method: 'POST'});")
+        self.assertEqual(FrontendAgent.master_page_problems(tool, page), [])
+
     def test_prompt_names_the_lists_to_load(self):
         prompt = FrontendAgent(use_ollama=True).build_prompt(CONTRACT_TASK)
         self.assertIn("MUST LOAD", prompt)
         self.assertIn("GET /products", prompt.split("MUST LOAD", 1)[1].split("\n", 1)[0])
 
     def test_unused_endpoints_stay_a_note(self):
-        script = "fetch('/products'); fetch('/login', {method: 'POST'}); fetch('/orders', {method: 'POST'});"
+        script = AUTH_JS + "fetch('/products'); fetch('/orders', {method: 'POST'});"
         art = FrontendAgent(use_ollama=True, llm_client=fixed_reply(page_with(GOOD_BODY, script=script))
                             ).execute_task(CONTRACT_TASK).output_artifacts
         self.assertTrue(art["contract_checked"])
-        self.assertEqual(art["unused_endpoints"], ["POST /register", "GET /orders/{order_id}"])
+        self.assertEqual(art["unused_endpoints"], ["GET /orders/{order_id}"])
         self.assertEqual(art["contract_warnings"], [])
 
     def test_placeholder_script_is_asked_again_once(self):
         empty = page_with(GOOD_BODY, script="// JavaScript code will be added here")
-        working = page_with(GOOD_BODY, script="fetch('/products').then(r => r.json());"
+        working = page_with(GOOD_BODY, script=AUTH_JS + "fetch('/products').then(r => r.json());"
                                               "fetch('/orders', {method: 'POST'});")
         client = sequence_reply(empty, working)
         art = FrontendAgent(use_ollama=True, llm_client=client).execute_task(CONTRACT_TASK).output_artifacts
         self.assertEqual(len(client.calls), 2)
         self.assertIn("fetch ile çağırmıyor", client.calls[1])
-        self.assertEqual(art["fetch_calls"], ["GET /products", "POST /orders"])
+        self.assertEqual(art["fetch_calls"], ["GET /products", "POST /login", "POST /orders", "POST /register"])
         self.assertEqual(art["validation_retries"], 1)
 
     def test_page_without_any_fetch_gets_warning(self):
