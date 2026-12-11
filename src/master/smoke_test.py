@@ -508,6 +508,32 @@ try:
                     if code2 >= 300:
                         record(ep, code2, False, "iade / iptal edilen kayıt yeniden alınamıyor (" + str(code2) + "): "
                                + text2, kind="behavior", routes=[[method, path], [again["method"], again["path"]]])
+    # 11 Dec: "the 3 most recently added", "sorted alphabetically": with more records than the limit, in mixed order
+    for ep in endpoints if SPEC else []:
+        table = info(ep).get("table")
+        if str(ep.get("method")).upper() != "GET" or has_param(str(ep.get("path"))) or not (ep.get("limit") or ep.get("order") == "main"):
+            continue
+        main_field = (tables.get(table) or {}).get("main")
+        add = next((e for e in endpoints if info(e).get("table") == table and info(e).get("role") == "create"), None)
+        if add is None or not main_field or main_field not in (add.get("request") or []) or is_link_table(table):
+            continue
+        try:
+            headers = headers_for("A")
+            for n in range(int(ep.get("limit") or 1) + 2):
+                word = ("mango", "Apple", "zebra", "banana")[n % 4] + " " + str(len(result["checks"])) + str(n)
+                client.request(add["method"], add["path"], json=dict({f: sample(f) for f in add["request"]}, **{main_field: word}), headers=headers)
+            resp = client.get(ep["path"], headers=headers)
+            rows = rows_of(body_json(resp))
+        except Exception:
+            continue
+        if resp.status_code >= 300 or not isinstance(rows, list):
+            continue
+        route = [["GET", str(ep["path"])]]
+        if ep.get("limit") and len(rows) != int(ep["limit"]):
+            record(ep, resp.status_code, False, f"{len(rows)} kayıt döndü (belge {ep['limit']} istiyor)", kind="behavior", routes=route)
+        names = [str(r.get(main_field) or "").casefold() for r in rows if isinstance(r, dict)]
+        if ep.get("order") == "main" and names != sorted(names):
+            record(ep, resp.status_code, False, "liste alfabetik sıralı değil (belge istiyor)", kind="behavior", routes=route)
     result["flow"] = flow
 
     # Check whether the backend initialized app.db with the tables from the workspace's schema.sql

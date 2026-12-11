@@ -540,7 +540,7 @@ def _complete_tool(contract: Dict[str, Any], text: str) -> Dict[str, Any]:
 # the document's paths (prefix kept), its request fields, nothing added (no sign-in unless the document has
 # it, no extra fields, no borrow / delete / edit), and per endpoint what the document says about it.
 QUERY_ONLY = ("search", "q", "query", "filter", "keyword", "term", "page", "limit", "offset", "sort", "order")
-SPEC_ENDPOINT_KEYS = ("status", "errors", "envelope", "messages", "done_body", "example", "spec")
+SPEC_ENDPOINT_KEYS = ("status", "errors", "envelope", "messages", "done_body", "example", "order", "limit", "spec")
 
 
 def _stripped_key(method: Any, path: Any) -> Tuple[str, str]:

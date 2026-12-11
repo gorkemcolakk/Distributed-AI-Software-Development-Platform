@@ -703,7 +703,7 @@ def _m_present(table: str, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 def m_list(table: str, authorization: Optional[str], filters: Optional[Dict[str, Any]] = None,
            search: Any = None, mine: bool = False, where: Optional[Dict[str, Any]] = None,
-           all_users: bool = False) -> List[Dict[str, Any]]:
+           all_users: bool = False, order: Optional[str] = None, limit: Optional[int] = None) -> List[Dict[str, Any]]:
     """Shared tables: every row for every user. Private tables (and "mine"): the user's own rows."""
     user = m_viewer(authorization)
     info = _m_info(table)
@@ -726,13 +726,16 @@ def m_list(table: str, authorization: Optional[str], filters: Optional[Dict[str,
             sql.append(f"{key} = ?")
             args.append(value)
     if search not in (None, ""):
-        text = [c for c, kind in info["fields"].items() if kind == "TEXT" and c in cols and c != info.get("state")]
+        text = [c for c, kind in info["fields"].items() if kind == "TEXT" and c in cols and c != info.get("state")
+                and not _m_is_date(c, kind)]
         if text:
             sql.append("(" + " OR ".join(f"{c} LIKE ?" for c in text) + ")")
             args += [f"%{search}%"] * len(text)
     rows = query(f"SELECT * FROM {table}" + (" WHERE " + " AND ".join(sql) if sql else "") + " ORDER BY id DESC",
                  tuple(args))
-    return _m_present(table, rows)
+    if order == "main" and info.get("main"):  # 11 Dec: the order and the length the document asks for
+        rows.sort(key=lambda r: str(r.get(info["main"]) or "").casefold())
+    return _m_present(table, rows[:limit] if limit else rows)
 
 
 def m_get(table: str, row_id: Any, authorization: Optional[str]) -> Dict[str, Any]:
@@ -1060,6 +1063,9 @@ def _master_function(part: Dict[str, Any], info: Dict[str, Any]) -> str:
     created = info.get("role") in ("create", "link") and part["method"] == "POST"
     status = _status_arg(part["ep"]) or (", status_code=201" if created else "")
     call = _call(part, info)
+    extra = "".join(f", {k}={part['ep'][k]!r}" for k in ("order", "limit") if part["ep"].get(k))
+    if extra and call.startswith("return m_list("):
+        call = call[:-1] + extra + ")"
     env = part["ep"].get("envelope")
     if env and call.startswith("return m_list("):  # 11 Dec: the document's list shape
         count = f'"{env["count"]}": len(rows), ' if env.get("count") else ""

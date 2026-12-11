@@ -363,6 +363,8 @@ def read_endpoints(text: str) -> List[Dict[str, Any]]:
             ep["envelope"] = envelope
             last_envelope = (envelope, fields)
         ep["response_fields"] = fields
+        if ep["method"] == "GET":
+            ep.update(_order_and_limit(body_text))
         messages = error_messages(body_text)
         if messages:
             ep["messages"] = messages
@@ -376,6 +378,29 @@ _ERROR_ROW = re.compile(r"([^{}\n|]{0,60}?)\b([45]\d\d)\b[^{}\n]{0,40}?\{\s*\"(?
 _LONG_WORDS = re.compile(r"(?i)\b(\d{1,5})\s*(?:characters?|chars?|karakter\w*)")
 _EMPTY_WORDS = re.compile(r"(?i)\b(?:empty|blank|required|missing|bo[sş]\w*|gerekli|zorunlu)\b")
 _DUPLICATE_WORDS = re.compile(r"(?i)\b(?:already|duplicate|exists|zaten|mevcut|ayn[iı])\b")
+
+
+_NEWEST = re.compile(r"(?i)\b(?:newest|latest|most recent(?:ly)?|en (?:son|yeni)|son eklenen)\b")
+_ALPHABETIC = re.compile(r"(?i)\balphabetic\w*|\balfabe\w*|\b(?:sorted|ordered) by (?:name|title)\b")
+_NUMBER_WORDS = {"three": 3, "five": 5, "ten": 10, "\u00fc\u00e7": 3, "be\u015f": 5, "on": 10}
+_NUMBER = r"(\d{1,3}|three|five|ten|\u00fc\u00e7|be\u015f|on)"
+_LIMIT = re.compile(rf"(?i)\b{_NUMBER}\s+(?:most recent|newest|latest|last)\w*|"
+                    rf"\b(?:last|latest|newest|most recent|son|en son|en yeni)(?: eklenen)?\s+{_NUMBER}\b")
+
+
+def _order_and_limit(text: str) -> Dict[str, Any]:
+    """{"order": "newest" | "main", "limit": 3} of a list: "the 3 most recently added", "sorted alphabetically"."""
+    words = re.sub(r"\{.*?\}", " ", text)  # not the example records
+    out: Dict[str, Any] = {}
+    m = _LIMIT.search(words)
+    if m:
+        n = (m.group(1) or m.group(2)).lower()
+        out["limit"] = _NUMBER_WORDS.get(n) or int(n)
+    if _ALPHABETIC.search(words):
+        out["order"] = "main"
+    elif m or _NEWEST.search(words):
+        out["order"] = "newest"
+    return out
 
 
 def error_messages(text: str) -> List[Dict[str, Any]]:

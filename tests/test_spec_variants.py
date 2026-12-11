@@ -130,6 +130,26 @@ class SpecVariantsTest(unittest.TestCase):
         self.assertEqual(client.post("/issues/1/close").json()["status"], "closed")
         self.assertEqual(client.post("/issues/9/close").json(), {"message": "Issue not found."})
 
+    def test_list_order_and_length_follow_the_document(self):
+        text = (MARKDOWN + "### 3.4 Latest events\n`GET /api/events/latest` returns `200 OK`: the 3 most recently added "
+                "events, newest first, in the same format as 3.2.\n").replace(
+            "returns `200 OK` with", "returns `200 OK`, sorted alphabetically by title, with")
+        contract, client = self.app(text, "Club Event Tracker")
+        for title in ("mango", "Apple", "zebra", "banana"):
+            client.post("/api/events", json={"title": title, "date": "2026-12-20", "location": "Room 4"})
+        titles = [e["title"] for e in client.get("/api/events").json()["events"]]
+        self.assertEqual(titles, ["Apple", "banana", "mango", "zebra"])
+        latest = client.get("/api/events/latest").json()
+        self.assertEqual((latest["count"], [e["title"] for e in latest["events"]]), (3, ["banana", "zebra", "Apple"]))
+
+        # an endpoint that ignores both is blamed
+        ws = Path(tempfile.mkdtemp())
+        code = scaffold.complete_backend(contract).replace(", order='main'", "").replace(", order='newest', limit=3", "")
+        (ws / "backend.py").write_text(code, encoding="utf-8")
+        errors = " | ".join(c.get("error") or "" for c in smoke_test.run_smoke_test(ws, contract)["checks"])
+        self.assertIn("alfabetik", errors)
+        self.assertIn("belge 3 istiyor", errors)
+
     def test_bad_request_is_not_a_request_body(self):
         text = "POST /x returns 201 Created. Empty name 400 Bad Request { \"error\": \"Name required.\" }\nGET /x 200 OK"
         post = spec_reader.read_spec(text)["endpoints"][0]
