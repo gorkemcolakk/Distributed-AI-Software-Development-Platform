@@ -513,3 +513,183 @@ PATCH /api/tasks/{taskId}/toggle
 200 { "id": 1, "taskName": "Buy milk", "dueDate": "2026-12-20", "isDone": true }
 404 { "message": "Task not found." }
 '''
+
+EVENT_CAPACITY = '''# Event Registration API
+Users sign up and log in.
+POST /api/register
+Request: { "username": "ali", "password": "secret12" }
+201 { "id": 1, "username": "ali" }
+POST /api/login
+Request: { "username": "ali", "password": "secret12" }
+200 { "token": "abc" }
+POST /api/events
+Request: { "title": "Concert", "date": "2026-12-30", "capacity": 50 }
+201 { "id": 1, "title": "Concert", "date": "2026-12-30", "capacity": 50 }
+400 { "error": "Title is required." }
+GET /api/events
+200 [ { "id": 1, "title": "Concert", "date": "2026-12-30", "capacity": 50 } ]
+POST /api/events/{id}/register
+201 { "id": 1, "event_id": 1, "user_id": 2 }
+404 { "error": "Event not found." }
+409 { "error": "This event is full." }
+Rules:
+- When the number of registrations reaches the capacity, no more registrations are accepted.
+- A user can register for an event only once.
+'''
+
+SHOP_STOCK = '''Shop API (no login)
+POST /products { "name": "Pen", "price": 10.0, "stock": 5 } -> 201 { "id": 1, "name": "Pen", "price": 10.0, "stock": 5 }
+GET /products -> 200 [ { "id": 1, "name": "Pen", "price": 10.0, "stock": 5 } ]
+GET /products/{id} -> 200 { "id": 1, "name": "Pen", "price": 10.0, "stock": 5 }, 404 { "error": "Product not found." }
+POST /orders { "product_id": 1, "quantity": 2 } -> 201 { "id": 1, "product_id": 1, "quantity": 2, "total": 20.0 }
+If there is not enough stock the order is refused: 409 { "error": "Not enough stock." }
+Each order decreases the stock of the product.
+GET /orders -> 200 [ { "id": 1, "product_id": 1, "quantity": 2, "total": 20.0 } ]
+'''
+
+TURKISH_LIBRARY = '''Kütüphane Sistemi. Kullanıcılar kayıt olur ve giriş yapar.
+POST /api/kayit
+İstek: { "kullanici_adi": "ali", "sifre": "gizli123" }
+Yanıt 201: { "id": 1, "kullanici_adi": "ali" }
+POST /api/giris
+İstek: { "kullanici_adi": "ali", "sifre": "gizli123" }
+Yanıt 200: { "token": "abc" }
+Hata 401: { "hata": "Kullanıcı adı veya şifre hatalı." }
+POST /api/kitaplar
+İstek: { "baslik": "Sefiller", "yazar": "Hugo" }
+Yanıt 201: { "id": 1, "baslik": "Sefiller", "yazar": "Hugo" }
+GET /api/kitaplar
+Yanıt 200: [ { "id": 1, "baslik": "Sefiller", "yazar": "Hugo" } ]
+POST /api/kitaplar/{id}/odunc
+Yanıt 201: { "id": 1, "kitap_id": 1, "durum": "aktif" }
+Hata 409: { "hata": "Bu kitap zaten ödünçte." }
+POST /api/kitaplar/{id}/iade
+Yanıt 200: { "id": 1, "kitap_id": 1, "durum": "iade edildi" }
+DELETE /api/kitaplar/{id}
+Yanıt 204
+Hata 409: { "hata": "Ödünçteki kitap silinemez." }
+Hata 404: { "hata": "Kitap bulunamadı." }
+'''
+
+HOTEL_DATES = '''# Hotel Booking API
+No authentication.
+### POST /api/rooms
+Request body: { "number": "101", "type": "double", "price_per_night": 80.0 }
+201 { "id": 1, "number": "101", "type": "double", "price_per_night": 80.0 }
+409 { "error": "Room number already exists." }
+### GET /api/rooms
+200 [ { "id": 1, "number": "101", "type": "double", "price_per_night": 80.0 } ]
+### POST /api/bookings
+Request body: { "room_id": 1, "guest_name": "Ali", "check_in": "2026-12-20", "check_out": "2026-12-22" }
+201 { "id": 1, "room_id": 1, "guest_name": "Ali", "check_in": "2026-12-20", "check_out": "2026-12-22", "status": "confirmed" }
+400 { "error": "check_out must be after check_in." }
+404 { "error": "Room not found." }
+409 { "error": "Room is already booked for these dates." }
+### GET /api/bookings
+200 [ { "id": 1, "room_id": 1, "guest_name": "Ali", "check_in": "2026-12-20", "check_out": "2026-12-22", "status": "confirmed" } ]
+### POST /api/bookings/{id}/cancel
+200 { "id": 1, "status": "cancelled" }
+404 { "error": "Booking not found." }
+409 { "error": "Booking is already cancelled." }
+'''
+
+PAGED_LIST = '''# Product Catalog
+No login required.
+GET /api/products?page=1&limit=10&sort=price&order=desc
+Returns 200:
+{ "items": [ { "id": 1, "name": "Pen", "price": 10.5, "category": "office" } ], "total": 1, "page": 1, "limit": 10 }
+Default page is 1 and default limit is 10.
+GET /api/products?category=office
+Returns only the products of that category.
+POST /api/products
+Body: { "name": "Pen", "price": 10.5, "category": "office" }
+Returns 201 { "id": 1, "name": "Pen", "price": 10.5, "category": "office" }
+Returns 400 { "error": "Name is required." } when the name is empty
+Returns 400 { "error": "Price must be greater than 0." }
+PUT /api/products/{id}
+Body: { "name": "Pen", "price": 10.5, "category": "office" }
+Returns 200 { "id": 1, "name": "Pen", "price": 10.5, "category": "office" }
+Returns 404 { "error": "Product not found." }
+DELETE /api/products/{id}
+Returns 204
+Returns 404 { "error": "Product not found." }
+'''
+
+TURKISH_SUMMARY = '''Harcama Takip Uygulaması
+Giriş gerekmez.
+1) POST /api/harcamalar
+ Gövde: { "aciklama": "Market", "tutar": 250.5, "kategori": "gıda", "tarih": "2026-12-10" }
+ Başarılı: 201 { "id": 1, "aciklama": "Market", "tutar": 250.5, "kategori": "gıda", "tarih": "2026-12-10" }
+ Tutar 0'dan büyük olmalı, değilse 400 { "hata": "Tutar sıfırdan büyük olmalıdır." }
+ Açıklama boşsa 400 { "hata": "Açıklama zorunludur." }
+2) GET /api/harcamalar
+ 200 [ { "id": 1, "aciklama": "Market", "tutar": 250.5, "kategori": "gıda", "tarih": "2026-12-10" } ]
+3) GET /api/harcamalar/ozet
+ 200 { "toplam": 250.5, "adet": 1 }
+4) DELETE /api/harcamalar/{id}
+ 200 { "mesaj": "Harcama silindi." }
+ 404 { "hata": "Harcama bulunamadı." }
+'''
+
+BLOG_OWNERS = '''# Blog with accounts
+POST /auth/register { "username": "ali", "email": "ali@x.com", "password": "secret12" } -> 201 { "id": 1, "username": "ali", "email": "ali@x.com" }
+409 { "error": "Username already taken." }
+POST /auth/login { "username": "ali", "password": "secret12" } -> 200 { "token": "abc" }
+401 { "error": "Invalid credentials." }
+GET /auth/me -> 200 { "id": 1, "username": "ali", "email": "ali@x.com" }
+Requests without a valid token get 401 { "error": "Unauthorized." }
+GET /posts (public) -> 200 [ { "id": 1, "title": "Hi", "content": "text", "author": "ali" } ]
+POST /posts { "title": "Hi", "content": "text" } -> 201 { "id": 1, "title": "Hi", "content": "text", "author": "ali" }
+PUT /posts/{id} { "title": "Hi", "content": "text" } -> 200 { "id": 1, "title": "Hi", "content": "text", "author": "ali" }
+403 { "error": "You can only edit your own posts." }
+DELETE /posts/{id} -> 204
+403 { "error": "You can only delete your own posts." }
+404 { "error": "Post not found." }
+'''
+
+EMPLOYEE_TABLE = '''# Employee Directory
+There is no authentication.
+Departments: id, name
+Employees: id, full_name, email, salary, department_id
+| Method | Path | Description |
+|---|---|---|
+| POST | /api/departments | Create a department. 409 { "error": "Department already exists." } |
+| GET | /api/departments | List departments |
+| DELETE | /api/departments/{id} | Delete. 409 { "error": "Department has employees." } |
+| POST | /api/employees | Create an employee. 400 { "error": "Email is not valid." } 404 { "error": "Department not found." } |
+| GET | /api/employees | List employees, optional ?department_id= filter |
+| GET | /api/departments/{id}/employees | Employees of the department |
+'''
+
+GROUPED_SUMMARY = '''# Expense Tracker API (no login)
+POST /expenses { "title": "Lunch", "amount": 12.5, "category": "food", "date": "2026-12-01" } -> 201 { "id": 1, "title": "Lunch", "amount": 12.5, "category": "food", "date": "2026-12-01" }
+400 { "error": "Amount must be positive." }
+GET /expenses -> 200 [ { "id": 1, "title": "Lunch", "amount": 12.5, "category": "food", "date": "2026-12-01" } ]
+GET /expenses/by-category -> 200 [ { "category": "food", "total": 12.5, "count": 1 } ]
+GET /expenses/stats -> 200 { "total": 12.5, "average": 12.5, "highest": 12.5, "count": 1, "by_category": { "food": 12.5 } }
+'''
+
+COURT_HOURS = '''# Halı Saha Rezervasyon
+Kullanıcılar kayıt olup giriş yapar. Herkes sadece kendi rezervasyonlarını görür.
+POST /api/auth/register
+İstek: { "email": "ali@x.com", "password": "gizli123" }
+201: { "id": 1, "email": "ali@x.com" }
+400: { "error": "Geçerli bir e-posta giriniz." }
+POST /api/auth/login
+İstek: { "email": "ali@x.com", "password": "gizli123" }
+200: { "token": "abc" }
+GET /api/sahalar
+200: [ { "id": 1, "ad": "Saha 1", "saatlik_ucret": 500.0 } ]
+POST /api/sahalar
+İstek: { "ad": "Saha 1", "saatlik_ucret": 500.0 }
+201: { "id": 1, "ad": "Saha 1", "saatlik_ucret": 500.0 }
+POST /api/rezervasyonlar
+İstek: { "saha_id": 1, "tarih": "2026-12-20", "baslangic_saati": "18:00", "bitis_saati": "19:00" }
+201: { "id": 1, "saha_id": 1, "tarih": "2026-12-20", "baslangic_saati": "18:00", "bitis_saati": "19:00", "durum": "aktif" }
+409: { "error": "Saha bu saatlerde dolu." }
+404: { "error": "Saha bulunamadı." }
+GET /api/rezervasyonlar
+200: [ { "id": 1, "saha_id": 1, "tarih": "2026-12-20", "baslangic_saati": "18:00", "bitis_saati": "19:00", "durum": "aktif" } ]
+DELETE /api/rezervasyonlar/{id}
+204
+'''

@@ -97,7 +97,9 @@ VERB_TABLES = {
     "order": "orders", "buy": "orders", "purchase": "orders", "rate": "ratings", "review": "reviews",
     "comment": "comments", "like": "likes", "favorite": "favorites", "favourite": "favorites",
     "follow": "follows", "vote": "votes", "apply": "applications", "subscribe": "subscriptions",
-    "adopt": "adoptions",
+    "adopt": "adoptions", "odunc": "loans", "odunc_al": "loans", "oduncal": "loans", "kirala": "rentals",
+    "katil": "participations", "kaydol": "enrollments", "rezerve": "reservations", "rezervasyon": "reservations",
+    "siparis": "orders", "abone": "subscriptions",
 }
 # What an exclusive link makes of the thing while it is active (shown on the book row)
 HELD_LABELS = (("loan", "ödünçte"), ("borrow", "ödünçte"), ("lend", "ödünçte"), ("odunc", "ödünçte"),
@@ -427,9 +429,17 @@ def auth_paths(contract: Optional[Dict[str, Any]]) -> Optional[Tuple[str, str]]:
     stated = (contract or {}).get("auth") or {}
     if stated.get("register") in posts and stated.get("login") in posts:
         return stated["register"], stated["login"]
-    register = next((p for p in posts if p.rsplit("/", 1)[-1].lower() in REGISTER_SEGMENTS), None)
+    register = next((p for p in posts if "{" not in p and p.rsplit("/", 1)[-1].lower() in REGISTER_SEGMENTS), None)
     login = next((p for p in posts if p.rsplit("/", 1)[-1].lower() in LOGIN_SEGMENTS), None)
     return (register, login) if register and login else None
+
+
+def is_auth_route(segments: List[str]) -> bool:
+    """/register, /auth/login, /users/{id}/token; not /events/{id}/register, which signs up for an event (12 Dec)."""
+    low = [s.lower() for s in segments]
+    first = next((i for i, s in enumerate(low) if is_param(s)), len(low))
+    plain = low[:first] if low and low[0] not in AUTH_TABLES + AUTH_SEGMENTS else [s for s in low if not is_param(s)]
+    return any(s in AUTH_SEGMENTS for s in plain)
 
 
 def route_key(method: str, path: str) -> Tuple[str, str]:
@@ -538,7 +548,7 @@ class AppModel:
             while segs and segs[0] in PREFIX_SEGMENTS:
                 segs = segs[1:]
             if (not segs or is_param(segs[0]) or segs[0] in ("health", "users", "user", "profile") + MINE_SEGMENTS
-                    + SEARCH_SEGMENTS or any(s in AUTH_SEGMENTS for s in segs)
+                    + SEARCH_SEGMENTS or is_auth_route(segs)
                     or str(ep.get("path") or "").rstrip("/") in (self.auth_paths or ()) or self.resolve_table(segs[0])):
                 continue
             if len(segs) == 1 or is_param(segs[1]):
@@ -568,6 +578,8 @@ class AppModel:
             return seg
         for table, info in self.tables.items():
             names = {table, singular(table), ident(info["name"]), plural(ident(info["name"])), table.replace("_", "")}
+            if re.search(r"...(?:lar|ler)$", table):  # "kitap_id" is about the table "kitaplar"
+                names.add(table[:-3])
             if seg in names or singular(seg) in names or seg.replace("_", "") in names:
                 return table
         return None
@@ -595,6 +607,14 @@ class AppModel:
             if tgt == target:
                 return field
         return None
+
+    def _fk_name(self, target: str) -> str:
+        """The link column to a table: as the document writes it ("kitap_id"), else "book_id"."""
+        for ep in self.contract.get("endpoints") or [] if self.contract.get("spec") else []:
+            for name in list((ep or {}).get("example") or {}) + [r for r in (ep or {}).get("request") or [] if isinstance(r, str)]:
+                if self._fk_target(ident(name)) == target:
+                    return ident(name)
+        return f"{singular(target)}_id"
 
     def _finish_tables(self):
         # 11 Dec: a written specification without login gets exactly its columns (no owner column)
@@ -681,7 +701,7 @@ class AppModel:
 
     def _implied_link(self, target: str, verb: str, request: List[str]) -> str:
         table = VERB_TABLES.get(_verb_stem(verb)) or f"{singular(target)}_{ident(verb)}s"
-        fk = f"{singular(target)}_id"
+        fk = self._fk_name(target)
         if table in self.tables:  # e.g. "orders" exists but has no product_id yet
             self.tables[table]["fields"].setdefault(fk, "INTEGER")
             self.tables[table]["links"][fk] = target
@@ -734,7 +754,7 @@ class AppModel:
         if low[-1] in ("logout", "log-out", "signout", "sign-out", "cikis"):
             out["role"] = "logout"
             return out
-        if low[0] == "health" or any(s in AUTH_SEGMENTS for s in low if not is_param(s)):
+        if low[0] == "health" or is_auth_route(low):
             out["role"] = "skip" if low[0] == "health" else "auth"
             return out
         if low in (["me"], ["users", "me"], ["user", "me"], ["profile"]):
@@ -787,15 +807,15 @@ class AppModel:
         if sub_table and sub_table != table:
             fk = self.fk_for(sub_table, table)
             if method == "GET":
-                out.update(role="nested", link=sub_table, fk=fk or f"{singular(table)}_id", target=table)
+                out.update(role="nested", link=sub_table, fk=fk or self._fk_name(table), target=table)
                 if not fk:
-                    self.tables[sub_table]["fields"].setdefault(f"{singular(table)}_id", "INTEGER")
-                    self.tables[sub_table]["links"][f"{singular(table)}_id"] = table
+                    self.tables[sub_table]["fields"].setdefault(self._fk_name(table), "INTEGER")
+                    self.tables[sub_table]["links"][self._fk_name(table)] = table
             elif method == "DELETE":
-                out.update(role="unlink", link=sub_table, fk=fk or f"{singular(table)}_id", target=table)
+                out.update(role="unlink", link=sub_table, fk=fk or self._fk_name(table), target=table)
             else:
                 if not fk:
-                    fk = f"{singular(table)}_id"
+                    fk = self._fk_name(table)
                     self.tables[sub_table]["fields"].setdefault(fk, "INTEGER")
                     self.tables[sub_table]["links"][fk] = table
                 out.update(role="link", link=sub_table, fk=fk, target=table, verb=sub)

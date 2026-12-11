@@ -22,7 +22,7 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from src.master.app_model import FIELD_LABELS, TABLE_LABELS, build_app_model, field_label, humanize, ident, singular
+from src.master.app_model import FIELD_LABELS, TABLE_LABELS, build_app_model, field_label, humanize, ident, singular, singular_tr
 from src.master.spec_reader import condensed, fold, scope_text
 
 _WORD_NUMBERS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "ten": 10, "bir": 1, "iki": 2,
@@ -61,7 +61,7 @@ _PATTERNS: Tuple[Tuple[str, "re.Pattern[str]"], ...] = tuple((k, re.compile(p)) 
     ("one_of", r"\b(?:one of(?: the following| these)?(?: values)?|either)\s*:?\s*[\[(]?\s*(.+)$"),
     ("one_of", r"\bsunlardan biri(?:\s*olmali\w*|\s*olabilir)?\s*:?\s*[\[(]?\s*(.+)$"),
     ("one_of", r"\(\s*(\w+(?:\s*[/|]\s*\w+){1,6})\s*\)"),
-    ("email", r"\b(?:valid|invalid|not a valid) e-?mail\b|\bgecer(?:li|siz) (?:bir )?e-?posta\b"),
+    ("email", r"\b(?:valid|invalid|not a valid) e-?mail\b|\be-?mail(?: address| format)? (?:is |must be |should be )?(?:not valid|invalid|valid)\b|\be-?posta(?: adresi)? (?:gecersiz|gecerli)|\bgecer(?:li|siz) (?:bir )?e-?posta\b"),
     ("date", r"\b(?:valid|invalid|not a valid) date\b|\bgecer(?:li|siz) (?:bir )?tarih\b"),
     ("not_past", r"\b(?:not|cannot|can't) be (?:in the past|a past date|earlier than today)\b|\bmust be in the future\b"
                  r"|\bgecmis (?:bir )?tarih\w* (?:olamaz|secilemez|girilemez)|\bgecmiste olamaz"),
@@ -228,7 +228,7 @@ def _clause_rules(clause: str, fields) -> List[Dict[str, Any]]:
         before = _named_fields(folded, m.start(), m.start(), fields)
         rest = [(n, p.search(folded, m.end())) for n, (_, p) in fields.items()]
         rest = sorted((hit.start(), n) for n, hit in rest if hit)
-        if before and rest and rest[0][1] != before[-1] and all(re.search(r"date|tarih|time|saat", n)
+        if before and rest and rest[0][1] != before[-1] and all(re.search(r"date|tarih|time|saat|_at$|check_?(?:in|out)|start|end|baslangic|bitis|giris|cikis|from|until", n)
                                                                  for n in (before[-1], rest[0][1])):
             found.append({"field": before[-1], "kind": "after", "than": rest[0][1]})
     return found
@@ -445,6 +445,98 @@ def read_limits(text: str, contract: Optional[Dict[str, Any]], status: int = 409
     return out
 
 
+# 12 Dec: rules between two records: an event that is full, a product without enough stock, a book on loan
+_FULL = re.compile(r"\b(?:is full|are full|already full|full (?:events?|courses?|classes|sessions?)|sold out|fully booked"
+                   r"|no (?:more |free |available |empty )*(?:seats?|places?|spots?|capacity)"
+                   r"|(?:capacity|quota) (?:is |has been |was )?(?:reached|exceeded|full)|exceed\w* (?:the |its )?(?:\w+ )?capacity"
+                   r"|doldu\w*|dolunca|dolmus\w*|dolu|kontenjan\w* (?:dol\w*|asil\w*|asam\w*|yok\w*|yetersiz)"
+                   r"|kapasite\w* (?:dol\w*|asil\w*|asam\w*|yetersiz)|yer (?:yok|kalma\w*))\b")
+_STOCK = re.compile(r"\b(?:(?:not enough|insufficient|out of|no) stock|stocks? (?:is |are |must be |should be |level )*(?:not enough"
+                    r"|insufficient|decreas\w*|reduc\w*|lowered|updated)|(?:decreas|reduc|lower|subtract|deduct)\w*[^.]{0,40}\bstock"
+                    r"|yetersiz stok|stok\w* (?:yetersiz|yeterli degil|yok\w*|azal\w*|dus\w*|kalma\w*|yetmez\w*)|stoktan dus\w*)")
+# 12 Dec: a room booked for some days, a court for some hours: free again before and after
+PERIODS = (("check_in", "check_out"), ("checkin", "checkout"), ("check_in_date", "check_out_date"), ("checkin_date", "checkout_date"),
+           ("start_date", "end_date"), ("start_time", "end_time"), ("start_at", "end_at"), ("starts_at", "ends_at"), ("start", "end"),
+           ("from_date", "to_date"), ("pickup_date", "dropoff_date"), ("pickup_date", "return_date"), ("arrival_date", "departure_date"),
+           ("baslangic_tarihi", "bitis_tarihi"), ("baslangic_saati", "bitis_saati"), ("baslangic", "bitis"), ("giris_tarihi", "cikis_tarihi"),
+           ("giris", "cikis"), ("alis_tarihi", "iade_tarihi"))
+_OVERLAP = re.compile(r"\b(?:overlap\w*|already (?:booked|reserved|rented|taken)|not available|unavailable|(?:these|those|this|same|selected) (?:dates?|period|time\w*|hours?)"
+                      r"|double.?book\w*|cakis\w*|ayni (?:tarih|saat|gun|zaman)\w*|bu (?:tarih|saat)\w*|musait degil|dolu|zaten (?:rezerve|dolu|kirada|kiralan\w*))\b")
+_IN_USE = re.compile(r"\b(?:borrowed|on loan|rented|booked|in use|with (?:an? )?(?:active|open)|has (?:an? )?(?:active|open)|have (?:active|open)"
+                     r"|odunc\w*|kirada\w*|kiradaki|aktif|acik|kullanimda\w*)\b.{0,60}\b(?:(?:can ?not|can ?t|must not|may not)\b.{0,15}\b(?:delet|remov)\w*"
+                     r"|silinemez\w*|silinmemeli\w*|silinmesin|silinemesin)"
+                     r"|\b(?:can ?not|can ?t|must not|may not)\b.{0,15}\b(?:delet|remov)\w*.{0,60}\b(?:borrowed|on loan|rented|booked|in use)\b")
+_ABOUT_OWNER = re.compile(r"\b(?:owner|own|admin|other user\w*|baska\w*|kendi\w*|yonetici\w*)\b")
+ROOM_FIELDS = ("capacity", "kontenjan", "kapasite", "quota", "max_participants", "max_attendees", "seats", "total_seats", "max_students",
+         "max_capacity", "participant_limit", "places", "slots")
+_STOCKS = ("stock", "stok", "stock_quantity", "in_stock", "stock_count", "stok_adedi", "stok_miktari", "quantity", "adet", "miktar")
+_AMOUNTS = ("quantity", "qty", "adet", "miktar", "amount", "count", "seats", "tickets", "ticket_count", "bilet_sayisi", "number_of_tickets")
+
+
+def read_guards(text: str, contract: Optional[Dict[str, Any]], status: int = 409) -> List[Dict[str, Any]]:
+    """
+    Rules between a record and the ones that use it, each {"kind", "table", "fk", "target", "field", "amount", "status",
+    "message"}: "capacity" (an event with capacity 50 takes 50 attendances), "stock" (an order needs the product's
+    stock and lowers it) and "in_use" (a borrowed book cannot be deleted).
+    """
+    if not isinstance(contract, dict):
+        return []
+    model = build_app_model(contract)
+    lang = "en" if contract.get("lang") == "en" else "tr"
+    raw = {(str(e.get("method") or "").upper(), str(e.get("path") or "")): e for e in contract.get("endpoints") or []
+           if isinstance(e, dict)}
+    clauses = _clauses(text)
+    out: List[Dict[str, Any]] = []
+
+    def said(test, endpoints) -> Optional[Dict[str, Any]]:
+        return next((m for ep in endpoints for m in raw.get((ep["method"], ep["path"]), {}).get("messages") or []
+                     if m.get("status") in (400, 403, 409, 422) and test(fold(m.get("message")))), None)
+
+    for table, info in model.tables.items():
+        makers = [ep for ep in model.endpoints if (ep.get("role") == "create" and ep.get("table") == table)
+                  or (ep.get("role") == "link" and ep.get("link") == table)]
+        period = next((p for p in PERIODS if p[0] in info["fields"] and p[1] in info["fields"]), None)
+        own = said(lambda m: bool(_OVERLAP.search(m)) and not _FULL.search(m), makers) or said(lambda m: bool(_OVERLAP.search(m)), makers)
+        clause = next((c for c in clauses if _OVERLAP.search(fold(c))), None)
+        if period and makers and info["links"] and (own or clause):
+            fk = next((k for k, t in info["links"].items() if model.tables[t]["visibility"] != "private"), next(iter(info["links"])))
+            same_day = next((n for n in ("date", "tarih", "day", "gun") if n in info["fields"]), None)
+            out.append({"kind": "overlap", "table": table, "fk": fk, "target": info["links"][fk], "field": None, "amount": None,
+                        "from": period[0], "to": period[1], "day": same_day, "status": own["status"] if own else status,
+                        "message": own["message"] if own else ("Already booked for this period." if lang == "en" else
+                                                               "Bu tarihler için zaten bir kayıt var.")})
+        for fk, target in info["links"].items():
+            fields = model.tables[target]["fields"]
+            for kind, words, names in (("capacity", _FULL, ROOM_FIELDS), ("stock", _STOCK, _STOCKS)):
+                field = next((n for n in names if fields.get(n) in NUMERIC), None)
+                clause = next((c for c in clauses if words.search(fold(c))), None)
+                own = said(lambda m: bool(words.search(m)), makers)
+                if not makers or field is None or (clause is None and own is None):
+                    continue
+                amount = next((n for n in _AMOUNTS if info["fields"].get(n) in NUMERIC), None)
+                label = humanize(singular(target)) if lang == "en" else None
+                default = ((f"{label} is full." if kind == "capacity" else "Not enough stock.") if lang == "en" else
+                           "Kontenjan dolu." if kind == "capacity" else "Stok yetersiz.")
+                sentence = _own_words(clause) if clause and words.search(fold(clause)) and len(clause) <= 60 and not re.search(
+                    r"(?i)\b(?:if|when|must|should|decreas|reduc|azal|düş|eğer|ise)", clause) else None
+                out.append({"kind": kind, "table": table, "fk": fk, "target": target, "field": field, "amount": amount,
+                            "status": own["status"] if own else status, "message": own["message"] if own else sentence or default})
+            remove = [ep for ep in model.endpoints if ep.get("role") == "delete" and ep.get("table") == target]
+            own = next((m for ep in remove for m in raw.get((ep["method"], ep["path"]), {}).get("messages") or []
+                        if m.get("kind") == "in_use"), None)
+            names = {singular(target), re.sub(r"(?:lar|ler)$", "", target),
+                     fold(singular_tr(model.tables[target]["label"] or ""))}
+            clause = next((c for c in clauses if _IN_USE.search(fold(c)) and not _ABOUT_OWNER.search(fold(c))
+                           and any(len(n) >= 3 and re.search(r"\b" + re.escape(n.replace("_", " ")), fold(c)) for n in names)), None)
+            if own is None and clause and info["visibility"] == "private":
+                own = {"status": status, "message": _own_words(clause) or (
+                    "This record is in use." if lang == "en" else "Bu kayıt kullanımda, silinemez.")}
+            if remove and own and not any(g["kind"] == "in_use" and g["target"] == target for g in out):
+                out.append({"kind": "in_use", "table": table, "fk": fk, "target": target, "field": None, "amount": None,
+                            "status": own["status"], "message": own["message"]})
+    return out
+
+
 _PER_USER = re.compile(r"\b(?:users?|members?|customers?|students?|patients?|each|per|kullanici\w*|uye\w*|musteri\w*|ogrenci\w*|hasta\w*|kisi\w*)\b")
 
 
@@ -512,7 +604,8 @@ def check_source(name: str) -> str:
     return CHECK_SOURCE.replace("{name}", name)
 
 
-def describe(rules: List[Dict[str, Any]], limits: List[Dict[str, Any]]) -> List[str]:
+def describe(rules: List[Dict[str, Any]], limits: List[Dict[str, Any]],
+             guards: Optional[List[Dict[str, Any]]] = None) -> List[str]:
     """One line per rule for the Backend agent: 'reviews.rating: between 1 and 5, else 400 "..."'."""
     out = []
     for r in rules:
@@ -527,4 +620,13 @@ def describe(rules: List[Dict[str, Any]], limits: List[Dict[str, Any]]) -> List[
     for limit in limits:
         out.append(f'{limit["table"]}: at most {limit["max"]} active rows per user, else '
                    f'HTTPException({limit["status"]}, "{limit["message"]}")')
+    for g in guards or []:
+        if g["kind"] == "overlap":
+            out.append(f'two active {g["table"]} rows of one {singular(g["target"])} never overlap ({g["from"]} < other.{g["to"]} and '
+                       f'{g["to"]} > other.{g["from"]}), else HTTPException({g["status"]}, "{g["message"]}")')
+            continue
+        what = {"capacity": f'active {g["table"]} of one {singular(g["target"])} never exceed {g["target"]}.{g["field"]}',
+                "stock": f'a new {g["table"]} row needs enough {g["target"]}.{g["field"]} and lowers it',
+                "in_use": f'a {singular(g["target"])} with active {g["table"]} rows cannot be deleted'}[g["kind"]]
+        out.append(f'{what}, else HTTPException({g["status"]}, "{g["message"]}")')
     return out

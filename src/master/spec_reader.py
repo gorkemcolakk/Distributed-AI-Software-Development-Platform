@@ -342,8 +342,32 @@ def _statistics(data: Any, method: str, path: str) -> List[str]:
     """Keys of a summary answer ({"total": 3, "done": 1}): numbers only, no id, not one record's address."""
     if method != "GET" or path.rstrip("/").endswith("}") or not isinstance(data, dict) or not data or "id" in data:
         return []
-    numbers = all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in data.values())
-    return [str(k) for k in data] if numbers else []
+    def number(v):
+        return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+    # {"total": 250.5, "by_category": {"food": 100.0}}: numbers, or numbers per group
+    fine = all(number(v) or (isinstance(v, dict) and v and all(number(x) for x in v.values())) for v in data.values())
+    return [str(k) for k in data] if fine and any(number(v) or len(data) == 1 or str(k).lower().startswith("by")
+                                                  for k, v in data.items()) else []
+
+
+def _groups(data: Any, method: str) -> Optional[Dict[str, Any]]:
+    """{"by": "category", "numbers": {"total": "sum"}} for GET /expenses/summary -> [{"category": "food", "total": 250.5}]."""
+    if method != "GET" or not isinstance(data, list) or not data or not all(isinstance(x, dict) for x in data):
+        return None
+    row = data[0]
+    if any(re.search(r"(?i)(?:^|_)id$|Id$", str(k)) for k in row):
+        return None
+    words = [k for k, v in row.items() if isinstance(v, str)]
+    numbers = [k for k, v in row.items() if isinstance(v, (int, float)) and not isinstance(v, bool)]
+    if len(words) != 1 or not 1 <= len(numbers) <= 3 or len(words) + len(numbers) != len(row):
+        return None
+    if not any(re.search(r"(?i)total|sum|count|average|avg|toplam|adet|say[i\u0131]|ortalama|number", k) for k in numbers):
+        return None
+    return {"by": words[0], "numbers": {k: "average" if re.search(r"(?i)average|avg|ortalama", k) else
+                                        "sum" if isinstance(row[k], float) or not re.search(
+                                            r"(?i)count|adet|say[i\u0131]|number", k) and len(numbers) > 1 or re.search(
+                                            r"(?i)amount|sum|tutar", k) else "count" for k in numbers}}
 
 
 _COUNT_KEYS = ("count", "total", "total_count", "totalcount", "size", "length", "n", "adet", "toplam", "sayi", "say\u0131")
@@ -493,7 +517,9 @@ def _is_noise(path: str) -> bool:
 _PUBLIC = re.compile(r"\b(?:auth\w*(?: required| needed)?\s*[:|]\s*(?:no\b|none|false|public|not (?:required|needed))"
                      r"|auth\w* (?:is )?not (?:required|needed)|no (?:auth\w*|log ?in|token) (?:is )?(?:required|needed)"
                      r"|without (?:logging in|signing in|log ?in|a token|auth\w*)|public endpoint|publicly available"
-                     r"|giris (?:gerekmez|gerektirmez|gerekli degil|zorunlu degil)|giris yapmadan|herkese acik|token gerekmez)")
+                     r"|giris (?:gerekmez|gerektirmez|gerekli degil|zorunlu degil)|giris yapmadan|herkese acik|token gerekmez"
+                     r"|(?:is|are) public|(?:anyone|anybody|everyone|everybody) (?:can|may) (?:see|view|list|read)|herkes (?:gorebil\w*|okuyabil\w*|listeleyebil\w*))"
+                     r"|[(\[](?:public|no auth|herkes)[)\]]")
 
 
 _LIST_ANSWER = re.compile(r"(?i)(?:\bresponse\b|yan[\u0131i]t|\b200\b)[^{}\[\]]{0,60}\[\s*\{")
@@ -523,8 +549,8 @@ def read_endpoints(text: str) -> List[Dict[str, Any]]:
         if prev is None or score > prev["_score"]:
             by_key[key] = {"method": method, "path": path, "query": _query_names(query) or (prev or {}).get("query", []),
                            "snippet": snippet, "_score": score}
-        elif query and not prev["query"]:
-            prev["query"] = _query_names(query)
+        if prev is not None and query and method == "GET":  # ?page=1&limit=10 here, ?category=office further down
+            by_key[key]["query"] = list(dict.fromkeys([*prev["query"], *_query_names(query)]))
     endpoints = []
     last_envelope: Optional[Tuple[Dict[str, str], List[str]]] = None
     for key in order:
@@ -579,6 +605,14 @@ def read_endpoints(text: str) -> List[Dict[str, Any]]:
             ep["shape"] = "list"  # "200 [ { ... } ]"
         if statistics:
             ep["stats"], fields = statistics, []
+            ep["sums"] = [str(k) for k, v in answer.items() if isinstance(v, float)
+                          or isinstance(v, dict) and any(isinstance(x, float) for x in v.values())]
+        groups = _groups([answer] if isinstance(answer, dict) and _LIST_ANSWER.search(body_text) else answer, ep["method"])
+        if groups:
+            ep["groups"], ep["stats"], fields = groups, [groups["by"], *groups["numbers"]], []
+            ep["value_types"] = {}  # the totals are computed, not columns of the record
+            ep.pop("shape", None)
+            ep.pop("example", None)
         if fields and not envelope and set(fields) <= MESSAGE_KEYS:  # {"message": "Deleted."}: no data columns
             body = _plain_dict(response)
             if body:
@@ -598,6 +632,10 @@ def read_endpoints(text: str) -> List[Dict[str, Any]]:
                 ep["public"] = True
         messages = error_messages(body_text)
         if messages:
+            for item in messages:  # "DELETE /books/{id}: 409 This book is on loan."
+                if ep["method"] == "DELETE" and item["status"] == 409 and re.search(
+                        r"(?i)\b(?:loan|borrowed|rented|in use|booked|has|have|\u00f6d\u00fcn\u00e7\w*|kirada|kullan\u0131mda)\b", item["message"]):
+                    item["kind"] = "in_use"
             ep["messages"] = messages
         ep["spec"] = snippet[:_SNIPPET_MAX]
         endpoints.append(ep)
@@ -701,6 +739,9 @@ def _error_rows(text: str):
             yield (m.group(1), int(m.group(2)), *body)
 _LONG_WORDS = re.compile(r"(?i)\b(\d{1,5})\s*(?:characters?|chars?|karakter\w*)")
 _EMPTY_WORDS = re.compile(r"(?i)\b(?:empty|blank|required|missing|bo[sş]\w*|gerekli|zorunlu)\b")
+# 12 Dec: 409 cases that are not "the same record again"
+_DELETE_REFUSED = re.compile(r"(?i)\b(?:can\W?not|can't|could not|must not|not allowed to)\b.{0,30}\b(?:delet|remov)\w*|\bsilinemez\b|\bsilinemiyor\b|\bsilemezsiniz\b")
+_NO_ROOM = re.compile(r"(?i)\b(?:full|sold out|capacity|quota|stock|no (?:seats?|places?|spots?)|kontenjan\w*|kapasite\w*|stok\w*|doldu|dolu|yer (?:yok|kalmad\w*))\b")
 _DUPLICATE_WORDS = re.compile(r"(?i)\b(?:already|duplicate|exists|zaten|mevcut|ayn[iı])\b")
 
 
@@ -750,6 +791,10 @@ def error_messages(text: str) -> List[Dict[str, Any]]:
             item["kind"] = "not_found"
         elif status in (401, 403):
             pass  # "Authentication required." is about the sign-in, not about an empty field
+        elif _DELETE_REFUSED.search(both):
+            item["kind"] = "in_use"
+        elif status == 409 and _NO_ROOM.search(message):
+            item["kind"] = "no_room"
         elif status == 409 or _DUPLICATE_WORDS.search(both):
             item["kind"] = "duplicate"
         elif _EMPTY_WORDS.search(both):
@@ -820,7 +865,13 @@ def _spread_messages(endpoints: List[Dict[str, Any]], flat: str):
     writers = [ep for ep in endpoints if ep["method"] == "POST" and "{" not in ep["path"] and not _is_sign_in(ep["path"])]
     with_id = [ep for ep in endpoints if "{" in ep["path"]]
     for item in loose:
-        targets = with_id if item["status"] == 404 else writers if item["status"] in (400, 409, 422) else []
+        if item.get("kind") == "in_use":
+            targets = [ep for ep in endpoints if ep["method"] == "DELETE"]
+        elif item.get("kind") == "no_room":  # "This event is full." is about joining it, not about adding events
+            targets = [ep for ep in endpoints if ep["method"] == "POST" and not _is_sign_in(ep["path"]) and (
+                "{" in ep["path"] or any(str(r).endswith("_id") for r in ep.get("request") or []))] or writers
+        else:
+            targets = with_id if item["status"] == 404 else writers if item["status"] in (400, 409, 422) else []
         named = [ep for ep in targets if _resource(ep["path"]) in fold(item["message"] + " " + item["case"])]
         for ep in named or targets:
             ep.setdefault("messages", []).append(dict(item))
@@ -829,7 +880,7 @@ def _spread_messages(endpoints: List[Dict[str, Any]], flat: str):
 
 
 def _is_sign_in(path: str) -> bool:
-    return bool(re.search(r"(?i)/(?:login|log-in|signin|sign-in|register|signup|sign-up|logout|token|giris|kayit)/?$", path))
+    return "{" not in path and bool(re.search(r"(?i)/(?:login|log-in|signin|sign-in|register|signup|sign-up|logout|token|giris|kayit)/?$", path))
 
 
 def _resource(path: str) -> str:

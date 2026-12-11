@@ -501,6 +501,132 @@ class RowButtonsOfTheMastersPage(SpecCase):
         self.assertEqual(got["options"][1:], ["Tea", "Coffee"])
 
 
+class RulesBetweenRecords(SpecCase):
+    """12 Dec: a full event, a product without stock, overlapping days, a borrowed book, somebody else's post."""
+
+    def signed_in(self, client, register, login, body):
+        client.post(register, json=body)
+        return next(iter(client.post(login, json={k: v for k, v in body.items() if k != "email" or "username" not in body}).json().values()))
+
+    def test_a_full_event(self):
+        client = self.client(self.contract(docs.EVENT_CAPACITY))
+        ali, veli = (self.signed_in(client, "/api/register", "/api/login", {"username": n, "password": "secret12"}) for n in ("ali", "veli"))
+        self.say(client, "POST", "/api/events", 201, {"title": "C", "date": "2026-12-30", "capacity": 1}, ali)
+        got = self.say(client, "POST", "/api/events/1/register", 201, token=ali)
+        self.assertEqual((got["event_id"], got["user_id"]), (1, 1))
+        self.say(client, "POST", "/api/events/1/register", 409, token=ali)
+        self.say(client, "POST", "/api/events/1/register", 409, token=veli, answer={"error": "This event is full."})
+        self.say(client, "POST", "/api/events/8/register", 404, token=veli, answer={"error": "Event not found."})
+
+    def test_an_order_lowers_the_stock(self):
+        client = self.client(self.contract(docs.SHOP_STOCK))
+        self.say(client, "POST", "/products", 201, {"name": "Pen", "price": 10, "stock": 5})
+        self.say(client, "POST", "/orders", 201, {"product_id": 1, "quantity": 4})
+        self.say(client, "POST", "/orders", 409, {"product_id": 1, "quantity": 2}, answer={"error": "Not enough stock."})
+        self.assertEqual(self.say(client, "GET", "/products/1", 200)["stock"], 1)
+
+    def test_a_borrowed_book_stays(self):
+        client = self.client(self.contract(docs.TURKISH_LIBRARY))
+        ali = self.signed_in(client, "/api/kayit", "/api/giris", {"kullanici_adi": "ali", "sifre": "gizli123"})
+        self.say(client, "POST", "/api/kitaplar", 201, {"baslik": "S", "yazar": "H"}, ali, {"id": 1, "baslik": "S", "yazar": "H"})
+        self.say(client, "POST", "/api/kitaplar/1/odunc", 201, token=ali, answer={"id": 1, "kitap_id": 1, "durum": "aktif"})
+        self.say(client, "DELETE", "/api/kitaplar/1", 409, token=ali, answer={"hata": "Ödünçteki kitap silinemez."})
+        self.say(client, "POST", "/api/kitaplar/1/iade", 200, token=ali, answer={"id": 1, "kitap_id": 1, "durum": "iade edildi"})
+        self.say(client, "DELETE", "/api/kitaplar/1", 204, token=ali)
+
+    def test_overlapping_days_only(self):
+        client = self.client(self.contract(docs.HOTEL_DATES))
+        self.say(client, "POST", "/api/rooms", 201, {"number": "101", "type": "d", "price_per_night": 80})
+
+        def book(a, b, status, answer=None):
+            self.say(client, "POST", "/api/bookings", status, {"room_id": 1, "guest_name": "A", "check_in": a, "check_out": b}, answer=answer)
+        book("2026-12-20", "2026-12-22", 201)
+        book("2026-12-21", "2026-12-25", 409, {"error": "Room is already booked for these dates."})
+        book("2026-12-22", "2026-12-25", 201)
+        book("2026-12-28", "2026-12-25", 400, {"error": "check_out must be after check_in."})
+        self.say(client, "POST", "/api/bookings/1/cancel", 200)
+        book("2026-12-20", "2026-12-21", 201)
+
+    def test_overlapping_hours_of_the_same_day(self):
+        client = self.client(self.contract(docs.COURT_HOURS))
+        self.say(client, "POST", "/api/auth/register", 400, {"email": "alix", "password": "gizli123"}, answer={"error": "Geçerli bir e-posta giriniz."})
+        ali = self.signed_in(client, "/api/auth/register", "/api/auth/login", {"email": "ali@x.com", "password": "gizli123"})
+        self.say(client, "POST", "/api/sahalar", 201, {"ad": "S", "saatlik_ucret": 5}, ali)
+        for day, a, b, status in ((20, "18:00", "19:00", 201), (20, "18:30", "19:30", 409), (20, "19:00", "20:00", 201), (21, "18:00", "19:00", 201)):
+            self.say(client, "POST", "/api/rezervasyonlar", status, {"saha_id": 1, "tarih": f"2026-12-{day}", "baslangic_saati": a, "bitis_saati": b}, ali)
+
+    def test_somebody_elses_post(self):
+        client = self.client(self.contract(docs.BLOG_OWNERS))
+        ali, veli = (self.signed_in(client, "/auth/register", "/auth/login", {"username": n, "email": n + "@x.com", "password": "secret12"})
+                     for n in ("ali", "veli"))
+        self.assertEqual(self.say(client, "POST", "/posts", 201, {"title": "a", "content": "b"}, ali)["author"], "ali")
+        self.assertEqual(len(self.say(client, "GET", "/posts", 200)), 1)  # everybody reads
+        self.say(client, "PUT", "/posts/1", 403, {"title": "x", "content": "b"}, veli, {"error": "You can only edit your own posts."})
+        self.say(client, "DELETE", "/posts/1", 403, token=veli, answer={"error": "You can only delete your own posts."})
+        self.say(client, "DELETE", "/posts/5", 404, token=veli, answer={"error": "Post not found."})
+
+    def test_totals_and_groups(self):
+        client = self.client(self.contract(docs.GROUPED_SUMMARY))
+        for title, amount, category in (("a", 10, "food"), ("b", 20.5, "food"), ("c", 5, "bus")):
+            self.say(client, "POST", "/expenses", 201, {"title": title, "amount": amount, "category": category, "date": "2026-12-01"})
+        self.say(client, "GET", "/expenses/by-category", 200, answer=[{"category": "bus", "total": 5, "count": 1},
+                                                                        {"category": "food", "total": 30.5, "count": 2}])
+        self.say(client, "GET", "/expenses/stats", 200, answer={"total": 35.5, "average": 11.83, "highest": 20.5, "count": 3,
+                                                                 "by_category": {"bus": 5, "food": 30.5}})
+        client = self.client(self.contract(docs.TURKISH_SUMMARY))
+        self.say(client, "POST", "/api/harcamalar", 201, {"aciklama": "M", "tutar": 250.5, "kategori": "g", "tarih": "2026-12-10"})
+        self.say(client, "GET", "/api/harcamalar/ozet", 200, answer={"toplam": 250.5, "adet": 1})
+
+    def test_filters_named_in_different_places(self):
+        client = self.client(self.contract(docs.PAGED_LIST))
+        for n in range(6):
+            self.say(client, "POST", "/api/products", 201, {"name": f"N{n}", "price": n + 1, "category": "ab"[n % 2]})
+        self.assertEqual(self.say(client, "GET", "/api/products?category=a", 200)["total"], 3)
+        got = self.say(client, "GET", "/api/products?page=2&limit=2&sort=price&order=desc", 200)
+        self.assertEqual(([x["price"] for x in got["items"]], got["page"], got["total"]), ([4, 3], 2, 6))
+
+    def test_a_department_with_employees(self):
+        client = self.client(self.contract(docs.EMPLOYEE_TABLE))
+        self.say(client, "POST", "/api/departments", 201, {"name": "IT"})
+        who = {"full_name": "A", "email": "a@x.com", "salary": 5, "department_id": 1}
+        self.say(client, "POST", "/api/employees", 400, dict(who, email="ax"), answer={"error": "Email is not valid."})
+        self.say(client, "POST", "/api/employees", 201, who)
+        self.say(client, "DELETE", "/api/departments/1", 409, answer={"error": "Department has employees."})
+
+    def test_the_smoke_test_notices_each_missing_rule(self):
+        off = [('for g in MASTER_APP.get("guards") or []:', "for g in []:")]
+        for text, said in ((docs.EVENT_CAPACITY, "kontenjan"), (docs.SHOP_STOCK, "yetersiz stok"), (docs.TURKISH_LIBRARY, "silinebiliyor"),
+                           (docs.HOTEL_DATES, "çakışan"), (docs.COURT_HOURS, "çakışan")):
+            contract = self.contract(text)
+            result = smoke_test.run_smoke_test(self.folder(contract, off), contract)
+            self.assertIn(said, " ".join(str(c["error"]) for c in result["checks"] if not c["ok"]))
+        contract = self.contract(docs.BLOG_OWNERS)
+        result = smoke_test.run_smoke_test(self.folder(contract, [("raise HTTPException(*said[act])", "pass"), (
+            'raise HTTPException(403, _m_t(', 'raise HTTPException(404, _m_t(')]), contract)
+        self.assertIn("403", " ".join(str(c["error"]) for c in result["checks"] if not c["ok"]))
+
+    def test_the_same_rules_from_plain_sentences(self):
+        for text, kind in (("Etkinlik sitesi: kullanıcılar giriş yapsın, etkinlik ekleyip katılabilsin. Her etkinliğin kontenjanı olsun, "
+                            "kontenjan dolunca katılım alınmasın.", "capacity"),
+                           ("Event app: users sign up and log in, create events with a capacity and join events. When an event is full "
+                            "nobody can join.", "capacity"),
+                           ("Ürün ve sipariş uygulaması: kullanıcılar giriş yapıp ürün sipariş etsin. Stok yetersizse sipariş verilemesin, "
+                            "sipariş verilince stok azalsın.", "stock"),
+                           ("Kütüphane: üyeler giriş yapıp kitap ödünç alsın ve iade etsin. Ödünçteki kitap silinemez.", "in_use")):
+            with self.subTest(text=text[:40]):
+                contract = fallback_contract(text, text[:30])
+                self.assertEqual([g["kind"] for g in contract.get("guards") or []], [kind])
+                self.assertEqual(smoke_test.run_smoke_test(self.folder(contract), contract)["status"], "PASSED")
+        plain = "Film sitesi: kullanıcılar giriş yapsın, film ekleyip yorum yapsın. Kullanıcı başkasının filmini silemez."
+        self.assertFalse(fallback_contract(plain, "Film").get("guards"))
+
+    def test_enrolling_in_a_course_is_not_signing_up(self):
+        paths = [e["path"] for e in fallback_contract("Kurs sistemi: kullanıcılar kayıt olup giriş yapsın, kursa kaydolsun.", "Kurs")["endpoints"]]
+        self.assertIn("/courses/{id}/enroll", paths)
+        paths = [e["path"] for e in fallback_contract("Etkinlik sitesi: kullanıcılar siteye kayıt olsun, etkinlik eklesin.", "E")["endpoints"]]
+        self.assertFalse([p for p in paths if "enroll" in p or "join" in p])
+
+
 class BrowserFallback(unittest.TestCase):
     def test_the_other_browser_is_tried(self):
         """11 Dec: Edge 159 prints nothing with --dump-dom, so every page check was skipped."""

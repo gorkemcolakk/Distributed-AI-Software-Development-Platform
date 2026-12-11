@@ -84,6 +84,10 @@ RENT_WORDS = _words(r"kirala\w*", r"kiralik\w*", r"rent\w*")
 RETURN_WORDS = _words(r"iade\w*", r"geri ver\w*", r"geri getir\w*", r"teslim et\w*", r"return\w*",
                       r"give back")
 JOIN_WORDS = _words(r"katil\w*", r"join\w*", r"attend\w*", r"enrol\w*", r"abone ol\w*")
+# "kursa kaydolsun" / "etkinliğe kayıt olabilsin" is about the course, "siteye kaydolsun" about the account
+ENROLL_WORDS = _words(r"(?:kurs|ders|etkinli|egitim|atolye|seminer|turnuva|kulub|kulup)\w* (?:kaydol\w*|kayit ol\w*)", r"enrol\w*")
+CAPACITY_WORDS = _words(r"kontenjan\w*", r"kapasite\w*", r"capacity", r"capacities")
+ORDER_WORDS = _words(r"siparis\w*", r"satin al\w*", r"(?<!in )(?<!alphabetical )orders?(?! (?:to|by))", r"purchase\w*", r"buy")
 CANCEL_WORDS = _words(r"iptal\w*", r"vazgec\w*", r"cancel\w*")
 COMPLETE_WORDS = _words(r"tamamla\w*", r"bitir\w*", r"bitti\w*", r"yapildi\w*", r"complete\w*", r"done",
                         r"mark\w* as")
@@ -236,11 +240,23 @@ def _requirement_links(contract: Dict[str, Any], text: str) -> List[Tuple[int, D
                                         singular(table).title())),
                           (2, _endpoint("GET", f"/{table}", f"the logged-in user's {table}", None,
                                         f"list of {singular(table).title()}"))]
-    if JOIN_WORDS.search(text) and not membership and not exclusive and not BORROW_WORDS.search(text):
+    enroll = ENROLL_WORDS.search(text) and not membership and not exclusive and not BORROW_WORDS.search(text)
+    if enroll and _add_link_entity(contract, "enrollments", "Enrollment", target, [(STATE_FIELD, "text")]):
+        additions += [(2, _endpoint("POST", f"{path}/enroll", f"enroll in a {singular(target)}", None, "Enrollment")),
+                      (2, _endpoint("GET", "/enrollments", "what the logged-in user enrolled in", None,
+                                    "list of Enrollment"))]
+    if JOIN_WORDS.search(text) and not enroll and not membership and not exclusive and not BORROW_WORDS.search(text):
         if _add_link_entity(contract, "participations", "Participation", target, [(STATE_FIELD, "text")]):
             additions += [(2, _endpoint("POST", f"{path}/join", f"join a {singular(target)}", None, "Participation")),
                           (2, _endpoint("GET", "/participations", "what the logged-in user joined", None,
                                         "list of Participation"))]
+    # 12 Dec: "ürün sipariş etsin": an order is for one thing with a price or a stock, and says how many
+    priced = {"price", "stock", "fiyat", "stok"} & set(model.tables[target]["fields"])
+    if ORDER_WORDS.search(text) and priced and not linked and not any(
+            t in model.tables for t in ("orders", "purchases", "sales", "order_items")):
+        if _add_link_entity(contract, "orders", "Order", target, [("quantity", "integer"), (STATE_FIELD, "text")]):
+            additions += [(2, _endpoint("POST", f"{path}/order", f"order a {singular(target)}", ["quantity"], "Order")),
+                          (2, _endpoint("GET", "/orders", "the logged-in user's orders", None, "list of Order"))]
     has_review = any(t in PUBLIC_LINK_TABLES for t in model.tables) or any(
         f in ("rating", "comment", "review", "stars", "puan", "yorum") for i in model.tables.values() for f in i["fields"])
     if REVIEW_WORDS.search(text) and not has_review:
@@ -410,6 +426,10 @@ def _enrich_fields(contract: Dict[str, Any], text: str = ""):
                 if name not in _field_names(entity) and _named_in(name, text):
                     _add_field(entity, name, kind)
                     added.append(name)
+        if CAPACITY_WORDS.search(text) and table == _main_shared_table(model) and not any(
+                f in spec_rules.ROOM_FIELDS for i in model.tables.values() for f in i["fields"]):
+            _add_field(entity, "capacity", "integer")  # "kontenjan dolunca katılım alınmasın" needs the number
+            added.append("capacity")
         if not added:
             continue
         for ep in contract["endpoints"]:
@@ -540,7 +560,7 @@ def _complete_tool(contract: Dict[str, Any], text: str) -> Dict[str, Any]:
 # the document's paths (prefix kept), its request fields, nothing added (no sign-in unless the document has
 # it, no extra fields, no borrow / delete / edit), and per endpoint what the document says about it.
 QUERY_ONLY = ("search", "q", "query", "filter", "keyword", "term", "page", "limit", "offset", "sort", "order")
-SPEC_ENDPOINT_KEYS = ("status", "errors", "envelope", "messages", "done_body", "example", "order", "limit", "stats",
+SPEC_ENDPOINT_KEYS = ("status", "errors", "envelope", "messages", "done_body", "example", "order", "limit", "stats", "sums", "groups",
                       "wrap", "public", "shape", "children", "spec")
 
 
@@ -586,7 +606,8 @@ def _guess_type(name: str) -> str:
     if name == "id" or name.endswith("_id") or name in ("count", "quantity", "year", "age", "capacity", "stock", "yil",
                                                         "adet", "yas", "kapasite", "stok", "miktar", "sayfa_sayisi"):
         return "integer"
-    if name in ("price", "amount", "total", "rating", "score_avg", "fiyat", "tutar", "ucret", "puan"):
+    if name in ("price", "amount", "total", "rating", "score_avg", "fiyat", "tutar", "ucret", "puan", "salary", "maas", "wage", "cost", "budget", "butce", "balance",
+                "bakiye", "weight", "kilo", "gpa", "fee") or name.endswith(("_price", "_fiyati", "_amount", "_cost", "_fee", "_total")):
         return "real"
     return "text"
 
@@ -649,6 +670,10 @@ def _is_personal(table: str, requirement: str) -> bool:
         return True
     names = {table.replace("_", " "), singular(table).replace("_", " "), own.replace("_", " ")}
     for clause in re.split(r"[.\n;]", spec_reader.fold(requirement)):
+        # "You can only edit your own posts." is about changing them: everybody may still read every post
+        if re.search(r"\b(?:edit|update|delete|change|modify|remove|duzenle\w*|guncelle\w*|sil\w*|degistir\w*)\b", clause) and not re.search(
+                r"\b(?:see|view|list|read|access|gor\w*|listele\w*|eris\w*)\b", clause):
+            continue
         if _ONLY_OWN.search(clause) and any(re.search(r"\b" + re.escape(n), clause) for n in names if len(n) >= 3):
             return True
     return False
@@ -719,7 +744,9 @@ def _seed_tables(contract: Dict[str, Any], endpoints: List[Dict[str, Any]], auth
             records = re.search(r"(?:[^s]s|lar|ler)$", table) and table not in STATE_FIELD_NAMES
             if not records or ep.get("stats") or set(shown) - {"id"} <= parent or _entity(contract, table):
                 continue
-            shown = {f"{singular(ident(segs[0]))}_id": "integer", **shown}
+            stem = re.sub(r"(?<=...)(?:lar|ler)$", "", ident(segs[0]))  # "ogrenci_id" for /ogrenciler/{id}/notlar
+            fk = f"{stem}_id" if f"{stem}_id" in shown or stem != ident(segs[0]) else f"{singular(ident(segs[0]))}_id"
+            shown = {fk: "integer", **shown}
         else:
             continue
         if not shown:
@@ -797,7 +824,10 @@ def _complete_from_spec(contract: Dict[str, Any], spec: Dict[str, Any], requirem
         for ep in endpoints:
             found = model.endpoint(ep["method"], ep["path"]) or {}
             # 12 Dec: GET /doctors/{id}/appointments answers appointments, so its fields are theirs
-            if (found.get("link") if found.get("role") in ("nested", "link") else found.get("table")) != table:
+            # and POST /books/{id}/return answers {"book_id": ...}: the loan that was closed, not the book
+            about_link = found.get("role") in ("nested", "link") or (
+                found.get("role") in ("close_via", "unlink") and found.get("fk") in [ident(x) for x in ep["_fields"]])
+            if (found.get("link") if about_link else found.get("table")) != table:
                 continue
             for name, kind in ep["_types"].items():  # the example's value says the type ("rating": 5)
                 types.setdefault(name, kind)
@@ -897,6 +927,9 @@ def complete_contract(contract: Optional[Dict[str, Any]], requirement: str = "",
             out["checks"] = checks
         if limits:
             out["limits"] = limits
+        guards = spec_rules.read_guards(requirement, out)
+        if guards:
+            out["guards"] = guards
     return out
 
 

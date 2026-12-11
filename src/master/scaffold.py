@@ -172,7 +172,10 @@ def backend_skeleton(contract: Optional[Dict[str, Any]]) -> str:
                 hint += "; " + ", ".join(f'"{k}" = the sum of {v}' for k, v in env["sums"].items())
         if ep.get("wrap"):
             hint += f' (wrapped: {{"{ep["wrap"]["key"]}": <the record>, ...}} as the document shows)'
-        if ep.get("stats"):
+        if ep.get("groups"):
+            hint = (f"one row per {ep['groups']['by']} (GROUP BY): " + ", ".join(
+                f"{k} = {v}" for k, v in ep["groups"]["numbers"].items()) + ", as the document shows")
+        elif ep.get("stats"):
             hint = "return the numbers " + ", ".join(ep["stats"]) + " computed from the tables"
         if ep.get("public") and model.auth:
             hint += "; public: works without a token (do not call current_user)"
@@ -184,7 +187,7 @@ def backend_skeleton(contract: Optional[Dict[str, Any]]) -> str:
             f"    # TODO: {ep.get('description') or part['method'] + ' ' + part['path']}"
             f"{' -> ' + str(ep['response']) if ep.get('response') else ''}\n"
             f"    raise HTTPException(501, \"not implemented\")\n")
-    rules = describe(contract.get("checks") or [], contract.get("limits") or [])
+    rules = describe(contract.get("checks") or [], contract.get("limits") or [], contract.get("guards") or [])
     if rules and stubs:
         stubs.insert(0, "# VALUE RULES of the requirement (check them in every add / edit endpoint):\n"
                      + "\n".join(f"# - {line}" for line in rules) + "\n")
@@ -899,8 +902,17 @@ def _m_visible(table: str, row: Dict[str, Any], user: Optional[Dict[str, Any]]) 
     return row.get("user_id") in (None, user["id"])
 
 
-def _m_get(table: str, row_id: Any, user: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+def _m_refuse(table: str, act: str):
+    """"You can only edit your own posts.": the document's answer to somebody else's record."""
+    said = (((MASTER_APP.get("spec") or {}).get("messages") or {}).get(table) or {}).get("forbidden") or {}
+    if act in said:
+        raise HTTPException(*said[act])
+
+
+def _m_get(table: str, row_id: Any, user: Optional[Dict[str, Any]], act: str = "") -> Dict[str, Any]:
     row = _m_row(table, row_id)
+    if row is not None and not _m_visible(table, row, user):
+        _m_refuse(table, act)
     if row is None or not _m_visible(table, row, user):
         said = ((MASTER_APP.get("spec") or {}).get("messages") or {}).get(table) or {}
         name = _m_name(table)
@@ -910,8 +922,9 @@ def _m_get(table: str, row_id: Any, user: Optional[Dict[str, Any]]) -> Dict[str,
     return row
 
 
-def _m_own(row: Dict[str, Any], user: Optional[Dict[str, Any]]):
+def _m_own(row: Dict[str, Any], user: Optional[Dict[str, Any]], table: str = "", act: str = ""):
     if user is not None and row.get("user_id") not in (None, user["id"]):
+        _m_refuse(table, act)
         raise HTTPException(403, _m_t("Bu kayıt size ait değil", "This record is not yours"))
 
 
@@ -1061,7 +1074,35 @@ def m_sum(rows: List[Dict[str, Any]], field: str) -> Any:
     return int(total) if total == int(total) else total
 
 
-def m_stats(table: Optional[str], keys: List[str], authorization: Optional[str], parent: Any = None) -> Dict[str, Any]:
+def _m_amount(info: Dict[str, Any]) -> str:
+    """The number of a record a sum is about: its amount / price, else its first number."""
+    numbers = [f for f, kind in info["fields"].items() if kind in ("INTEGER", "REAL") and f not in (info.get("bools") or ())
+               and f not in info["links"] and f not in ("id", "user_id")]
+    return next((f for w in ("amount", "tutar", "total", "toplam", "price", "fiyat", "cost", "ucret") for f in numbers if w in f),
+                next(iter(numbers), ""))
+
+
+def m_groups(table: Optional[str], by: str, numbers: Dict[str, str], authorization: Optional[str]) -> List[Dict[str, Any]]:
+    """One row per category: [{"category": "food", "total": 250.5, "count": 3}]."""
+    user = m_viewer(authorization)
+    if table is None or by not in _m_info(table)["fields"]:
+        table = next((t for t, i in MASTER_APP["tables"].items() if by in i["fields"]), table)
+    info = _m_info(table)
+    mine = user is not None and info["visibility"] == "private"
+    rows = query(f"SELECT * FROM {table}" + (" WHERE user_id = ?" if mine else ""), (user["id"],) if mine else ())
+    out = []
+    for value in sorted({str(r.get(by) or "") for r in rows}):
+        part, line = [r for r in rows if str(r.get(by) or "") == value], {by: value}
+        for key, how in numbers.items():
+            field = key if key in info["fields"] else _m_amount(info)
+            total = m_sum(part, field) if field else 0
+            line[key] = len(part) if how == "count" or not field else total if how == "sum" else round(total / len(part), 2)
+        out.append(line)
+    return out
+
+
+def m_stats(table: Optional[str], keys: List[str], authorization: Optional[str], parent: Any = None,
+            sums: Any = ()) -> Dict[str, Any]:
     """The document's summary numbers ({"total": 3, "done": 1, "average_rating": 4.5}) from the records; with
     a parent id (GET /students/{id}/average) from the records that belong to it."""
     user = m_viewer(authorization)
@@ -1077,7 +1118,8 @@ def m_stats(table: Optional[str], keys: List[str], authorization: Optional[str],
         mine = user is not None and _m_info(name)["visibility"] == "private"
         return query(f"SELECT * FROM {name}" + (" WHERE user_id = ?" if mine else ""), (user["id"],) if mine else ())
 
-    fill_words = ("total", "count", "number", "num", "sum", "average", "avg", "mean", "ortalama", "toplam", "of", "all")
+    fill_words = ("total", "count", "number", "num", "sum", "average", "avg", "mean", "ortalama", "toplam", "of", "all",
+                  "adet", "sayi", "sayisi", "kayit", "max", "min", "highest", "lowest", "maximum", "minimum", "largest", "en", "yuksek", "dusuk")
     out: Dict[str, Any] = {}
     for key in keys:
         word = "".join("_" + c.lower() if c.isupper() else c for c in key).strip("_").lower()
@@ -1090,14 +1132,25 @@ def m_stats(table: Optional[str], keys: List[str], authorization: Optional[str],
         info, rows = _m_info(base), rows_of(base)
         parts = [p for p in word.replace(base, "").split("_") if p and p != _m_singular(base)]
         average = any(p in ("average", "avg", "mean", "ortalama") for p in parts)
+        edge = max if {"max", "highest", "maximum", "largest", "yuksek"} & set(parts) else min if (
+            {"min", "lowest", "minimum", "dusuk"} & set(parts)) else None
+        counts = any(p in ("count", "adet", "sayi", "sayisi", "number", "num") for p in parts)
+        group = next((f for f in info["fields"] if word in (f"by_{f}", f"per_{f}", f"{f}s", f[:-1] + "ies", f"{f}ler", f"{f}lar",
+                                                             f"{f}_totals", f"{f}ye_gore", f"{f}ya_gore")), None)
+        if group:  # {"by_category": {"food": 100.0}}
+            out[key] = {line[group]: line["n"] for line in m_groups(base, group, {"n": "sum" if key in sums else "count"}, authorization)}
+            continue
         rest = "_".join(p for p in parts if p not in fill_words)
         flags = list(info.get("bools") or ())
+        if not rest and (edge or (key in sums and not counts)):
+            rest = _m_amount(info)
         if not rest and (average or (parent is not None and any(p in ("total", "sum", "toplam") for p in parts))):
             rest = next((f for f, kind in info["fields"].items() if kind in ("INTEGER", "REAL") and f not in flags
                          and f not in info["links"] and f not in ("id", "user_id")), "")
         if rest in info["fields"] and info["fields"][rest] in ("INTEGER", "REAL") and rest not in flags:
             numbers = [_m_number(r.get(rest)) for r in rows if _m_number(r.get(rest)) is not None]
-            value = round(sum(numbers) / len(numbers) if average and numbers else sum(numbers), 2)
+            value = round((edge(numbers) if numbers else 0) if edge else sum(numbers) / len(numbers) if average and numbers
+                          else sum(numbers), 2)
             out[key] = int(value) if value == int(value) else value
             continue
         if not rest:
@@ -1142,6 +1195,8 @@ def _m_check_link(table: str, data: Dict[str, Any], user: Optional[Dict[str, Any
         _m_get(target, data[fk], user)  # the thing exists (and the user may see it)
         active = [r for r in query(f"SELECT * FROM {table} WHERE {fk} = ?", (data[fk],)) if _m_active(table, r)]
         mine = user is not None and any(r.get("user_id") == user["id"] for r in active)
+        if any(g["kind"] == "overlap" and g["table"] == table for g in MASTER_APP.get("guards") or []):
+            continue  # a room is booked for a period, not until it is given back
         taken = (((MASTER_APP.get("spec") or {}).get("messages") or {}).get(table) or {}).get("taken")
         if taken and ((info["exclusive"] and active) or (info["membership"] and mine)):
             raise HTTPException(*taken)
@@ -1221,6 +1276,7 @@ def m_create(table: str, data: Dict[str, Any], authorization: Optional[str]) -> 
             _m_check_link(table, data, user)
         _m_check_unique(table, data)
         _m_totals(table, data)
+        spent = _m_guards(table, data)
         same = [f for f in (spec.get("unique") or {}).get(table) or [] if f in _columns(table)]
         if same and any(_m_active(table, r) for r in query(
                 f"SELECT * FROM {table} WHERE " + " AND ".join(f"lower({f}) = lower(?)" for f in same),
@@ -1233,6 +1289,8 @@ def m_create(table: str, data: Dict[str, Any], authorization: Optional[str]) -> 
             raise HTTPException(cap["status"], cap["message"])
         if user is not None:
             data["user_id"] = user["id"]
+            if said.get("owner") and not data.get(said["owner"][0]):  # {"author": "ali"}
+                data[said["owner"][0]] = user.get(said["owner"][1]) or user.get("username")
         if info.get("state") and not data.get(info["state"]):
             data[info["state"]] = said.get("active") or MASTER_ACTIVE
         for field, choices in (said.get("tally") or {}).items():  # a new poll starts with no votes
@@ -1251,7 +1309,42 @@ def m_create(table: str, data: Dict[str, Any], authorization: Optional[str]) -> 
                 data[field] = _m_now(field)
         _m_fill_required(table, data)
         row = insert(table, data)
+        for target, field, amount, target_id in spent:  # an order takes its products out of the stock
+            with DB_LOCK:
+                db.execute(f"UPDATE {target} SET {field} = {field} - ? WHERE id = ?", (amount, target_id))
+                db.commit()
     return _m_present(table, [row])[0]
+
+
+def _m_guards(table: str, data: Dict[str, Any], own_id: Any = None) -> List[Any]:
+    """"This event is full", "Not enough stock": refuses the new row; returns what it takes from the stock."""
+    spent = []
+    for g in MASTER_APP.get("guards") or []:
+        if g["table"] != table or g["kind"] == "in_use":
+            continue
+        if g["kind"] == "overlap":
+            begin, end = str(data.get(g["from"]) or ""), str(data.get(g["to"]) or "")
+            for r in query(f"SELECT * FROM {table} WHERE {g['fk']} = ?", (data.get(g["fk"]),)):
+                if r.get("id") == own_id or not _m_active(table, r) or (g.get("day") and r.get(g["day"]) != data.get(g["day"])):
+                    continue
+                if begin and end and begin < str(r.get(g["to"]) or "") and end > str(r.get(g["from"]) or ""):
+                    raise HTTPException(g["status"], g["message"])
+            continue
+        if own_id is not None:
+            continue
+        thing = _m_row(g["target"], data.get(g["fk"])) or {}
+        room = _m_number(thing.get(g["field"]))
+        if room is None:
+            continue
+        amount = (_m_number(data.get(g["amount"])) if g.get("amount") else None) or 1
+        if g["kind"] == "capacity":
+            room -= sum((_m_number(r.get(g["amount"])) if g.get("amount") else None) or 1 for r in query(
+                f"SELECT * FROM {table} WHERE {g['fk']} = ?", (thing["id"],)) if _m_active(table, r))
+        else:
+            spent.append((g["target"], g["field"], amount, thing["id"]))
+        if amount > room:
+            raise HTTPException(g["status"], g["message"])
+    return spent
 
 
 def _m_fill_required(table: str, data: Dict[str, Any]):
@@ -1277,8 +1370,8 @@ def _m_fill_required(table: str, data: Dict[str, Any]):
 
 def m_update(table: str, row_id: Any, data: Dict[str, Any], authorization: Optional[str]) -> Dict[str, Any]:
     user = m_viewer(authorization)
-    row = _m_get(table, row_id, user)
-    _m_own(row, user)
+    row = _m_get(table, row_id, user, "update")
+    _m_own(row, user, table, "update")
     cols = _columns(table)
     data = {k: v for k, v in (data or {}).items() if k in cols and k not in ("id", "user_id") and v is not None}
     main, spec = _m_info(table).get("main"), MASTER_APP.get("spec") or {}
@@ -1290,6 +1383,7 @@ def m_update(table: str, row_id: Any, data: Dict[str, Any], authorization: Optio
             _m_t(f"{main} boş olamaz", f"{main} cannot be empty")))
     _m_check(table, dict(row, **data), data)
     _m_check_unique(table, data, row_id)
+    _m_guards(table, dict(row, **data), row["id"])
     _m_totals(table, data, row)
     if data:
         with DB_LOCK:
@@ -1302,8 +1396,12 @@ def m_update(table: str, row_id: Any, data: Dict[str, Any], authorization: Optio
 
 def m_delete(table: str, row_id: Any, authorization: Optional[str]) -> Dict[str, Any]:
     user = m_viewer(authorization)
-    row = _m_get(table, row_id, user)
-    _m_own(row, user)
+    row = _m_get(table, row_id, user, "delete")
+    _m_own(row, user, table, "delete")
+    for g in MASTER_APP.get("guards") or []:
+        if g["kind"] == "in_use" and g["target"] == table and any(  # "A borrowed book cannot be deleted."
+                _m_active(g["table"], r) for r in query(f"SELECT * FROM {g['table']} WHERE {g['fk']} = ?", (row_id,))):
+            raise HTTPException(g["status"], g["message"])
     with DB_LOCK:
         if MASTER_APP.get("spec") is not None:  # a post's comments go with the post
             for child, info in MASTER_APP["tables"].items():
@@ -1494,6 +1592,8 @@ def _unique_fields(model: AppModel) -> Dict[str, List[str]]:
     for ep in model.endpoints:
         if ep.get("role") != "create" or not ep.get("table"):
             continue
+        if any(g["kind"] == "overlap" and g["table"] == ep["table"] for g in model.contract.get("guards") or []):
+            continue  # "already booked for these dates" is about the period
         raw = _raw_endpoint(model.contract, ep)
         info = model.tables[ep["table"]]
         case = next((m for m in raw.get("messages") or [] if m.get("kind") == "duplicate"), None)
@@ -1510,6 +1610,10 @@ def _unique_fields(model: AppModel) -> Dict[str, List[str]]:
             named = [x for x in sent if x in info["links"] or "date" in x or "time" in x]
         out[ep["table"]] = named or ([info["main"]] if info.get("main") else [])
     return out
+
+
+OWNER_NAMES = ("author", "username", "owner", "user", "created_by", "posted_by", "user_name", "author_name", "added_by", "yazar",
+               "kullanici", "kullanici_adi", "ekleyen", "olusturan", "sahip", "sahibi")
 
 
 def _spec_messages(model: AppModel) -> Dict[str, Dict[str, Any]]:
@@ -1532,6 +1636,18 @@ def _spec_messages(model: AppModel) -> Dict[str, Dict[str, Any]]:
                 if item.get("kind") == "not_found":
                     out[ep["table"]].setdefault("not_found", str(item.get("message") or ""))
             continue
+        if ep.get("role") in ("create", "list", "get") and model.auth:  # {"author": "ali"}: the user's own name
+            sent = {_ident(x) for e in model.contract.get("endpoints") or [] if str(e.get("method") or "").upper() in ("POST", "PUT")
+                    for x in e.get("request") or [] if isinstance(x, str)}
+            account = [_ident(x) for x in (model.contract.get("auth") or {}).get("fields") or []]
+            shown_by = next((_ident(k) for k, v in (raw.get("example") or {}).items() if isinstance(v, str) and _ident(k) not in sent
+                             and _ident(k) in info["fields"] and _ident(k) in OWNER_NAMES), None)
+            if shown_by and "owner" not in said:
+                sign_up = next((e.get("example") or {} for e in model.contract.get("endpoints") or []
+                                if str(e.get("path") or "").rstrip("/") == (model.auth_paths or ("",))[0]), {})
+                value = (raw.get("example") or {}).get(shown_by)
+                said["owner"] = [shown_by, next((_ident(k) for k, v in sign_up.items() if v == value and _ident(k) in account),
+                                                next((x for x in account if x in ("username", "name", "full_name", "kullanici_adi", "ad")), "username"))]
         if ep.get("role") == "create":  # {"done": false, "votes": 0} in the answer but not in the request
             sent = {_ident(x) for x in raw.get("request") or []}
             defaults = {_ident(k): int(v) for k, v in (raw.get("example") or {}).items()
@@ -1543,6 +1659,9 @@ def _spec_messages(model: AppModel) -> Dict[str, Dict[str, Any]]:
             if not isinstance(item, dict):
                 continue
             kind, text = item.get("kind"), str(item.get("message") or "")
+            if item.get("status") == 403 and text and ep.get("role") in ("update", "delete", "close", "state", "get", "toggle"):
+                said.setdefault("forbidden", {}).setdefault(ep["role"], [403, text])
+                continue
             if kind == "too_long" and _about_other_field(info, text):
                 continue  # "Comment must be at most 500 characters.": contract["checks"] has it
             if ep.get("role") == "link" and ep.get("link"):  # "This book is already borrowed."
@@ -1588,6 +1707,7 @@ def _helpers(model: AppModel) -> str:
         checks.setdefault(rule["table"], []).append({k: v for k, v in rule.items() if k != "table"})
     runtime["checks"] = checks
     runtime["limits"] = {x["table"]: x for x in model.contract.get("limits") or []}
+    runtime["guards"] = list(model.contract.get("guards") or [])
     shown = sorted({_ident(k) for ep in model.contract.get("endpoints") or [] if isinstance(ep, dict)
                     for k in (ep.get("example") or {})})
     for entity in model.contract.get("entities") or []:
@@ -1623,8 +1743,11 @@ def _call(part: Dict[str, Any], info: Dict[str, Any]) -> str:
     qargs = part["query_args"]
     search_arg = next((a for a in qargs if a in ("q", "query", "search", "keyword", "keywords", "term", "text")), None)
     filters = "{" + ", ".join(f"{a!r}: {a}" for a in qargs if a != search_arg) + "}"
+    if part["ep"].get("groups"):
+        return f"return m_groups({table!r}, {_ident(part['ep']['groups']['by'])!r}, {part['ep']['groups']['numbers']!r}, authorization)"
     if part["ep"].get("stats"):
-        return f"return m_stats({table!r}, {list(part['ep']['stats'])!r}, authorization" + (f", {pid})" if pid and table else ")")
+        sums = f", sums={part['ep']['sums']!r}" if part["ep"].get("sums") else ""
+        return f"return m_stats({table!r}, {list(part['ep']['stats'])!r}, authorization" + (f", {pid}" if pid and table else "") + sums + ")"
     if role == "toggle" and table and pid:
         return f"return m_toggle({table!r}, {pid}, authorization)"
     if role == "tally" and table and pid:

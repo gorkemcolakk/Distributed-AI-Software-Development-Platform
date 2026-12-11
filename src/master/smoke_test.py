@@ -513,6 +513,9 @@ try:
                 ok, error = False, "sözleşmedeki alanlarla gönderilen istek reddedildi (422): " + detail
             else:
                 note = "422 (zorunlu sorgu parametresi bekliyor olabilir)"
+        elif code == 409 and kind == "delete" and any(g["kind"] == "in_use" and g["target"] == table
+                                                      for g in contract.get("guards") or []):
+            note = "kullanımdaki kayıt silinmedi (kural)"  # a free record is deleted in the rules' own check below
         elif real_id and code in (404, 409) and kind in ("link", "get", "update", "state", "bump", "toggle", "tally", "close", "close_via",
                                                           "nested", "delete", "unlink"):
             ok = False
@@ -538,8 +541,11 @@ try:
                     and any(k not in data for k in ep["example"])):
                 ok, error = False, ("yanıtta belgedeki alan yok: " + ", ".join(k for k in ep["example"] if k not in data)
                                     + " (gelen: " + detail[:80] + ")")
+            elif ep.get("groups"):
+                if not isinstance(data, list) or any(not isinstance(x, dict) or not set(ep["stats"]) <= set(x) for x in data):
+                    ok, error = False, "gruplu özet belgedeki gibi değil: " + detail[:80]
             elif ep.get("stats") and not (isinstance(data, dict) and all(
-                    isinstance(data.get(k), (int, float)) for k in ep["stats"])):
+                    isinstance(data.get(k), (int, float, dict)) for k in ep["stats"])):
                 ok, error = False, "özet sayıları eksik (" + ", ".join(ep["stats"]) + " bekleniyordu): " + detail[:80]
             elif env and method == "GET" and not (
                     isinstance(data, dict) and isinstance(data.get(env.get("list")), list)
@@ -570,7 +576,10 @@ try:
                                + dup.text[:120], kind="behavior", routes=[[method, path]])
                 except Exception:
                     pass
-            if 400 in errs and main_field and main_field in body:  # the document: an empty value is rejected
+            told = [m for m in ep.get("messages") or [] if m.get("status") in (400, 422)]
+            asks_for_main = said(ep, "empty") or not told or any(
+                c["table"] == table and c["field"] == main_field and c["kind"] == "required" for c in contract.get("checks") or [])
+            if 400 in errs and main_field and main_field in body and asks_for_main:  # the document: an empty value is rejected
                 try:
                     bad = client.request(method, url, json=dict(body, **{main_field: "   "}), headers=headers)
                     if bad.status_code < 300:
@@ -715,7 +724,7 @@ try:
                     elif code3 >= 500:
                         record(ep, code3, False, "alınmış kaydı tekrar alma denemesi sunucu hatası verdi: " + text3,
                                kind="behavior", routes=[[method, path]])
-        elif kind in ("list", "mine") and table and not param:
+        elif kind in ("list", "mine") and table and not param and not ep.get("stats"):
             rows = rows_of(data)
             rec = created.get(table)
             routes = [[method, path]]
@@ -825,6 +834,133 @@ try:
             record(take, last.status_code, False, "sınır uygulanmıyor: " + cap["message"], kind="behavior", routes=route)
         elif last is not None and last.status_code >= 500:
             record(take, last.status_code, False, "sınır sunucu hatası verdi: " + last.text[:100], kind="behavior", routes=route)
+    # 12 Dec: "403 You can only edit your own posts.": user B on a record of user A
+    for ep in endpoints if SPEC and tokens.get("A") and tokens.get("B") else []:
+        own = next((m for m in ep.get("messages") or [] if m.get("status") == 403), None)
+        table = info(ep).get("table")
+        add = next((e for e in endpoints if info(e).get("table") == table and info(e).get("role") == "create"), None)
+        if own is None or add is None or info(ep).get("role") not in ("update", "delete") or (tables.get(table) or {}).get("links"):
+            continue
+        try:
+            main_name = (tables.get(table) or {}).get("main")
+            thing = fit(table, {f: sample(f) for f in add.get("request") or []})
+            if isinstance(thing.get(main_name), str):
+                thing[main_name] = fit(table, {main_name: "owner " + str(ep["method"])})[main_name]
+            made = body_json(client.request(add["method"], add["path"], json=thing, headers=headers_for("A")))
+            key = (add.get("wrap") or {}).get("key")
+            made = made.get(key) if key and isinstance(made, dict) else made
+            got = client.request(ep["method"], fill(str(ep["path"]), made["id"]), headers=headers_for("B"), json=None if str(
+                ep["method"]).upper() == "DELETE" else fit(table, {f: sample(f) for f in ep.get("request") or []}))
+            if got.status_code != 403:
+                record(ep, got.status_code, False, "başkasının kaydında 403 bekleniyordu, " + str(got.status_code) + " döndü",
+                       kind="behavior", routes=[[str(ep["method"]).upper(), str(ep["path"])]])
+            elif message_problem(got, own):
+                record(ep, got.status_code, False, message_problem(got, own), kind="behavior",
+                       routes=[[str(ep["method"]).upper(), str(ep["path"])]])
+        except Exception:
+            continue
+    # 12 Dec: rules between records: a full event, a product without stock, a borrowed book that is deleted
+    for g in contract.get("guards") or []:
+        take = next((e for e in endpoints if (info(e).get("role") == "link" and info(e).get("link") == g["table"])
+                     or (info(e).get("role") == "create" and info(e).get("table") == g["table"])), None)
+        add = next((e for e in endpoints if info(e).get("table") == g["target"] and info(e).get("role") == "create"), None)
+        drop = next((e for e in endpoints if info(e).get("table") == g["target"] and info(e).get("role") == "delete"), None)
+        links = (tables.get(g["table"]) or {}).get("links") or {}
+        if g["kind"] == "overlap":
+            if take is None or add is None or {g["from"], g["to"], g["fk"]} - set(take.get("request") or []) - (
+                    {g["fk"]} if has_param(str(take["path"])) else set()):
+                continue
+            try:
+                made = body_json(client.request(add["method"], add["path"], headers=headers_for("A"), json=dict(
+                    fit(g["target"], {f: sample(f) for f in add.get("request") or []}),
+                    **{n: fit(g["target"], {n: "period"})[n] for n in [(tables.get(g["target"]) or {}).get("main")]
+                       if n in (add.get("request") or []) and ((tables.get(g["target"]) or {}).get("fields") or {}).get(n) == "TEXT"})))
+                key = (add.get("wrap") or {}).get("key")
+                made = made.get(key) if key and isinstance(made, dict) else made
+                hours = "time" in g["from"] or "saat" in g["from"]
+                first = date.today() + timedelta(days=40)
+
+                def period(a, b):
+                    body = fit(g["table"], {f: sample(f) for f in take.get("request") or []})
+                    if g["fk"] in body:
+                        body[g["fk"]] = made["id"]
+                    body[g["from"]], body[g["to"]] = (f"{9 + a:02d}:00", f"{9 + b:02d}:00") if hours else (
+                        (first + timedelta(days=a)).isoformat(), (first + timedelta(days=b)).isoformat())
+                    url = fill(str(take["path"]), made["id"]) if has_param(str(take["path"])) else take["path"]
+                    return client.request(take["method"], url, json=body, headers=headers_for("A"))
+
+                route = [[str(take["method"]).upper(), str(take["path"])]]
+                one, inside, later = period(0, 3), period(1, 5), period(6, 8)
+                if one.status_code < 300:
+                    if inside.status_code < 300 or inside.status_code >= 500:
+                        record(take, inside.status_code, False, "çakışan tarih / saat kabul edildi (beklenen: " + str(g["status"]) + " "
+                               + g["message"] + ")", kind="behavior", routes=route)
+                    elif SPEC and message_problem(inside, g):
+                        record(take, inside.status_code, False, message_problem(inside, g), kind="behavior", routes=route)
+                    if later.status_code >= 300:
+                        record(take, later.status_code, False, "çakışmayan tarih / saat reddedildi: " + later.text[:80],
+                               kind="behavior", routes=route)
+            except Exception:
+                pass
+            continue
+        if take is None or add is None or len(links) != 1 or (g["kind"] == "in_use" and drop is None):
+            continue
+        if g["kind"] != "in_use" and g["field"] not in (add.get("request") or []):
+            continue
+
+        def use(thing_id, actor, amount=1):
+            body = fit(g["table"], {f: sample(f) for f in take.get("request") or []})
+            if g["fk"] in body:
+                body[g["fk"]] = thing_id
+            if g.get("amount") in body:
+                body[g["amount"]] = amount
+            url = fill(str(take["path"]), thing_id) if has_param(str(take["path"])) else take["path"]
+            return client.request(take["method"], url, json=body, headers=headers_for(actor))
+
+        route = [[str(take["method"]).upper(), str(take["path"])]]
+        try:
+            main_name = (tables.get(g["target"]) or {}).get("main")
+            thing = fit(g["target"], {f: sample(f) for f in add.get("request") or []})
+            if isinstance(thing.get(main_name), str):
+                thing[main_name] = fit(g["target"], {main_name: "guard " + g["kind"]})[main_name]
+            if g["field"]:
+                thing[g["field"]] = 1
+            made = body_json(client.request(add["method"], add["path"], json=thing, headers=headers_for("A")))
+            key = (add.get("wrap") or {}).get("key")
+            made = made.get(key) if key and isinstance(made, dict) else made
+            if not isinstance(made, dict) or made.get("id") is None:
+                continue
+            asks_amount = g.get("amount") in (take.get("request") or [])
+            other = "B" if tokens.get("B") else "A"
+            early = use(made["id"], "A", 2) if g["kind"] == "stock" and asks_amount else None
+            first = use(made["id"], "A")
+            if early is None and first.status_code >= 300:
+                continue
+            if g["kind"] == "in_use":
+                route = [[str(drop["method"]).upper(), str(drop["path"])]]
+                bad = client.request("DELETE", fill(str(drop["path"]), made["id"]), headers=headers_for("A"))
+                take = drop
+                if isinstance(thing.get(main_name), str):
+                    thing[main_name] = fit(g["target"], {main_name: "guard free"})[main_name]
+                free = body_json(client.request(add["method"], add["path"], json=thing, headers=headers_for("A")))
+                free = free.get(key) if key and isinstance(free, dict) else free
+                gone = client.request("DELETE", fill(str(drop["path"]), (free or {}).get("id")), headers=headers_for("A"))
+                if isinstance(free, dict) and free.get("id") is not None and gone.status_code >= 300:
+                    record(drop, gone.status_code, False, "kullanımda olmayan kayıt da silinemiyor: " + gone.text[:80],
+                           kind="behavior", routes=route)
+            else:
+                bad = early or use(made["id"], other)
+            what = {"capacity": "kontenjan dolunca kayıt alınmaya devam ediyor", "stock": "yetersiz stokla işlem kabul edildi",
+                    "in_use": "kullanımdaki kayıt silinebiliyor"}[g["kind"]]
+            if bad.status_code < 300:
+                record(take, bad.status_code, False, what + " (beklenen: " + str(g["status"]) + " " + g["message"] + ")",
+                       kind="behavior", routes=route)
+            elif bad.status_code >= 500:
+                record(take, bad.status_code, False, "kural sunucu hatası verdi: " + bad.text[:100], kind="behavior", routes=route)
+            elif SPEC and (g["kind"] != "capacity" or other == "B" or not tokens.get("A")) and message_problem(bad, g):
+                record(take, bad.status_code, False, message_problem(bad, g), kind="behavior", routes=route)
+        except Exception:
+            continue
     # 11 Dec: "the 3 most recently added", "sorted alphabetically": with more records than the limit, in mixed order
     for ep in endpoints if SPEC else []:
         table = info(ep).get("table")

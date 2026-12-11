@@ -513,9 +513,16 @@ async function viewStats(v, box) {
   box.appendChild(msg); box.appendChild(box2);
   const r = await call("GET", v.path);
   if (!r.ok) { msg.className = "msg err"; msg.textContent = errorText(r.status, r.data); return; }
+  if (Array.isArray(r.data)) {  // one line per group: [{"category": "food", "total": 12.5}]
+    r.data.forEach(row => {
+      const [first, ...rest] = Object.entries(row);
+      box2.appendChild(el("dt", {}, first[1])); box2.appendChild(el("dd", {}, rest.map(([k, n]) => label(k) + ": " + n).join(" · ")));
+    });
+    return;
+  }
   Object.entries(r.data || {}).forEach(([k, n]) => {
-    if (typeof n === "object") return;
-    box2.appendChild(el("dt", {}, label(k))); box2.appendChild(el("dd", {}, n));
+    const parts = n && typeof n === "object" ? Object.entries(n).map(([g, x]) => g + ": " + x).join(", ") : n;
+    box2.appendChild(el("dt", {}, label(k))); box2.appendChild(el("dd", {}, parts));
   });
 }
 function viewSign(v, box) {
