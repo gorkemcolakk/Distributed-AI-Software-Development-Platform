@@ -898,7 +898,15 @@ class FrontendAgent(BaseAgent):
     @classmethod
     def _page_fix_message(cls, task: Dict[str, Any], problems: List[str]) -> str:
         """Turkish rejection reason for the retry prompt: what is missing and exactly how to fix it."""
-        auth = [p for p in problems if "/register" in p or "/login" in p or "Authorization" in p]
+        # 12 Dec: a written specification names its own sign-in addresses and fields (/api/auth/signup, email)
+        from src.master.app_model import auth_paths
+        contract = (task.get("context_artifacts") or {}).get("shared_contract") or {}
+        register, login = auth_paths(contract) or ("/register", "/login")
+        stated = contract.get("auth") or {}
+        identity = str(stated.get("identity") or "username")
+        secret = str(stated.get("password") or "password")
+        sign_up = [str(x) for x in stated.get("fields") or []] or [identity, secret]
+        auth = [p for p in problems if register in p or login in p or "Authorization" in p]
         lists = [p.split(": ", 1)[1] for p in problems if p.startswith("liste yüklenmiyor")]
         actions = [p.split(": ", 1)[1] for p in problems if p.startswith("işlem kullanılmıyor")]
         no_fetch = any(p.startswith("sayfa hiçbir") for p in problems)
@@ -912,10 +920,10 @@ class FrontendAgent(BaseAgent):
         if auth:
             parts.append(
                 "Sözleşmede kayıt ve giriş var ama sayfa bunları kullanmıyor (" + "; ".join(auth) + "). "
-                "Giriş Yap / Kayıt Ol formları gönderilince fetch('/register', ...) ve fetch('/login', ...) "
+                f"Giriş Yap / Kayıt Ol formları gönderilince fetch('{register}', ...) ve fetch('{login}', ...) "
                 "method 'POST', headers {'Content-Type': 'application/json'} ve body "
-                "JSON.stringify({username, password}) ile çağrılmalı (alan adları tam olarak username ve "
-                "password). /login'in döndürdüğü token localStorage'a yazılmalı ve diğer her fetch'te "
+                f"JSON.stringify({{{', '.join(sign_up)}}}) ile çağrılmalı (alan adları tam olarak {identity} ve "
+                f"{secret}). {login}'in döndürdüğü token localStorage'a yazılmalı ve diğer her fetch'te "
                 "headers içinde Authorization: 'Bearer ' + token gönderilmeli.")
         if lists:
             parts.append(
@@ -1106,7 +1114,7 @@ class FrontendAgent(BaseAgent):
             + ("MUST SIGN UP / LOG IN - the contract has POST /register and POST /login: the page must call both "
                "with JSON.stringify({username, password}) (exactly these keys), keep the token /login returns in "
                "localStorage and send Authorization: 'Bearer ' + token on every other request.\n"
-               if FrontendAgent._has_auth(endpoints) else "")
+               if FrontendAgent._has_auth(endpoints) and not FrontendAgent.is_spec_task(task) else "")
             + "A page that misses any MUST line is rejected.\n\n"
         )
 

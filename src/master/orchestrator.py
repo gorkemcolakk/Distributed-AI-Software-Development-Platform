@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, Any, List, Optional, Tuple
 from src.master.analyzer import RequirementsAnalyzer
+from src.master.app_model import auth_paths
 from src.master.capability_eval import CapabilityEvaluator
 from src.master.scheduler import TaskScheduler, DagValidationError  # noqa: F401 (re-exported for callers)
 from src.master.workspace import (
@@ -1321,7 +1322,7 @@ class MasterOrchestrator:
         for round_no in range(1, smoke_repair_rounds() + 1):
             failures = _smoke_failures(best)
             fix_task = dict(original)
-            auth = page_scaffold.has_auth(contract)
+            auth = auth_paths(contract)
             # 11 Dec: the repair of a specification's backend gets the document again (exact statuses / messages)
             document = spec_block(TaskCategory.BACKEND, contract, getattr(self, "_run_requirement", ""))
             fix_task.update({
@@ -1334,7 +1335,7 @@ class MasterOrchestrator:
                     + "YOUR FILE FAILED THE AUTOMATIC SMOKE TEST (a real client "
                     + ("registered, logged in and called" if auth else "called")
                     + " every endpoint). Return the COMPLETE corrected file. Keep the Master's plumbing (imports, "
-                    + ("CORS, database setup, /register, /login, current_user, GET /" if auth
+                    + (f"CORS, database setup, {auth[0]}, {auth[1]}, current_user, GET /" if auth
                        else "CORS, database setup, error format, GET /")
                     + ") exactly as it is and fix:\n- "
                     + "\n- ".join(failures)

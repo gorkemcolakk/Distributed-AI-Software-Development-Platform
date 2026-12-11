@@ -39,8 +39,8 @@ def _endpoints(contract: Optional[Dict[str, Any]]) -> List[Tuple[str, str]]:
 
 
 def has_auth(contract: Optional[Dict[str, Any]]) -> bool:
-    paths = {p.rstrip("/") for m, p in _endpoints(contract) if m == "POST"}
-    return all(a in paths for a in AUTH_PATHS)
+    from src.master.app_model import auth_paths
+    return auth_paths(contract) is not None
 
 
 def _json_keys_near(html: str, path: str) -> List[set]:
@@ -70,17 +70,21 @@ def check_page(html: Optional[str], contract: Optional[Dict[str, Any]]) -> List[
         return []  # 11 Dec: the Master's own specification page, built from this contract (paths come from data)
     endpoints = _endpoints(contract)
     problems: List[str] = []
-    if has_auth(contract):
-        for path in AUTH_PATHS:
+    from src.master.app_model import auth_paths
+    signing = auth_paths(contract)
+    if signing:
+        identity = str(((contract or {}).get("auth") or {}).get("identity") or "username")
+        secret = str(((contract or {}).get("auth") or {}).get("password") or "password")
+        for path in signing:
             if path not in html:
-                problems.append(f"sayfa {path} çağırmıyor (kullanıcı {'kayıt olamaz' if path == '/register' else 'giriş yapamaz'})")
+                problems.append(f"sayfa {path} çağırmıyor (kullanıcı {'kayıt olamaz' if path == signing[0] else 'giriş yapamaz'})")
                 continue
             for keys in _json_keys_near(html, path):
-                if not {"username", "password"} <= keys:
-                    problems.append(f"{path} isteği username/password yerine {sorted(keys) or 'boş gövde'} gönderiyor (422)")
+                if not {identity, secret} <= keys:
+                    problems.append(f"{path} isteği {identity}/{secret} yerine {sorted(keys) or 'boş gövde'} gönderiyor (422)")
         if not re.search(r"Authorization", html) or "Bearer" not in html:
             problems.append("sayfa token'ı Authorization: Bearer başlığıyla göndermiyor (korumalı uçlar 401 döner)")
-    domain = [(m, p) for m, p in endpoints if p.rstrip("/") not in AUTH_PATHS]
+    domain = [(m, p) for m, p in endpoints if p.rstrip("/") not in (signing or AUTH_PATHS)]
     if domain and not find_fetch_calls(html):
         problems.append("sayfa hiçbir uç noktayı çağırmıyor")
     else:

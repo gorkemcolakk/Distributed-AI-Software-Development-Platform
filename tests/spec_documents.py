@@ -1,0 +1,245 @@
+"""
+Synthetic requirement documents for test_spec_hardening (12 Dec): the same kind of specification the instructor may
+hand in, written in different ways (tables, base URL, own sign-in fields, Turkish keys, rules in plain sentences).
+"""
+
+ENDPOINT_TABLE = '''# Inventory Tracker
+A small web app to track products. No login.
+## Data
+Product: id, name (required, max 80 characters), quantity (integer, 0 or more), category.
+## API
+| Method | Path | Description | Success |
+|---|---|---|---|
+| POST | /api/products | Add a product | 201 |
+| GET | /api/products | List products, sorted by name | 200 |
+| GET | /api/products/{id} | One product | 200 |
+| PUT | /api/products/{id} | Update a product | 200 |
+| DELETE | /api/products/{id} | Delete a product | 204 |
+Errors: 400 {"error": "Name is required."}, 404 {"error": "Product not found."}
+'''
+
+BASE_URL = '''Movie Notes API specification
+Base URL: /api/v1
+No authentication.
+Endpoints:
+POST /movies - body {"title": "Alien", "year": 1979}. Returns 201.
+GET /movies - returns 200 and a list.
+DELETE /movies/{id} - returns 204, or 404 if the movie does not exist.
+'''
+
+RATING_RULES = '''Book Review Board
+1. Overview. Visitors add reviews. There are no user accounts.
+2. API
+2.1 POST /api/reviews
+Request body: { "book": "Dune", "rating": 5, "comment": "Great" }
+Saved 201 Created { "id": 1, "book": "Dune", "rating": 5, "comment": "Great" }
+Empty book 400 Bad Request { "error": "Book is required." }
+Invalid rating 400 Bad Request { "error": "Rating must be between 1 and 5." }
+2.2 GET /api/reviews
+200 OK { "count": 1, "reviews": [ { "id": 1, "book": "Dune", "rating": 5, "comment": "Great" } ] }
+3. Rules
+BR-1 Rating must be an integer between 1 and 5.
+BR-2 A comment may be empty.
+'''
+
+EMAIL_SIGN_IN = '''Personal Expense Tracker - Requirements
+Users must sign up and log in. Each user sees only their own expenses.
+POST /api/auth/register
+Request body: { "email": "a@b.com", "password": "secret1" }
+201 Created { "id": 1, "email": "a@b.com" }
+Email already used 409 Conflict { "error": "Email is already registered." }
+POST /api/auth/login
+Request body: { "email": "a@b.com", "password": "secret1" }
+200 OK { "token": "abc" }
+Wrong password 401 Unauthorized { "error": "Invalid email or password." }
+POST /api/expenses
+Request body: { "title": "Lunch", "amount": 12.5, "date": "2026-12-10" }
+201 Created { "id": 1, "title": "Lunch", "amount": 12.5, "date": "2026-12-10" }
+Negative amount 400 Bad Request { "error": "Amount must be positive." }
+GET /api/expenses
+200 OK { "expenses": [ { "id": 1, "title": "Lunch", "amount": 12.5, "date": "2026-12-10" } ], "total": 12.5 }
+DELETE /api/expenses/{id}
+204 No Content
+'''
+
+FILTER_AND_STATS = '''Task Board Specification. No login required.
+POST /tasks
+Request: { "title": "Write report", "priority": "high" }
+Response 201: { "id": 1, "title": "Write report", "priority": "high", "status": "todo" }
+Missing title -> 422 { "detail": "Title is required" }
+GET /tasks?status=todo
+Response 200: [ { "id": 1, "title": "Write report", "priority": "high", "status": "todo" } ]
+PATCH /tasks/{id}
+Request: { "status": "done" }
+Response 200: { "id": 1, "title": "Write report", "priority": "high", "status": "done" }
+Unknown task -> 404 { "detail": "Task not found" }
+DELETE /tasks/{id}
+Response 200: { "message": "Task deleted" }
+GET /tasks/stats
+Response 200: { "total": 3, "done": 1, "todo": 2 }
+'''
+
+CLINIC = '''Clinic Management System. No authentication.
+POST /api/doctors
+Request body: { "name": "Dr. Kaya", "speciality": "Cardiology" }
+201 Created { "id": 1, "name": "Dr. Kaya", "speciality": "Cardiology" }
+GET /api/doctors
+200 OK [ { "id": 1, "name": "Dr. Kaya", "speciality": "Cardiology" } ]
+PUT /api/doctors/{id}
+Request body: { "name": "Dr. Kaya", "speciality": "Surgery" }
+200 OK
+DELETE /api/doctors/{id}
+204 No Content
+POST /api/patients
+Request body: { "name": "Ali", "phone": "555" }
+201 Created { "id": 1, "name": "Ali", "phone": "555" }
+GET /api/patients?search=<text>
+200 OK [ { "id": 1, "name": "Ali", "phone": "555" } ]
+GET /api/patients/{id}
+200 OK { "id": 1, "name": "Ali", "phone": "555" }
+DELETE /api/patients/{id}
+204 No Content
+POST /api/rooms
+Request body: { "number": "101" }
+201 Created { "id": 1, "number": "101" }
+GET /api/rooms
+200 OK [ { "id": 1, "number": "101" } ]
+POST /api/appointments
+Request body: { "doctor_id": 1, "patient_id": 1, "room_id": 1, "date": "2026-12-20", "time": "10:00" }
+201 Created { "id": 1, "doctor_id": 1, "patient_id": 1, "room_id": 1, "date": "2026-12-20", "time": "10:00", "status": "scheduled" }
+Unknown doctor 404 Not Found { "error": "Doctor not found." }
+Same doctor at the same time 409 Conflict { "error": "The doctor already has an appointment at this time." }
+GET /api/appointments
+200 OK [ { "id": 1, "doctor_id": 1, "patient_id": 1, "room_id": 1, "date": "2026-12-20", "time": "10:00", "status": "scheduled" } ]
+GET /api/doctors/{id}/appointments
+200 OK [ { "id": 1, "doctor_id": 1, "patient_id": 1, "room_id": 1, "date": "2026-12-20", "time": "10:00", "status": "scheduled" } ]
+POST /api/appointments/{id}/cancel
+200 OK { "id": 1, "doctor_id": 1, "patient_id": 1, "room_id": 1, "date": "2026-12-20", "time": "10:00", "status": "cancelled" }
+'''
+
+LIBRARY_LIMIT = '''Library Loans. Members must log in.
+Base URL: http://localhost:8000/api
+**POST** `/auth/signup` body { "name": "Ali", "email": "ali@x.com", "password": "12345678" } -> 201 { "message": "Account created." }
+Password must be at least 8 characters.
+**POST** `/auth/login` body { "email": "ali@x.com", "password": "12345678" } -> 200 { "access_token": "abc", "token_type": "bearer", "user": { "id": 1, "name": "Ali" } }
+**GET** `/auth/me` -> 200 { "id": 1, "name": "Ali", "email": "ali@x.com" }
+**POST** `/books` body { "title": "Dune", "author": "Herbert" } -> 201 { "success": true, "data": { "id": 1, "title": "Dune", "author": "Herbert" } }
+Author is required: 400 { "success": false, "message": "Author is required." }
+**GET** `/books?search=dune&page=1&limit=10` -> 200 { "success": true, "total": 1, "page": 1, "data": [ { "id": 1, "title": "Dune", "author": "Herbert" } ] }
+**POST** `/books/{id}/borrow` -> 201
+Already borrowed 409 { "success": false, "message": "This book is already borrowed." }
+Too many loans 409 { "success": false, "message": "You cannot borrow more than 3 books." }
+**POST** `/books/{id}/return` -> 200
+**GET** `/loans` -> 200
+**POST** `/auth/logout` -> 200 { "message": "Bye." }
+A member can borrow at most 3 books at a time.
+'''
+
+TURKISH_RULES = '''Etkinlik Takip Uygulaması Gereksinimleri
+Giriş yoktur.
+POST /api/etkinlikler
+İstek gövdesi: { "baslik": "Konser", "kapasite": 100, "tur": "müzik", "tarih": "2027-01-10" }
+201 { "id": 1, "baslik": "Konser", "kapasite": 100, "tur": "müzik", "tarih": "2027-01-10", "aktif": true }
+Boş başlık 400 { "hata": "Başlık zorunludur." }
+Kapasite 1 ile 500 arasında olmalıdır.
+Tür şunlardan biri olmalı: müzik, spor, tiyatro.
+Geçmiş tarih seçilemez.
+GET /api/etkinlikler
+200 { "adet": 1, "etkinlikler": [ { "id": 1, "baslik": "Konser", "kapasite": 100, "tur": "müzik", "tarih": "2027-01-10", "aktif": true } ] }
+DELETE /api/etkinlikler/{id}
+200 { "mesaj": "Etkinlik silindi." }
+Olmayan etkinlik 404 { "hata": "Etkinlik bulunamadı." }
+'''
+
+PUBLIC_LIST = '''# Blog API Specification
+Users sign in with an e-mail address.
+## POST /api/auth/register
+Request: { "email": "a@b.com", "password": "secret1" }
+201 { "id": 1, "email": "a@b.com" }
+400 { "error": "Email is required." }
+## POST /api/auth/login
+Request: { "email": "a@b.com", "password": "secret1" }
+200 { "token": "..." }
+401 { "error": "Invalid credentials." }
+## GET /api/posts
+Authentication: not required
+200 [ { "id": 1, "title": "Hello", "content": "Text" } ]
+## POST /api/posts
+Authentication: required
+Request: { "title": "Hello", "content": "Text" }
+201 { "id": 1, "title": "Hello", "content": "Text" }
+401 { "error": "Authentication required." }
+400 { "error": "Title is required." }
+## DELETE /api/posts/{id}
+Authentication: required
+204
+404 { "error": "Post not found." }
+'''
+
+SIGN_IN_WITHOUT_ADDRESS = '''Task Board Requirements
+1. Users register with a username and password and log in. Passwords must be at least 6 characters long.
+2. Each user sees only their own tasks.
+3. GET /api/tasks returns 200 { "tasks": [ { "id": 1, "title": "Buy milk", "done": false } ] }
+4. POST /api/tasks with { "title": "Buy milk" } returns 201 { "id": 1, "title": "Buy milk", "done": false }. An empty title returns 400 { "error": "Title is required." }.
+5. PATCH /api/tasks/{id} with { "done": true } returns 200 { "id": 1, "title": "Buy milk", "done": true }.
+6. DELETE /api/tasks/{id} returns 204. An unknown task returns 404 { "error": "Task not found." }.
+'''
+
+TURKISH_SIGN_IN = '''Kuaför Randevu Sistemi
+Kullanıcılar e-posta ve parola ile kayıt olur ve giriş yapar.
+Uç noktalar:
+- POST /api/kayit : { "ad": "Ali", "eposta": "ali@x.com", "parola": "gizli123" } → 201 { "id": 1, "ad": "Ali", "eposta": "ali@x.com" }
+- POST /api/giris : { "eposta": "ali@x.com", "parola": "gizli123" } → 200 { "token": "abc" } ; hatalı bilgide 401 { "hata": "E-posta veya parola hatalı." }
+- POST /api/randevular : { "hizmet": "Saç kesimi", "tarih": "2027-01-05", "saat": "10:00" } → 201 { "id": 1, "hizmet": "Saç kesimi", "tarih": "2027-01-05", "saat": "10:00", "durum": "bekliyor" }
+- GET /api/randevular → 200 [ { "id": 1, "hizmet": "Saç kesimi", "tarih": "2027-01-05", "saat": "10:00", "durum": "bekliyor" } ]
+- POST /api/randevular/{id}/iptal → 200 { "id": 1, "hizmet": "Saç kesimi", "tarih": "2027-01-05", "saat": "10:00", "durum": "iptal" }
+Kurallar:
+Parola en az 6 karakter olmalıdır.
+Geçmiş bir tarihe randevu alınamaz.
+Hizmet boş olamaz: 400 { "hata": "Hizmet zorunludur." }
+Bir kullanıcının aynı anda en fazla 2 aktif randevusu olabilir.
+'''
+
+FIELD_TABLE = '''Bookstore REST API
+| Method | Endpoint | Description | Success | Errors |
+|---|---|---|---|---|
+| POST | /books | Create a book | 201 | 400 |
+| GET | /books | List books, filter with ?genre= and ?min_price= | 200 | |
+| GET | /books/{id} | Get one book | 200 | 404 |
+| PUT | /books/{id} | Update a book | 200 | 400, 404 |
+| DELETE | /books/{id} | Delete a book | 204 | 404 |
+Book fields:
+| Field | Type | Rules |
+|---|---|---|
+| title | string | required, max 100 characters |
+| author | string | required |
+| price | number | required, must be greater than 0 |
+| genre | string | one of: fiction, science, history |
+| isbn | string | unique |
+Errors are returned as {"error": "message"}.
+No authentication is needed.
+'''
+
+PASSWORD_TWICE = '''Recipe Box API
+Every user can see only their own recipes.
+POST /api/v1/users/register
+Body: { "username": "ali", "password": "secret12", "password_confirm": "secret12" }
+201 { "message": "User registered successfully" }
+400 { "detail": "Passwords do not match." }
+409 { "detail": "Username already taken." }
+POST /api/v1/users/login
+Body: { "username": "ali", "password": "secret12" }
+200 { "access_token": "xxx", "token_type": "bearer" }
+401 { "detail": "Incorrect username or password." }
+GET /api/v1/recipes
+Query parameters: search, page
+200 { "items": [ { "id": 1, "name": "Soup", "minutes": 20, "vegan": true, "tags": ["hot", "easy"] } ], "total": 1 }
+POST /api/v1/recipes
+Body: { "name": "Soup", "minutes": 20, "vegan": true, "tags": ["hot", "easy"] }
+201 { "id": 1, "name": "Soup", "minutes": 20, "vegan": true, "tags": ["hot", "easy"] }
+400 { "detail": "Name is required." }
+Minutes must be between 1 and 600.
+GET /api/v1/recipes/{id}
+200 { "id": 1, "name": "Soup", "minutes": 20, "vegan": true, "tags": ["hot", "easy"] }
+404 { "detail": "Recipe not found." }
+'''

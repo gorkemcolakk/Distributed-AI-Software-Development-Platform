@@ -43,7 +43,7 @@ DEFAULT_TIMEOUT = 40.0
 
 # Runs inside the child process: imports the backend, calls the endpoints, prints one JSON line.
 _RUNNER = r'''
-import importlib.util, json, sqlite3, sys
+import importlib.util, json, re, sqlite3, sys
 from pathlib import Path
 
 
@@ -74,7 +74,9 @@ try:
 
     def said(ep, kind):
         """The document's error case of this kind for the endpoint: {"status", "message", "limit"?} or None."""
-        return next((m for m in ep.get("messages") or [] if isinstance(m, dict) and m.get("kind") == kind), None)
+        main = (tables.get(info(ep).get("table")) or {}).get("main")
+        return next((m for m in ep.get("messages") or [] if isinstance(m, dict) and m.get("kind") == kind
+                     and (kind not in ("empty", "too_long") or not m.get("fields") or main in m["fields"])), None)
 
     def message_problem(resp, case):
         """The error body does not carry the document's message (the instructor's tests compare it)."""
@@ -90,6 +92,63 @@ try:
         if str(text or "").strip() != case["message"]:
             return f"hata mesajı belgedeki gibi değil: {str(text)[:80]!r} (belge: {case['message']!r})"
         return None
+
+    # 12 Dec: the value rules the requirement states ("Rating must be between 1 and 5"), per table
+    RULES = {}
+    for rule in contract.get("checks") or []:
+        RULES.setdefault(rule.get("table"), []).append(rule)
+    from datetime import date, timedelta
+
+    def fit(table, body):
+        """The sample body moved inside the document's rules, so a valid request really is valid."""
+        body = dict(body)
+        for rule in RULES.get(table) or []:
+            name, kind = rule["field"], rule["kind"]
+            if name not in body:
+                continue
+            value = body[name]
+            if kind == "range":
+                low, high = rule.get("min"), rule.get("max")
+                if not isinstance(value, (int, float)) or isinstance(value, bool):
+                    continue
+                if low is not None and (value < low or (rule.get("above") and value == low)):
+                    value = low + 1 if rule.get("above") else low
+                if high is not None and value > high:
+                    value = high
+                body[name] = value
+            elif kind == "one_of":
+                body[name] = rule["values"][0]
+            elif kind == "max_length":
+                body[name] = str(value)[:rule["max"]]
+            elif kind == "min_length":
+                body[name] = str(value).ljust(rule["min"], "x")
+            elif kind in ("date", "not_past"):
+                body[name] = (date.today() + timedelta(days=7)).isoformat()
+            elif kind == "email" and "@" not in str(value):
+                body[name] = "smoke@example.com"
+        for rule in RULES.get(table) or []:
+            if rule["kind"] == "after" and rule["field"] in body:
+                if "time" in rule["field"] or "saat" in rule["field"]:
+                    body[rule["than"]], body[rule["field"]] = "10:00", "11:00"
+                else:
+                    body[rule["than"]] = (date.today() + timedelta(days=7)).isoformat()
+                    body[rule["field"]] = (date.today() + timedelta(days=9)).isoformat()
+        return body
+
+    def broken(rule, body):
+        """A value that breaks the rule, or None when the sample cannot show it."""
+        kind = rule["kind"]
+        if kind == "range":
+            if rule.get("max") is not None:
+                return rule["max"] + 1
+            return rule["min"] if rule.get("above") else rule["min"] - 1
+        if kind == "max_length":
+            return "x" * (rule["max"] + 1)
+        if kind == "min_length":
+            return "x" * (rule["min"] - 1) if rule["min"] > 1 else None
+        return {"required": "   ", "unique": body.get(rule["field"]), "one_of": "smoke-wrong-value", "email": "smoke-not-an-email", "date": "smoke-not-a-date",
+                "not_past": "2001-01-01", "after": "09:00" if "time" in rule["field"] or "saat" in rule["field"]
+                else date.today().isoformat()}.get(kind)
 
     def rkey(method, path):
         parts = ["{}" if p.startswith(("{", ":")) else p.lower() for p in str(path or "").strip().strip("/").split("/") if p]
@@ -109,13 +168,23 @@ try:
             "name": "Smoke User", "full_name": "Smoke User"}
     USER_B = {"username": "smoke_user_b", "password": "Smoke-pass-2"}
 
+    SIGN = contract.get("auth") or {}
+    PASSWORD = str(SIGN.get("password") or "password")  # a Turkish document says "parola"
+
+    def secrets_of(names, value):
+        """The password and, when the form asks for it twice, its repetition."""
+        return {f: value for f in list(names or []) + [PASSWORD] if f == PASSWORD or (
+            PASSWORD in f.lower() and f != PASSWORD)}
+
     def sample(field):
         name = field.lower()
         kind = types.get(name, "")
         if name in USER:
             return USER[name]
-        if "email" in name:
+        if "email" in name or "posta" in name:
             return "smoke@example.com"
+        if kind in ("text", "") and (name in ("time", "saat") or name.endswith("_time")):
+            return "10:00"
         if kind in ("integer", "int") or name == "id" or name.endswith("_id") or name in (
                 "quantity", "year", "age", "count", "capacity", "seats", "stock"):
             return 1
@@ -126,17 +195,23 @@ try:
             return False
         if kind in ("datetime", "timestamp") or name.endswith("_at"):
             return "2026-12-01T10:00:00"
-        if kind == "date" or "date" in name:
+        if kind == "date" or "date" in name or name == "tarih" or name.endswith("_tarihi"):
             return "2026-12-01"
         if kind in ("text", "varchar", "string", "str", "char"):
             return "smoke " + name  # a known text field is never guessed as a list ('species', 'notes')
         if kind in ("list", "array", "json") or (not kind and name.endswith("s") and name not in (
                 "address", "status", "password", "username", "notes", "species", "class", "series")):
-            return [1]
+            return ["smoke"] if SPEC else [1]
         return "smoke " + name
+
+    SIGN_UP, SIGN_IN = (app.get("auth_paths") or ["/register", "/login"])[:2]
 
     def role(path):
         last = path.rstrip("/").rsplit("/", 1)[-1].lower()
+        if SPEC:  # the document's own addresses (/api/auth/signup)
+            at = path.rstrip("/")
+            return ("register" if at == SIGN_UP else "login" if at == SIGN_IN else "logout" if last in (
+                "logout", "log-out", "signout", "sign-out") else "")
         if last in ("register", "signup", "sign-up"):
             return "register"
         if last in ("login", "signin", "sign-in", "token"):
@@ -162,6 +237,8 @@ try:
             return 1
         i = info(ep)
         kind, table = i.get("role"), i.get("table")
+        if r == "logout":
+            return 10
         if kind:
             link_side = is_link_table(table)
             return {"create": 4 if link_side else 2, "list": 6 if link_side else 3, "search": 3, "get": 4,
@@ -196,6 +273,19 @@ try:
             return resp.json()
         except Exception:
             return None
+
+    def find_token(data):
+        if not isinstance(data, dict):
+            return None
+        if data.get("token") or data.get("access_token"):
+            return str(data.get("token") or data.get("access_token"))
+        for key, value in data.items():
+            if isinstance(value, str) and "token" in key.lower() and "type" not in key.lower() and value:
+                return value
+            found = find_token(value)
+            if found:
+                return found
+        return None
 
     def contains(rows, rec):
         if not isinstance(rows, list):
@@ -252,6 +342,7 @@ try:
         result["checks"].append(entry)
 
     two_users = False
+    signed_in_with = None
     for ep in plan:
         method, path = str(ep.get("method") or "GET").upper(), str(ep.get("path") or "/")
         r = role(path)
@@ -276,8 +367,14 @@ try:
             actor = target_rec["actor"]  # the user who added the record lists it first
         url = fill(path, row_id) if param else path
         body = {f: sample(f) for f in ep.get("request") or []}
+        target_table = link_table if kind == "link" else table
+        if kind in ("create", "link", "update") and RULES.get(target_table):
+            body = fit(target_table, body)
         if r in ("register", "login"):
-            body = dict(body, username=USER["username"], password=USER["password"])
+            if SPEC:
+                body = dict(fit("users", body), **secrets_of(ep.get("request"), USER["password"]))
+            else:
+                body = dict(body, username=USER["username"], password=USER["password"])
         if kind == "create" and table and is_link_table(table):
             # POST /loans {book_id}: the record of the thing that was added before, by the other user
             for fk, target in (tables[table].get("links") or {}).items():
@@ -288,7 +385,9 @@ try:
                     actor = "B" if (two_users and shared and rec["actor"] == "A") else rec["actor"]
         if kind == "search" and table and created.get(table) and created[table].get("main") and ep.get("request"):
             from urllib.parse import urlencode
-            url = path + "?" + urlencode({ep["request"][0]: created[table]["main"][1]})
+            asked = next((f for f in ep["request"] if f.lower() in ("q", "query", "search", "keyword", "keywords", "term", "text")),
+                         ep["request"][0])
+            url = path + "?" + urlencode({asked: created[table]["main"][1]})
         before = snapshot(link_table if kind == "close_via" else table, actor, row_id if kind != "close_via"
                           else (created.get(link_table) or {}).get("id")) if kind in ("close", "close_via", "state") else None
         headers = headers_for(actor)
@@ -304,6 +403,12 @@ try:
             code = 500
             error = type(exc).__name__ + ": " + str(exc)[:160]
         data = body_json(resp) if resp is not None else None
+        wrap = ep.get("wrap") or {}
+        if code < 300 and wrap and method != "DELETE":  # {"success": true, "data": {...}}
+            if isinstance(data, dict) and isinstance(data.get(wrap.get("key")), dict):
+                data = data[wrap["key"]]
+            elif r not in ("register", "login"):
+                ok, error = False, 'yanıt belgedeki gibi {"' + str(wrap.get("key")) + '": {...}} içinde değil: ' + detail[:80]
         real_id = row_id is not None
         if code >= 500:
             ok = False
@@ -325,21 +430,27 @@ try:
         elif r == "login":
             flow["logged_in"] = code < 300
             if code < 300:
-                token = None
-                if isinstance(data, dict):
-                    token = str(data.get("token") or data.get("access_token") or "") or None
+                token = find_token(data)
                 tokens["A"] = token
+                signed_in_with = (path, dict(body))
                 flow["token"] = bool(token)
                 if not token:
                     ok, error = False, "giriş token dönmedi"
                 else:  # the second user, for the shared / private checks
                     try:
-                        client.post(path.replace("login", "register") if "login" in path else "/register",
-                                    json=dict(USER_B))
-                        second = client.post(path, json=dict(USER_B))
-                        second_data = body_json(second) if second.status_code < 300 else None
-                        if isinstance(second_data, dict):
-                            tokens["B"] = str(second_data.get("token") or second_data.get("access_token") or "") or None
+                        sign_up = next((e for e in endpoints if role(str(e.get("path"))) == "register"), None)
+                        if SPEC:  # the document's fields: another email / username, the rest as for the first user
+                            def second_user(e):
+                                asked = (e or {}).get("request") or []
+                                return dict({f: "b" + str(v) for f, v in fit("users", {
+                                    f: sample(f) for f in asked}).items()}, **secrets_of(asked, USER["password"]))
+                            client.post(SIGN_UP, json=second_user(sign_up))
+                            second = client.post(path, json=second_user(ep))
+                        else:
+                            client.post(path.replace("login", "register") if "login" in path else "/register",
+                                        json=dict(USER_B))
+                            second = client.post(path, json=dict(USER_B))
+                        tokens["B"] = find_token(body_json(second)) if second.status_code < 300 else None
                     except Exception:
                         tokens["B"] = None
                     two_users = bool(tokens["B"]) and tokens["B"] != tokens["A"]
@@ -368,13 +479,18 @@ try:
             env = ep.get("envelope")
             if isinstance(want, int) and method != "GET" and code != want:
                 ok, error = False, "belge " + str(want) + " durum kodu istiyor, " + str(code) + " döndü"
+            elif ep.get("stats") and not (isinstance(data, dict) and all(
+                    isinstance(data.get(k), (int, float)) for k in ep["stats"])):
+                ok, error = False, "özet sayıları eksik (" + ", ".join(ep["stats"]) + " bekleniyordu): " + detail[:80]
             elif env and method == "GET" and not (
                     isinstance(data, dict) and isinstance(data.get(env.get("list")), list)
                     and (not env.get("count") or isinstance(data.get(env["count"]), int))):
                 ok = False
                 error = ("yanıt belgedeki biçimde değil: {" + ('"' + env["count"] + '": n, ' if env.get("count") else "")
                          + '"' + str(env.get("list")) + '": [...]} bekleniyordu, gelen: ' + detail[:80])
-        elif SPEC and code == 400 and method in ("POST", "PUT", "PATCH") and not param:
+            elif env and env.get("sums") and any(not isinstance(data.get(k), (int, float)) for k in env["sums"]):
+                ok, error = False, "toplam yok (" + ", ".join(env["sums"]) + "): " + detail[:80]
+        elif SPEC and code == 400 and not r and method in ("POST", "PUT", "PATCH") and not param:
             ok, error = False, "belgedeki alanlarla gönderilen geçerli istek 400 ile reddedildi: " + detail
         record(ep, code, ok, error, note)
 
@@ -423,6 +539,70 @@ try:
                                kind="behavior", routes=[[method, path]])
                 except Exception:
                     pass
+        # 12 Dec: the document's sign-in errors: the same user twice, a wrong password, a call without a token
+        if SPEC and ok and code < 300 and r in ("register", "login"):
+            try:
+                if r == "register":
+                    bad, case = client.post(path, json=body), said(ep, "duplicate")
+                    what, want_code = "aynı kullanıcı ikinci kez kaydolabiliyor", 409
+                else:
+                    bad = client.post(path, json=dict(body, **{PASSWORD: "smoke-wrong-pass"}))
+                    case = next((m for m in ep.get("messages") or [] if m.get("status") == 401), None)
+                    what, want_code = "yanlış parolayla giriş yapılabiliyor", 401
+                want_code = (case or {}).get("status") or want_code
+                if bad.status_code < 300 or (case and bad.status_code != want_code):
+                    record(ep, bad.status_code, False, (what if bad.status_code < 300 else "hata durumu " + str(bad.status_code))
+                           + " (" + str(want_code) + " bekleniyordu)", kind="behavior", routes=[[method, path]])
+                elif message_problem(bad, case):
+                    record(ep, bad.status_code, False, message_problem(bad, case), kind="behavior", routes=[[method, path]])
+            except Exception:
+                pass
+        # 12 Dec: the document says who may call it: 401 without a token, or "no login needed"
+        if SPEC and ok and code < 300 and not r and tokens.get("A") and not ep.get("page") and (
+                ep.get("public") or 401 in (ep.get("errors") or [])):
+            try:
+                bare = client.request(method, url, json=body if method in ("POST", "PUT", "PATCH") else None)
+                case = next((m for m in ep.get("messages") or [] if m.get("status") == 401), None)
+                if ep.get("public") and bare.status_code >= 300:
+                    record(ep, bare.status_code, False, "belgeye göre herkese açık ama girişsiz " + str(bare.status_code)
+                           + " döndü", kind="behavior", routes=[[method, path]])
+                elif not ep.get("public") and bare.status_code != 401:
+                    record(ep, bare.status_code, False, "girişsiz istek reddedilmiyor (belge 401 istiyor, gelen "
+                           + str(bare.status_code) + ")", kind="behavior", routes=[[method, path]])
+                elif case and message_problem(bare, case):
+                    record(ep, bare.status_code, False, "girişsiz: " + message_problem(bare, case), kind="behavior",
+                           routes=[[method, path]])
+            except Exception:
+                pass
+        # 12 Dec: every value rule is tried once: the broken value must be refused, with the document's message
+        if ok and code < 300 and kind in ("create", "link") and method == "POST":
+            for rule in RULES.get(target_table) or []:
+                if rule["field"] not in body:
+                    continue
+                wrong = broken(rule, body)
+                if wrong is None:
+                    continue
+                trial = dict(body, **{rule["field"]: wrong})
+                if rule["kind"] == "range" and isinstance(body.get(rule["field"]), int):
+                    trial[rule["field"]] = int(wrong)
+                main_name = (tables.get(target_table) or {}).get("main")
+                if main_name in trial and main_name != rule["field"] and not (
+                        rule["kind"] == "unique" and not isinstance(wrong, str)):
+                    trial[main_name] = fit(target_table, {main_name: "rule " + str(len(result["checks"]))})[main_name]
+                try:
+                    bad = client.request(method, url, json=trial, headers=headers)
+                except Exception as exc:
+                    record(ep, 500, False, rule["message"] + " kuralı sunucu hatası verdi: " + str(exc)[:80],
+                           kind="behavior", routes=[[method, path]])
+                    continue
+                text = "kural uygulanmıyor: " + rule["message"] + " (gönderilen " + rule["field"] + " = " + repr(wrong)[:40] + ")"
+                if bad.status_code < 300 or bad.status_code >= 500:
+                    record(ep, bad.status_code, False, text, kind="behavior", routes=[[method, path]])
+                elif SPEC and bad.status_code != rule.get("status", 400):
+                    record(ep, bad.status_code, False, text + ": " + str(rule.get("status", 400)) + " bekleniyordu",
+                           kind="behavior", routes=[[method, path]])
+                elif SPEC and message_problem(bad, rule) and any(m.get("message") == rule["message"] for m in ep.get("messages") or []):
+                    record(ep, bad.status_code, False, message_problem(bad, rule), kind="behavior", routes=[[method, path]])
         if SPEC and ok and code < 300 and kind == "search" and table and created.get(table)                 and created[table].get("main") and contains(rows_of(data), created[table]) is False:
             record(ep, code, False, "eklenen kayıt aramada bulunmuyor", kind="behavior", routes=[[method, path]])
 
@@ -508,6 +688,62 @@ try:
                     if code2 >= 300:
                         record(ep, code2, False, "iade / iptal edilen kayıt yeniden alınamıyor (" + str(code2) + "): "
                                + text2, kind="behavior", routes=[[method, path], [again["method"], again["path"]]])
+    if signed_in_with and any(role(str(ep.get("path"))) == "logout" for ep in endpoints):
+        try:  # the log-out endpoint ended the session: the checks below need a signed-in user again
+            tokens["A"] = find_token(body_json(client.post(signed_in_with[0], json=signed_in_with[1]))) or tokens["A"]
+        except Exception:
+            pass
+    # 12 Dec: "a member can borrow at most 3 books": the next one must be refused
+    for cap in contract.get("limits") or []:
+        take = next((e for e in endpoints if (info(e).get("role") == "link" and info(e).get("link") == cap["table"])
+                     or (info(e).get("role") == "create" and info(e).get("table") == cap["table"])), None)
+        if take is None or not tokens.get("A"):
+            continue
+        links = (tables.get(cap["table"]) or {}).get("links") or {}
+        target = info(take).get("table") if info(take).get("role") == "link" else next(iter(links.values()), None)
+        fk = next((k for k, v in links.items() if v == target), None)
+        add = next((e for e in endpoints if info(e).get("table") == target and info(e).get("role") == "create"), None)
+        own = info(take).get("role") == "create" and not links  # "a user can have at most 2 active appointments"
+        if cap["max"] > 20 or (not own and (add is None or len(links) != 1)):
+            continue
+        taken, last = 0, None
+        try:
+            for n in range(cap["max"] + 1 if own else 0):
+                main_name = (tables.get(cap["table"]) or {}).get("main")
+                thing = fit(cap["table"], {f: sample(f) for f in take.get("request") or []})
+                for f in thing:  # different records: another title, another day
+                    if f == main_name and isinstance(thing[f], str):
+                        thing[f] = fit(cap["table"], {f: "limit " + str(n)})[f]
+                    elif re.fullmatch(r"\d{4}-\d\d-\d\d", str(thing[f])):
+                        thing[f] = (date.today() + timedelta(days=30 + n)).isoformat()
+                last = client.request(take["method"], take["path"], json=thing, headers=headers_for("A"))
+                if last.status_code >= 300:
+                    break
+                taken += 1
+            for n in range(0 if own else cap["max"] + 1):
+                main_name = (tables.get(target) or {}).get("main")
+                thing = fit(target, {f: sample(f) for f in add.get("request") or []})
+                thing = dict(thing, **({main_name: "limit " + str(n)} if main_name in thing else {}))
+                made = body_json(client.request(add["method"], add["path"], json=thing, headers=headers_for("A")))
+                made = made if isinstance(made, dict) and "id" in made else next(
+                    (v for v in (made or {}).values() if isinstance(v, dict)), {}) if isinstance(made, dict) else {}
+                if made.get("id") is None:
+                    break
+                body = fit(cap["table"], {f: sample(f) for f in take.get("request") or []})
+                if fk in body:
+                    body[fk] = made["id"]
+                url = fill(str(take["path"]), made["id"]) if has_param(str(take["path"])) else take["path"]
+                last = client.request(take["method"], url, json=body, headers=headers_for("A"))
+                if last.status_code >= 300:
+                    break
+                taken += 1
+        except Exception:
+            continue
+        route = [[str(take["method"]).upper(), str(take["path"])]]
+        if taken > cap["max"]:
+            record(take, last.status_code, False, "sınır uygulanmıyor: " + cap["message"], kind="behavior", routes=route)
+        elif last is not None and last.status_code >= 500:
+            record(take, last.status_code, False, "sınır sunucu hatası verdi: " + last.text[:100], kind="behavior", routes=route)
     # 11 Dec: "the 3 most recently added", "sorted alphabetically": with more records than the limit, in mixed order
     for ep in endpoints if SPEC else []:
         table = info(ep).get("table")
@@ -521,7 +757,7 @@ try:
             headers = headers_for("A")
             for n in range(int(ep.get("limit") or 1) + 2):
                 word = ("mango", "Apple", "zebra", "banana")[n % 4] + " " + str(len(result["checks"])) + str(n)
-                client.request(add["method"], add["path"], json=dict({f: sample(f) for f in add["request"]}, **{main_field: word}), headers=headers)
+                client.request(add["method"], add["path"], json=dict(fit(table, {f: sample(f) for f in add["request"]}), **{main_field: word}), headers=headers)
             resp = client.get(ep["path"], headers=headers)
             rows = rows_of(body_json(resp))
         except Exception:

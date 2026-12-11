@@ -660,21 +660,42 @@ def auth_paths(endpoints: List[Tuple[str, str]]) -> Optional[Tuple[str, str]]:
     return (register, login) if register and login else None
 
 
+def task_auth(task: Dict[str, Any], endpoints: List[Tuple[str, str]]) -> Dict[str, Any]:
+    """
+    12 Dec: sign-in as the contract describes it: {paths, identity, fields, status}. A written specification
+    may sign in with an email at /api/auth/signup, so the names come from the contract, not from this file.
+    """
+    contract = (task.get("context_artifacts") or {}).get("shared_contract")
+    contract = contract if isinstance(contract, dict) else {}
+    from src.master.app_model import auth_paths as contract_auth_paths
+    paths = (contract_auth_paths(contract) if contract.get("spec") else None) or auth_paths(endpoints)
+    stated = contract.get("auth") if isinstance(contract.get("auth"), dict) else {}
+    identity = str(stated.get("identity") or "username")
+    secret = str(stated.get("password") or "password")
+    fields = [str(x) for x in stated.get("fields") or []] or [identity, secret]
+    status = next((ep.get("status") for ep in contract.get("endpoints") or [] if isinstance(ep, dict) and paths
+                   and str(ep.get("method") or "").upper() == "POST"
+                   and str(ep.get("path") or "").rstrip("/") == paths[0]), None)
+    return {"paths": paths, "identity": identity, "password": secret, "fields": fields, "status": status if isinstance(status, int) else 201}
+
+
 def _is_auth_or_public(path: str, paths: Tuple[str, str]) -> bool:
     return any(path_matches(p, path) for p in paths) or path in PUBLIC_PATHS
 
 
-def find_auth_problems(code: str, endpoints: List[Tuple[str, str]]) -> List[str]:
+def find_auth_problems(code: str, endpoints: List[Tuple[str, str]], auth: Optional[Dict[str, Any]] = None) -> List[str]:
     """
     For a contract with sign-up and log-in: protected calls without an Authorization header (unless that
     test checks for 401/403), a token used without logging in or without registering first, a sign-up
     expected to answer exactly 200 (it answers 201) and one constant username registered by several tests
     (the second sign-up answers 409).
     """
-    paths = auth_paths(endpoints)
+    auth = auth or {"paths": auth_paths(endpoints), "identity": "username", "status": 201}
+    paths = auth["paths"]
     if not paths:
         return []
     register_path, login_path = paths
+    created = auth["status"]
     tree = ast.parse(code)
     global_headers = bool(_GLOBAL_HEADERS_RE.search(code))
     problems: List[str] = []
@@ -705,14 +726,14 @@ def find_auth_problems(code: str, endpoints: List[Tuple[str, str]]) -> List[str]
                 problems.append(f"{func.name}: {info['method']} {info['path']} token olmadan çağrılıyor "
                                 f"(headers={{'Authorization': 'Bearer ' + token}} gönder)")
             body = info["body"] if isinstance(info["body"], dict) else {}
-            name = body.get("username")
+            name = body.get(auth["identity"])
             if info["method"] == "POST" and path_matches(register_path, info["path"]) and isinstance(name, str):
                 usernames.setdefault(name, []).append(func.name)
         if is_test:
             for info, codes in _status_assertions(func):
                 if (info["method"] == "POST" and path_matches(register_path, info["path"])
-                        and all(200 <= c < 300 for c in codes) and 201 not in codes):
-                    problems.append(f"{func.name}: POST {register_path} 201 döner ama test "
+                        and all(200 <= c < 300 for c in codes) and created not in codes):
+                    problems.append(f"{func.name}: POST {register_path} {created} döner ama test "
                                     f"{'/'.join(str(c) for c in sorted(codes))} bekliyor (in (200, 201) kullan)")
 
     test_names = {f.name for f in ast.walk(tree) if isinstance(f, ast.FunctionDef) and f.name.startswith("test")}
@@ -910,7 +931,7 @@ class TestingAgent(BaseAgent):
                     if wrong_expectations:
                         raise ModelOutputError(
                             "Testlerin durum kodu beklentisi sözleşmeye uymuyor: " + "; ".join(wrong_expectations))
-                    auth_problems = find_auth_problems(code, endpoints)
+                    auth_problems = find_auth_problems(code, endpoints, task_auth(task, endpoints))
                     if auth_problems:
                         raise ModelOutputError(
                             "Testler giriş akışına uymuyor (kayıt -> giriş -> Bearer token): " + "; ".join(auth_problems))
@@ -1031,7 +1052,8 @@ class TestingAgent(BaseAgent):
             + "\n".join(lines) + "\n"
             "Do not invent other paths, versions (/api/v1/...) or methods.\n"
         )
-        paths = auth_paths(endpoints)
+        auth = task_auth(task, endpoints)
+        paths = auth["paths"]
         domain = {k: s for k, s in schemas.items() if not (paths and _is_auth_or_public(k[1], paths))}
         if schemas and is_spec(task):
             rules += (
@@ -1065,16 +1087,20 @@ class TestingAgent(BaseAgent):
             )
         if paths:
             register_path, login_path = paths
+            identity, secret = auth["identity"], auth["password"]
+            unique = "'user_' + uuid.uuid4().hex[:8]" + (" + '@example.com'" if "mail" in identity or "posta" in identity else "")
+            sign_up = ", ".join([f"'{identity}': {identity}", f"'{secret}': 'secret123'"]
+                                + [f"'{x}': 'Test User'" for x in auth["fields"] if x not in (identity, secret)])
             rules += (
                 "AUTH — this API needs a logged-in user. Every endpoint except "
                 f"{register_path}, {login_path} and /health answers 401 without a token.\n"
                 "Put this helper at the top of the file and call it in every test that uses those endpoints:\n"
                 "    import uuid\n"
                 "    def auth_headers():\n"
-                "        username = 'user_' + uuid.uuid4().hex[:8]  # a new user per test: a second sign-up answers 409\n"
-                f"        r = client.post('{register_path}', json={{'username': username, 'password': 'secret123'}})\n"
-                "        assert r.status_code in (200, 201)  # sign-up answers 201\n"
-                f"        data = client.post('{login_path}', json={{'username': username, 'password': 'secret123'}}).json()\n"
+                f"        {identity} = {unique}  # a new user per test: a second sign-up answers 409\n"
+                f"        r = client.post('{register_path}', json={{{sign_up}}})\n"
+                f"        assert r.status_code in (200, 201)  # sign-up answers {auth['status']}\n"
+                f"        data = client.post('{login_path}', json={{'{identity}': {identity}, '{secret}': 'secret123'}}).json()\n"
                 "        return {'Authorization': 'Bearer ' + (data.get('token') or data.get('access_token'))}\n"
                 "- Send headers=headers (headers = auth_headers()) on EVERY other request.\n"
                 "- The only auth error test: the same request without headers answers 401.\n"

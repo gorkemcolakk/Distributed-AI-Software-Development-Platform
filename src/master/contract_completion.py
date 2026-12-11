@@ -29,9 +29,9 @@ import copy
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from src.master import spec_reader
-from src.master.app_model import (AUTH_TABLES, PRIVATE_TABLES, PUBLIC_LINK_TABLES, STATE_FIELD, STATE_FIELD_NAMES,
-                                  build_app_model, ident, is_account_entity, route_key, singular, table_label)
+from src.master import spec_reader, spec_rules
+from src.master.app_model import (AUTH_TABLES, LOGIN_SEGMENTS, PASSWORD_FIELDS, REGISTER_SEGMENTS, PRIVATE_TABLES, PUBLIC_LINK_TABLES, STATE_FIELD, STATE_FIELD_NAMES,
+                                  build_app_model, ident, is_account_entity, password_field, repeats_password, route_key, singular, table_label)
 
 MAX_ENTITIES = 6          # 5 from the planner + one the requirement's words need (loans, reviews...)
 MAX_ENDPOINTS = 12        # besides POST /register and POST /login
@@ -540,7 +540,8 @@ def _complete_tool(contract: Dict[str, Any], text: str) -> Dict[str, Any]:
 # the document's paths (prefix kept), its request fields, nothing added (no sign-in unless the document has
 # it, no extra fields, no borrow / delete / edit), and per endpoint what the document says about it.
 QUERY_ONLY = ("search", "q", "query", "filter", "keyword", "term", "page", "limit", "offset", "sort", "order")
-SPEC_ENDPOINT_KEYS = ("status", "errors", "envelope", "messages", "done_body", "example", "order", "limit", "spec")
+SPEC_ENDPOINT_KEYS = ("status", "errors", "envelope", "messages", "done_body", "example", "order", "limit", "stats",
+                      "wrap", "public", "spec")
 
 
 def _stripped_key(method: Any, path: Any) -> Tuple[str, str]:
@@ -588,8 +589,75 @@ def _guess_type(name: str) -> str:
     return "text"
 
 
-def _complete_from_spec(contract: Dict[str, Any], spec: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def _spec_auth(spec: Dict[str, Any], requirement: str) -> Optional[Dict[str, Any]]:
+    """12 Dec: the document's own sign-in: its addresses (/api/auth/signup), what the user types (email,
+    password, name) and what the answers look like. Adds the endpoint(s) the document forgot to name."""
+    eps = spec["endpoints"]
+    posts = [ep for ep in eps if ep["method"] == "POST" and "{" not in ep["path"]]
+
+    def last(ep):
+        return ep["path"].rstrip("/").rsplit("/", 1)[-1].lower()
+
+    login = next((ep for ep in posts if last(ep) in LOGIN_SEGMENTS), None)
+    register = next((ep for ep in posts if last(ep) in REGISTER_SEGMENTS), None)
+    if register is None:  # POST /api/users {"username", "password"}: creating a user is signing up
+        register = next((ep for ep in posts if ep is not login and last(ep) in ("users", "user", "accounts", "members")
+                         and any(ident(r) in PASSWORD_FIELDS for r in ep.get("request") or [])), None)
+    if login is None and register is None and not spec_reader.describes_sign_in(requirement):
+        return None
+    if spec["no_auth"] and login is None:
+        return None
+    known = login or register
+    prefix = (known["path"].rsplit("/", 1)[0] if known else
+              next((ep["path"][:m.end()] for ep in eps for m in [re.match(r"/api(?:/v\d+)?", ep["path"])] if m), ""))
+    typed = [ident(r) for r in (known or {}).get("request") or []] or ["username", "password"]
+    secret = password_field(typed)
+    # the sign-in name is the username or e-mail when the body has one ({"name", "email", "password"})
+    identity = (next((f for f in typed if re.search(r"user_?name|mail|posta|kullanici", f)), None)
+                or next((f for f in typed if f != secret and not repeats_password(f)), "username"))
+    for item, name in ((register, "register"), (login, "login")):
+        if item is None:
+            item = {"method": "POST", "path": f"{prefix}/{name}", "request": [identity, secret], "query": [],
+                    "status": 201 if name == "register" else 200, "errors": [], "response_fields": []}
+            eps.insert(0 if name == "register" else 1, item)
+        if not item.get("request"):
+            item["request"] = [identity, secret]
+        if name == "register":
+            register = item
+        else:
+            login = item
+    signs_in_with = next((ident(f) for f in login["request"] if ident(f) != secret), identity)
+    fields = list(dict.fromkeys([ident(f) for f in register["request"]] + [signs_in_with, secret]))
+    return {"register": register["path"].rstrip("/"), "login": login["path"].rstrip("/"), "identity": signs_in_with,
+            "password": secret, "fields": fields}
+
+
+def declared_or_own(entity: Dict[str, Any], declared: List[Dict[str, str]]) -> List[Dict[str, Any]]:
+    return declared or [f for f in entity["fields"] if isinstance(f, dict)]
+
+
+# 12 Dec: whose records a list shows, when the document's sentences or a Turkish table name say it
+_ONLY_OWN = re.compile(r"\b(?:only|just|sadece|yalniz\w*)\b.{0,60}\b(?:own|kendi\w*)\b|\b(?:own|kendi\w*)\b.{0,60}\b(?:only|sadece|yalniz\w*)\b")
+_PERSONAL_TR = ("randevu", "rezervasyon", "siparis", "gorev", "not", "harcama", "gider", "odunc", "hatirlatici", "sepet")
+
+
+def _is_personal(table: str, requirement: str) -> bool:
+    own = re.sub(r"(?:lar|ler)$", "", table)
+    if own in _PERSONAL_TR:
+        return True
+    names = {table.replace("_", " "), singular(table).replace("_", " "), own.replace("_", " ")}
+    for clause in re.split(r"[.\n;]", spec_reader.fold(requirement)):
+        if _ONLY_OWN.search(clause) and any(re.search(r"\b" + re.escape(n), clause) for n in names if len(n) >= 3):
+            return True
+    return False
+
+
+def _complete_from_spec(contract: Dict[str, Any], spec: Dict[str, Any], requirement: str = "") -> Optional[Dict[str, Any]]:
     planner = contract["endpoints"]
+    auth = _spec_auth(spec, requirement)
+    contract["spec"], contract["lang"] = True, spec["lang"]
+    if auth:
+        contract["auth"] = auth
     endpoints = []
     for sep in spec["endpoints"]:
         match = _planner_match(sep, planner)
@@ -604,11 +672,13 @@ def _complete_from_spec(contract: Dict[str, Any], spec: Dict[str, Any]) -> Optio
                 ep[key] = sep[key]
         ep["_fields"] = [f for f in sep.get("response_fields") or []]
         ep["_list"] = is_list
+        ep["_types"] = {ident(k): v for k, v in (sep.get("value_types") or {}).items()}
         endpoints.append(ep)
     contract["endpoints"] = endpoints
     model = build_app_model(contract)
     if not model.tables:
         return None
+    open_tables = {(model.endpoint(ep["method"], ep["path"]) or {}).get("table") for ep in endpoints if ep.get("public")}
     # the planner's entities for the tables the document's endpoints use, with the fields the document shows
     contract["entities"] = [e for e in contract["entities"] if ident(e.get("table") or e.get("name")) in model.tables]
     for table in model.tables:
@@ -616,14 +686,27 @@ def _complete_from_spec(contract: Dict[str, Any], spec: Dict[str, Any]) -> Optio
         if entity is None:
             entity = {"name": singular(table).title(), "table": table, "fields": []}
             contract["entities"].append(entity)
+        if table in open_tables:  # a list anybody may read holds everybody's records
+            entity["visibility"] = "shared"
+        elif auth and _is_personal(table, requirement):
+            entity["visibility"] = "private"
         # a field the planner added that the document never names (author, isbn in an out-of-scope list) goes
+        named = {table, singular(table), table.replace("_", " "), singular(table).replace("_", " ")}
+        declared = spec_reader.declared_fields(requirement, sorted(named))
+        for field in declared:  # "Product: id, name (required), quantity (integer), category"
+            if not any(ident(f.get("name")) == field["name"] for f in entity["fields"] if isinstance(f, dict)):
+                entity["fields"].append({"name": field["name"], "type": field["type"] or _guess_type(field["name"])})
         entity["fields"] = [f for f in entity["fields"] if isinstance(f, dict)
                             and (ident(f.get("name")) == "id" or _named_in(ident(f.get("name")), spec["scope_text"]))]
         known = {ident(f.get("name")): f.get("type") for f in entity["fields"]}
+        types: Dict[str, str] = {}
         for ep in endpoints:
             found = model.endpoint(ep["method"], ep["path"]) or {}
-            if found.get("table") != table:
+            # 12 Dec: GET /doctors/{id}/appointments answers appointments, so its fields are theirs
+            if (found.get("link") if found.get("role") in ("nested", "link") else found.get("table")) != table:
                 continue
+            for name, kind in ep["_types"].items():  # the example's value says the type ("rating": 5)
+                types.setdefault(name, kind)
             body = [] if ep["method"] == "GET" else [ident(r) for r in ep.get("request") or []]
             for name in body + [ident(f) for f in ep["_fields"]]:
                 if name and name != "id" and name not in known:
@@ -634,9 +717,19 @@ def _complete_from_spec(contract: Dict[str, Any], spec: Dict[str, Any]) -> Optio
                 ep["response"] = f"list of {title}" if ep["_list"] else title
         if not any(ident(f.get("name")) == "id" for f in entity["fields"] if isinstance(f, dict)):
             entity["fields"].insert(0, {"name": "id", "type": "integer"})
+        for field in entity["fields"]:
+            shown = types.get(ident(field.get("name")))
+            if shown and not (shown == "integer" and _guess_type(ident(field.get("name"))) == "real"
+                              and ident(field.get("name")) != "rating"):
+                field["type"] = shown
+        body = [ident(f.get("name")) for f in declared_or_own(entity, declared) if ident(f.get("name")) != "id"]
+        for ep in endpoints:  # an add / edit endpoint whose body the document describes only as the record's fields
+            found = model.endpoint(ep["method"], ep["path"]) or {}
+            if found.get("table") == table and found.get("role") in ("create", "update") and not ep.get("request") and body:
+                ep["request"] = [f for f in body if not re.search(r"(?:^|_)(?:created|updated)(?:_|$)|^status$|^user_id$", f)] or body
     for ep in endpoints:
-        ep.pop("_fields", None)
-        ep.pop("_list", None)
+        for key in ("_fields", "_list", "_types"):
+            ep.pop(key, None)
     _declare(contract)
     return contract
 
@@ -671,7 +764,7 @@ def complete_contract(contract: Optional[Dict[str, Any]], requirement: str = "",
     text = fold(f"{title} {spec['scope_text']}")
     if spec["is_spec"]:
         kind = "data"
-        done = _complete_from_spec(contract, spec)
+        done = _complete_from_spec(contract, spec, requirement)
     else:
         kind = decide_kind(contract.get("kind"), text)
         # 11 Dec: sign-in only when the requirement needs it (spec_reader.wants_auth), never by default
@@ -690,6 +783,19 @@ def complete_contract(contract: Optional[Dict[str, Any]], requirement: str = "",
         out["spec"] = True
         if spec["error_key"]:
             out["error_key"] = spec["error_key"]
+            if spec.get("error_flags"):
+                out["error_flags"] = spec["error_flags"]
+        if done.get("auth"):
+            out["auth"] = done["auth"]
+    if kind != "tool":  # 12 Dec: "rating between 1 and 5", "at most 3 books": enforced and tried, not only passed on
+        codes = {e for ep in out["endpoints"] for e in ep.get("errors") or []}
+        status = 422 if (not spec["is_spec"] or (422 in codes and 400 not in codes)) else 400
+        checks = spec_rules.read_rules(requirement, out, status)
+        limits = spec_rules.read_limits(requirement, out)
+        if checks:
+            out["checks"] = checks
+        if limits:
+            out["limits"] = limits
     return out
 
 

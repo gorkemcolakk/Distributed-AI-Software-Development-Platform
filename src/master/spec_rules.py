@@ -1,0 +1,520 @@
+"""
+S5 (Eren Görkem Çolak, 12 Dec): the rules a requirement states about its values, read without a model.
+
+Until now only "the main field is empty" and "the main field is too long" were enforced. Everything else a
+document says ("Rating must be between 1 and 5", "Amount must be positive", "en fazla 3 kitap ödünç alınabilir")
+reached the Backend agent as text and nobody checked that it was built. This module turns such sentences into
+small records, so the Master's implementation enforces them and the smoke test tries them:
+
+    {"table": "reviews", "field": "rating", "kind": "range", "min": 1, "max": 5,
+     "message": "Rating must be between 1 and 5.", "status": 400}
+
+kinds: required, range (min / max, either may be missing, "above" = the min itself is refused), max_length,
+min_length, one_of (values), email, date, not_past, after (the date is later than the field in "than").
+limits: {"table": "loans", "max": 3, "message", "status"}: a user's active rows in a link table.
+
+A rule is only made when the same sentence names a field of the contract and the field's type fits (a number
+range never lands on a text field), so a sentence that merely contains a number does not invent a rule.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any, Dict, List, Optional, Tuple
+
+from src.master.app_model import FIELD_LABELS, TABLE_LABELS, build_app_model, humanize, ident, singular
+from src.master.spec_reader import condensed, fold, scope_text
+
+_WORD_NUMBERS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "ten": 10, "bir": 1, "iki": 2,
+                 "uc": 3, "dort": 4, "bes": 5, "alti": 6, "on": 10}
+_N = r"(-?\d+(?:\.\d+)?)"
+_NW = r"(\d{1,4}|" + "|".join(_WORD_NUMBERS) + r")"
+_CHARS = r"\s*(?:characters?|chars?|letters?|karakter\w*|harf\w*)"
+_MAX = r"(?:max(?:imum)?(?: length)?(?: of| is)?|at most|up to|no (?:more|longer) than|(?:not|cannot|can't) (?:exceed|be longer than|be more than)|en fazla|en cok|maksimum)"
+_MIN = r"(?:min(?:imum)?(?: length)?(?: of| is)?|at least|no (?:less|shorter) than|en az|minimum)"
+
+# (kind, pattern) on folded text; the order matters: a longer reading wins over a shorter one it contains
+_PATTERNS: Tuple[Tuple[str, "re.Pattern[str]"], ...] = tuple((k, re.compile(p)) for k, p in (
+    ("len_between", rf"\b(?:between )?(\d+)\s*(?:and|to|-|–|ile)\s*(\d+){_CHARS}"),
+    ("max_length", rf"\b{_MAX}\s*:?\s*(\d+){_CHARS}"),
+    ("max_length", rf"\b(\d+){_CHARS}\s*(?:max\w*\b|or (?:less|fewer)|at most|limit\w*|asamaz|gecemez|uzun olamaz|veya daha az)"),
+    ("min_length", rf"\b{_MIN}\s*:?\s*(\d+){_CHARS}"),
+    ("min_length", rf"\b(\d+){_CHARS}\s*(?:or more|kisa olamaz|den az olamaz)"),
+    ("between", rf"\bbetween {_N} and {_N}"),
+    ("between", rf"\b(?:in the range|range|from)\s*:?\s*(?:of )?{_N}\s*(?:to|-|–|and)\s*{_N}"),
+    ("between", rf"\b{_N}\s*(?:ile|ila|-|–|ve)\s*{_N}\s*aras\w*"),
+    ("between", rf"\b{_N}\s*(?:to|-|–)\s*{_N}\b(?!\s*(?:-|/|\d))"),
+    ("above", rf"\b(?:greater|more|higher|bigger|larger) than (?!or equal){_N}"),
+    ("above", r"\b(?:must|should|has to|have to|shall) be (?:a )?positive\b|\bpositive (?:number|integer|value|amount)|\bpozitif\b()"),
+    ("above", rf"\b{_N}\s*'?\s*(?:dan|den|tan|ten)\s*buyuk\b"),
+    ("at_least", r"\b(?:not|cannot|can't|never) be negative\b|\bnon-?negative\b|\bnegati[fv]e? olamaz\b|\bnegative (?:\w+ )?(?:is |are )?not allowed\b()"),
+    ("at_least", rf"\b(?:greater than or equal to|{_MIN[3:-1]})\s*:?\s*{_N}(?!{_CHARS})"),
+    ("at_least", rf"\b{_N}\s*(?:or (?:more|greater|higher|above)|veya daha (?:fazla|buyuk))"),
+    ("at_least", rf">=\s*{_N}"),
+    ("at_most", rf"\b(?:less than or equal to|{_MAX[3:-1]})\s*:?\s*{_N}(?!\d|{_CHARS})"),
+    ("at_most", rf"<=\s*{_N}"),
+    ("one_of", r"\b(?:one of(?: the following| these)?(?: values)?|either)\s*:?\s*[\[(]?\s*(.+)$"),
+    ("one_of", r"\bsunlardan biri(?:\s*olmali\w*|\s*olabilir)?\s*:?\s*[\[(]?\s*(.+)$"),
+    ("one_of", r"\(\s*(\w+(?:\s*[/|]\s*\w+){1,6})\s*\)"),
+    ("email", r"\b(?:valid|invalid|not a valid) e-?mail\b|\bgecer(?:li|siz) (?:bir )?e-?posta\b"),
+    ("date", r"\b(?:valid|invalid|not a valid) date\b|\bgecer(?:li|siz) (?:bir )?tarih\b"),
+    ("not_past", r"\b(?:not|cannot|can't) be (?:in the past|a past date|earlier than today)\b|\bmust be in the future\b"
+                 r"|\bgecmis (?:bir )?tarih\w* (?:olamaz|secilemez|girilemez)|\bgecmiste olamaz"),
+    ("not_past", r"\bgecmis (?:bir )?(?:tarih|gun)\w*\b[^.;]{0,40}?\b(?:alinamaz|yapilamaz|olusturulamaz|eklenemez|acilamaz|verilemez|kabul edilmez)"
+                 r"|\b(?:not|cannot|can't) be (?:made|booked|created|scheduled|placed|added)(?: \w+){0,2} (?:in the past|past dates?)"
+                 r"|\bpast dates? (?:is|are) not (?:allowed|accepted)|\bno past dates?\b"),
+    ("unique", r"\bunique\b(?! id\b)|\bbenzersiz\b|\bessiz\b"),
+    ("required", r"(?<!not )\b(?:required|mandatory)\b(?! field)|\b(?:not|cannot|can't|never) be (?:empty|blank|null|left (?:empty|blank))\b"
+                 r"|\bnot empty\b|\bzorunlu\w*\b(?! degil)|\bbos (?:olamaz|birakilamaz|birakilmamali|gecilemez|olmamali)|\bgereklidir\b"
+                 r"|^\s*(?:empty|missing|blank|bos|eksik)\b"),
+))
+# Words in a "(a/b)" list that describe a type, not allowed values
+_TYPE_WORDS = {"string", "text", "integer", "int", "number", "float", "boolean", "bool", "null", "none", "date", "yes",
+               "no", "true", "false", "optional", "required", "unique", "and", "or", "get", "post", "put", "delete",
+               "metin", "sayi", "tarih", "evet", "hayir", "zorunlu", "opsiyonel"}
+_LIMIT = re.compile(rf"\b{_MAX}\s+{_NW}\s+((?:(?:active|open|current|upcoming|pending|ongoing|different|unreturned|other"
+                    rf"|aktif|acik|farkli|bekleyen|devam eden|adet|tane)\s+){{0,2}})(\w+)\b")
+_NOT_A_LIMIT = re.compile(r"\b(?:show\w*|list\w*|display\w*|return\w*|recent\w*|latest|newest|page|sayfa\w*|goster\w*"
+                          r"|listelen\w*|son eklenen\w*|characters?|karakter\w*)\b")
+NUMERIC = ("INTEGER", "REAL")
+_DATE_NAME = re.compile(r"date|tarih|day|deadline|due")
+SKIPPED_FIELDS = {"id", "user_id", "token"}
+
+
+def _clauses(text: str) -> List[str]:
+    """Sentences / bullet lines of the requirement; a line that only continues the previous one is joined."""
+    text = condensed(scope_text(text), 60000)
+    text = re.sub(r"\n+(?=[a-zçğıöşü(])", " ", text)
+    parts = re.split(r"\n+|(?<=[.!?;])\s+(?=\S)", text)
+    return [re.sub(r"\s+", " ", p).strip() for p in parts if p.strip()]
+
+
+def _field_pattern(name: str, also: Tuple[str, ...] = ()) -> "re.Pattern[str]":
+    """Matches the field in folded text by its name (book_id, "book id") or its Turkish label with suffixes;
+    `also` holds more patterns for it."""
+    words = list(also) + [re.escape(name), re.escape(name.replace("_", " "))]
+    if name.endswith("_id"):
+        words.append(re.escape(name[:-3].replace("_", " ")))
+    label = fold(FIELD_LABELS.get(name) or "")
+    if label:
+        stem = re.escape(label[:-1]) + "[kg]" if label.endswith("k") else re.escape(label)
+        words.append(stem + (r"(?:i|in|ini|inin|si|lari)?" if len(label) <= 3 else r"\w{0,6}"))
+    return re.compile(r"\b(?:" + "|".join(dict.fromkeys(words)) + r")\b")
+
+
+def _fields(contract: Dict[str, Any]) -> Dict[str, Dict[str, Tuple[str, "re.Pattern[str]"]]]:
+    """table -> {field: (sql type, pattern)} of the contract's record tables, plus "users" for sign-up fields."""
+    model = build_app_model(contract)
+    out = {}
+    for table, info in model.tables.items():
+        names = [f for f in info["fields"] if f not in SKIPPED_FIELDS and f != "durum"]
+        also: Tuple[str, ...] = ()
+        if info["main"] in ("title", "name", "full_name") and not {"title", "name"} <= set(names):
+            # "Book name must be 200 characters or fewer." is about books.title, "Kurs adı" about courses.title
+            also = ("names?", "titles?", r"ad(?:i|ini|inin)?", r"isim\w{0,3}", r"ismi\w{0,3}", r"basli[kg]\w{0,4}")
+        out[table] = {f: (info["fields"][f], _field_pattern(f, also if f == info["main"] else ())) for f in names}
+    account = (contract.get("auth") or {}).get("fields") or []
+    if account:
+        out["users"] = {ident(f): ("TEXT", _field_pattern(ident(f), (re.escape(ident(f)) + "s",))) for f in account}
+    return out
+
+
+def _named_fields(clause: str, start: int, end: int, fields) -> List[str]:
+    """The field(s) a rule at clause[start:end] is about: the nearest one before it (with the ones joined to it
+    by a comma / "and"), else the nearest one right after it ("Negative amount")."""
+    spans = sorted({(m.start(), m.end(), name) for name, (_, pat) in fields.items() for m in pat.finditer(clause)},
+                   key=lambda s: (s[0], -(s[1])))
+    # "book title" names title, not book_id and title: a longer match hides the ones inside it
+    spans = [s for s in spans if not any(o is not s and o[0] <= s[0] and s[1] <= o[1] and (o[1] - o[0]) > (s[1] - s[0])
+                                         for o in spans)]
+    before = [s for s in spans if s[1] <= start]
+    if before:
+        picked = [before[-1]]
+        for prev in reversed(before[:-1]):
+            gap = clause[prev[1]:picked[-1][0]]
+            if re.fullmatch(r"\s*(?:,|and|ve|&|or|,\s*and|the|\s)*\s*", gap) and prev[2] != picked[-1][2]:
+                picked.append(prev)
+            else:
+                break
+        return [s[2] for s in reversed(picked)]
+    after = [s for s in spans if s[0] >= start and s[0] - end <= 25]
+    return [after[0][2]] if after else []
+
+
+def _number(text: Any):
+    value = float(text)
+    return int(value) if value == int(value) else value
+
+
+def _values(text: str, original: str) -> List[str]:
+    """["low", "medium", "high"] from 'low, medium or high.' (the spelling of the original sentence)."""
+    text = re.split(r"[.;)\]]|\b(?:and it|otherwise|aksi|olmali\w*|olabilir)\b", text, maxsplit=1)[0]
+    items = [re.sub(r"^[\s\"'“”`]+|[\s\"'“”`]+$", "", p)
+             for p in re.split(r"\s*(?:,|/|\||\bor\b|\band\b|\bveya\b|\bya da\b|\bve\b)\s*", text)]
+    items = [i for i in items if i]
+    if not 2 <= len(items) <= 12 or any(len(i.split()) > 3 or i in _TYPE_WORDS for i in items):
+        return []
+    out = []
+    for item in items:
+        pos = fold(original).find(item)
+        out.append(original[pos:pos + len(item)] if pos >= 0 and len(fold(original)) == len(original) else item)
+    return out
+
+
+def _clause_rules(clause: str, fields) -> List[Dict[str, Any]]:
+    """The rules one sentence states about the fields of one table."""
+    folded = fold(clause)
+    found: List[Dict[str, Any]] = []
+    taken: List[Tuple[int, int]] = []
+    for kind, pattern in _PATTERNS:
+        for m in pattern.finditer(folded):
+            if any(m.start() < e and s < m.end() for s, e in taken):
+                continue
+            names = _named_fields(folded, m.start(), m.end(), fields)
+            if kind == "not_past" and not any(_DATE_NAME.search(n) for n in names):
+                # "Appointments cannot be made in the past": the table's only date field
+                dates = [n for n in fields if _DATE_NAME.search(n)]
+                names = dates if len(dates) == 1 else []
+            nums = [g for g in m.groups() if g] if kind not in ("one_of",) else []
+            rule: Dict[str, Any] = {}
+            if kind == "len_between":
+                rule = {"kind": "max_length", "max": int(nums[1]), "min": int(nums[0])}
+            elif kind in ("max_length", "min_length"):
+                rule = {"kind": kind, "max" if kind == "max_length" else "min": int(nums[0])}
+            elif kind == "between":
+                low, high = _number(nums[0]), _number(nums[1])
+                rule = {"kind": "range", "min": low, "max": high} if low < high else {}
+            elif kind == "above":
+                rule = {"kind": "range", "min": _number(nums[0]) if nums else 0, "above": True}
+            elif kind == "at_least":
+                rule = {"kind": "range", "min": _number(nums[0]) if nums else 0}
+            elif kind == "at_most":
+                rule = {"kind": "range", "max": _number(nums[0])}
+            elif kind == "one_of":
+                values = _values(m.group(1), clause)
+                rule = {"kind": "one_of", "values": values} if values else {}
+            else:
+                rule = {"kind": kind}
+            if not rule:
+                continue
+            used = False
+            for name in names:
+                sql = fields[name][0]
+                numeric = sql in NUMERIC
+                if rule["kind"] == "range" and (not numeric or name.endswith("_id")):
+                    continue
+                if rule["kind"] in ("max_length", "min_length", "email", "date", "one_of") and numeric:
+                    continue
+                if rule["kind"] in ("date", "not_past") and not _DATE_NAME.search(name):
+                    continue
+                if rule["kind"] == "email" and "mail" not in name and "posta" not in name:
+                    continue
+                if rule["kind"] == "max_length" and rule.get("min"):
+                    found.append({"field": name, "kind": "min_length", "min": rule["min"]})
+                found.append(dict({k: v for k, v in rule.items() if not (rule["kind"] == "max_length" and k == "min")},
+                                  field=name))
+                used = True
+            if used:
+                taken.append((m.start(), m.end()))
+    # "end_date must be after start_date"
+    for m in re.finditer(r"\b(?:after|later than|sonra)\b", folded):
+        before = _named_fields(folded, m.start(), m.start(), fields)
+        rest = [(n, p.search(folded, m.end())) for n, (_, p) in fields.items()]
+        rest = sorted((hit.start(), n) for n, hit in rest if hit)
+        if before and rest and rest[0][1] != before[-1] and all(re.search(r"date|tarih|time|saat", n)
+                                                                 for n in (before[-1], rest[0][1])):
+            found.append({"field": before[-1], "kind": "after", "than": rest[0][1]})
+    return found
+
+
+def _required_columns(text: str, fields) -> List[str]:
+    """Fields marked Yes in the "Required" column of a markdown table."""
+    out: List[str] = []
+    column = None
+    for line in str(text or "").split("\n"):
+        if line.count("|") < 2:
+            column = None
+            continue
+        cells = [fold(c).strip(" `*") for c in line.strip().strip("|").split("|")]
+        if column is None:
+            column = next((i for i, c in enumerate(cells) if c in ("required", "required?", "zorunlu", "zorunlu mu")), None)
+            column = -1 if column is None else column
+            continue
+        if column > 0 and column < len(cells) and cells[column] in ("yes", "y", "true", "required", "evet", "zorunlu", "x", "✓"):
+            if ident(cells[0]) in fields:
+                out.append(ident(cells[0]))
+    return out
+
+
+def _default_message(rule: Dict[str, Any], lang: str) -> str:
+    name, kind = rule["field"], rule["kind"]
+    low, high = rule.get("min"), rule.get("max")
+    if lang == "en":
+        label = humanize(name[:-3] if name.endswith("_id") else name)
+        if kind == "range":
+            if low is not None and high is not None:
+                return f"{label} must be between {low} and {high}."
+            if high is not None:
+                return f"{label} must be at most {high}."
+            if rule.get("above"):
+                return f"{label} must be positive." if low == 0 else f"{label} must be greater than {low}."
+            return f"{label} cannot be negative." if low == 0 else f"{label} must be at least {low}."
+        return {"required": f"{label} is required.", "max_length": f"{label} must be at most {high} characters.",
+                "min_length": f"{label} must be at least {low} characters.", "email": f"{label} must be a valid email address.",
+                "unique": f"{label} already exists.",
+                "date": f"{label} must be a valid date.", "not_past": f"{label} cannot be in the past.",
+                "one_of": f"{label} must be one of: {', '.join(rule.get('values') or [])}.",
+                "after": f"{label} must be after {str(rule.get('than') or '').replace('_', ' ')}."}[kind]
+    label = FIELD_LABELS.get(name) or humanize(name)
+    if kind == "range":
+        if low is not None and high is not None:
+            return f"{label} {low} ile {high} arasında olmalı."
+        if high is not None:
+            return f"{label} en fazla {high} olabilir."
+        if rule.get("above"):
+            return f"{label} {low} değerinden büyük olmalı."
+        return f"{label} negatif olamaz." if low == 0 else f"{label} en az {low} olmalı."
+    return {"required": f"{label} boş olamaz.", "max_length": f"{label} en fazla {high} karakter olabilir.",
+            "min_length": f"{label} en az {low} karakter olmalı.", "email": f"{label} geçerli bir e-posta olmalı.",
+            "unique": f"{label} zaten kayıtlı.", "date": f"{label} geçerli bir tarih olmalı.", "not_past": f"{label} geçmiş bir tarih olamaz.",
+            "one_of": f"{label} şunlardan biri olmalı: {', '.join(rule.get('values') or [])}.",
+            "after": f"{label}, {FIELD_LABELS.get(str(rule.get('than'))) or humanize(rule.get('than'))} değerinden sonra olmalı."}[kind]
+
+
+def _merge(rules: List[Dict[str, Any]], rule: Dict[str, Any]):
+    """Adds the rule unless the field has one of that kind; "at least 1" and "at most 5" become one range."""
+    for have in rules:
+        if have["table"] == rule["table"] and have["field"] == rule["field"] and have["kind"] == rule["kind"]:
+            for key in ("min", "max", "above", "values"):
+                if key in rule and key not in have and have["kind"] == "range":
+                    have[key] = rule[key]
+            if rule.get("message") and not have.get("message"):
+                have.update(message=rule["message"], status=rule["status"])
+            return
+    rules.append(rule)
+
+
+def _tables_for(contract: Dict[str, Any], fields, clause: str, owner: Optional[str]) -> List[str]:
+    """Which tables a sentence may be about: the endpoint's table, the tables it names, else all of them."""
+    if owner:
+        return [owner] if owner in fields else []
+    folded = fold(clause)
+    named = []
+    for table in fields:
+        words = {table.replace("_", " "), singular(table).replace("_", " ")}
+        label = fold(TABLE_LABELS.get(table) or "")
+        if label and len(label) > 4:
+            words.add(re.sub(r"(?:lar|ler|larim|lerim)$", "", label))
+        if any(re.search(r"\b" + re.escape(w) + r"\w{0,4}\b", folded) for w in words if w):
+            named.append(table)
+    records = [t for t in fields if t != "users"]
+    if "users" in fields and re.search(r"\b(?:passwords?|parola\w*|sifre\w*|e-?mails?|usernames?|kullanici adi\w*|e-?posta\w*)\b", folded):
+        return [t for t in (named or records) if t != "users"] + ["users"]
+    return named or records
+
+
+def _endpoint_tables(contract: Dict[str, Any]) -> List[Tuple[Dict[str, Any], Optional[str]]]:
+    """(contract endpoint, the table its body goes to) for the endpoints that write."""
+    from src.master.app_model import auth_paths
+    model = build_app_model(contract)
+    auth = auth_paths(contract) or ()
+    out = []
+    for ep in contract.get("endpoints") or []:
+        if not isinstance(ep, dict) or str(ep.get("method") or "").upper() not in ("POST", "PUT", "PATCH"):
+            continue
+        if str(ep.get("path") or "").rstrip("/") in auth:
+            out.append((ep, "users"))
+            continue
+        info = model.endpoint(ep.get("method"), ep.get("path")) or {}
+        out.append((ep, info.get("link") if info.get("role") == "link" else info.get("table")))
+    return out
+
+
+def read_rules(text: str, contract: Optional[Dict[str, Any]], status: int = 400) -> List[Dict[str, Any]]:
+    """The value rules of the requirement for this contract (see the module docstring)."""
+    if not isinstance(contract, dict):
+        return []
+    fields = _fields(contract)
+    lang = "en" if contract.get("lang") == "en" else "tr"
+    rules: List[Dict[str, Any]] = []
+    said: List[Tuple[str, Dict[str, Any]]] = []  # (table, error case) that still need their rule
+    # 1) the document's own error cases: the message says the rule and is answered word for word
+    for ep, table in _endpoint_tables(contract):
+        for item in ep.get("messages") or []:
+            if not isinstance(item, dict) or item.get("status") not in (400, 422) or table not in fields:
+                continue
+            for part in (str(item.get("message") or ""), str(item.get("case") or "")):
+                made = _clause_rules(part, fields[table])
+                for rule in made:
+                    _merge(rules, dict(rule, table=table, message=item["message"], status=item["status"]))
+                if made:
+                    item["fields"] = [r["field"] for r in made]  # which field the message is about
+                    break
+            else:
+                said.append((table, item))
+    # 2) sentences of the text
+    for clause in _clauses(text):
+        tables = _tables_for(contract, fields, clause, None)
+        hits = [(t, _clause_rules(clause, fields[t])) for t in tables]
+        hits = [(t, r) for t, r in hits if r]
+        sentence = _own_words(clause) if len(hits) == 1 and len(hits[0][1]) == 1 else None
+        for table, made in hits:
+            for rule in made:
+                _merge(rules, dict(rule, table=table, **({"sentence": sentence} if sentence else {})))
+    for table in fields:
+        for name in _required_columns(text, fields[table]):
+            _merge(rules, {"table": table, "field": name, "kind": "required"})
+    # 3) the words of an error case the document gives without saying the rule ("Invalid rating.")
+    for rule in rules:
+        if rule.get("message"):
+            continue
+        pattern = fields[rule["table"]][rule["field"]][1]
+        if rule["kind"] == "required":  # {"error": "Missing required fields."}: one message for all of them
+            match = next((i for t, i in said if t == rule["table"] and i.get("kind") == "empty" and not any(
+                p.search(fold(i.get("message"))) for _, p in fields[t].values())), None)
+        elif rule["kind"] == "unique":
+            twice = [i for ep, t in _endpoint_tables(contract) if t == rule["table"] for i in ep.get("messages") or []
+                     if i.get("kind") == "duplicate"]
+            # the case that names the field, else the one that names no field ("This recipe already exists.")
+            match = next((i for i in twice if pattern.search(fold(i.get("message")))), None) or next(
+                (i for i in twice if not any(p.search(fold(i.get("message"))) for _, p in fields[rule["table"]].values())), None)
+            rule.pop("sentence", None)
+            codes = [c for ep, t in _endpoint_tables(contract) if t == rule["table"] for c in ep.get("errors") or []]
+            rule["status"] = match["status"] if match else 409 if 409 in codes or 400 not in codes else 400
+            rule["message"] = match["message"] if match else _default_message(rule, lang)
+            continue
+        else:
+            match = next((i for t, i in said if t == rule["table"]
+                          and i.get("kind") not in ("empty", "too_long", "duplicate", "not_found")
+                          and pattern.search(fold(f"{i.get('case')} {i.get('message')}"))), None)
+        rule["message"] = match["message"] if match else rule.get("sentence") or _default_message(rule, lang)
+        rule["status"] = match["status"] if match else status
+    for rule in rules:
+        rule.pop("sentence", None)
+    return rules
+
+
+def _own_words(clause: str) -> Optional[str]:
+    """The document's sentence as the message ("Kapasite 1 ile 500 arasında olmalıdır."), when it is one."""
+    text = re.sub(r"^(?:[-\u2022*]\s*|[A-Z]{1,4}-?\d+\s*[:.)]?\s+|\d+(?:\.\d+)*[.)]?\s+)+", "", clause).strip()
+    if not 12 <= len(text) <= 120 or not text.endswith(".") or not text[0].isupper() or re.search(r"[|(){}\"/`]", text):
+        return None
+    return text
+
+
+def read_limits(text: str, contract: Optional[Dict[str, Any]], status: int = 409) -> List[Dict[str, Any]]:
+    """"A member can borrow at most 3 books at a time": how many active rows of a link table a user may have."""
+    if not isinstance(contract, dict):
+        return []
+    model = build_app_model(contract)
+    if not model.auth:
+        return []
+    lang = "en" if contract.get("lang") == "en" else "tr"
+    out: List[Dict[str, Any]] = []
+    messages = [m for ep in contract.get("endpoints") or [] if isinstance(ep, dict)
+                for m in ep.get("messages") or [] if isinstance(m, dict)]
+    for clause in _clauses(text) + [str(m.get("message") or "") for m in messages]:
+        folded = fold(clause)
+        if _NOT_A_LIMIT.search(folded):
+            continue
+        for m in _LIMIT.finditer(folded):
+            count = _WORD_NUMBERS.get(m.group(1)) or int(m.group(1))
+            table = _limit_table(model, [w for w in m.group(2).split()] + [m.group(3)], folded)
+            if not table or count < 1 or any(o["table"] == table for o in out):
+                continue
+            own = next((x for x in messages if x.get("status") in (400, 403, 409, 422)
+                        and re.search(r"\b(?:limit\w*|at most|maximum|more than|en fazla|en cok)\b", fold(x.get("message")))
+                        and x.get("kind") != "too_long"), None)
+            sentence = _own_words(clause)
+            if own is None and sentence:
+                own = {"status": status, "message": sentence}
+            name = model.tables[table]["label"] if lang == "tr" else table.replace("_", " ")
+            out.append({"table": table, "max": count, "status": own["status"] if own else status,
+                        "message": own["message"] if own else (f"You can have at most {count} active {name}." if lang == "en"
+                                                                else f"En fazla {count} açık kaydınız olabilir ({name}).")})
+    return out
+
+
+_PER_USER = re.compile(r"\b(?:users?|members?|customers?|students?|patients?|each|per|kullanici\w*|uye\w*|musteri\w*|ogrenci\w*|hasta\w*|kisi\w*)\b")
+
+
+def _limit_table(model, words: List[str], clause: str) -> Optional[str]:
+    """The link table a "at most 3 <words>" sentence is about: the links to the named thing, or itself."""
+    for word in reversed(words):
+        table = model.resolve_table(word)
+        if table is None:
+            for name in model.tables:
+                stem = re.sub(r"(?:lar|ler|larim|lerim)$", "", fold(TABLE_LABELS.get(name) or ""))
+                own = re.sub(r"(?:lar|ler)$", "", name)
+                if (len(stem) >= 3 and word.startswith(stem)) or (own != name and len(own) >= 3 and word.startswith(own)):
+                    table = name
+                    break
+        if table is None:
+            continue
+        links = [t for t in model.links_to(table) if model.tables[t]["visibility"] == "private"]
+        if links:
+            return next((t for t in links if model.tables[t]["exclusive"]), links[0])
+        if model.tables[table]["visibility"] == "private" and (model.tables[table]["is_link"] or _PER_USER.search(clause)):
+            return table  # "a user can have at most 2 active appointments"
+    return None
+
+
+# ------------------------------------------------------------------ the check itself
+# Source of the function the generated backend and the smoke test's samples share (kept free of imports).
+CHECK_SOURCE = '''def {name}(rule, data):
+    """True when data breaks the rule ("Rating must be between 1 and 5")."""
+    kind, value = rule["kind"], data.get(rule["field"])
+    if value is None or str(value).strip() == "":
+        return kind == "required"
+    text = str(value).strip()
+    if kind == "range":
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return True
+        low, high = rule.get("min"), rule.get("max")
+        if low is not None and (number < low or (rule.get("above") and number == low)):
+            return True
+        return high is not None and number > high
+    if kind == "max_length":
+        return len(text) > rule["max"]
+    if kind == "min_length":
+        return len(text) < rule["min"]
+    if kind == "one_of":
+        return text.casefold() not in [str(v).casefold() for v in rule["values"]]
+    if kind == "email":
+        name, at, host = text.partition("@")
+        return not (name and at and "." in host.strip(".") and " " not in text)
+    if kind in ("date", "not_past"):
+        try:
+            day = date.fromisoformat(text[:10])
+        except ValueError:
+            return True
+        return kind == "not_past" and day < date.today()
+    if kind == "after":
+        other = str(data.get(rule["than"]) or "").strip()
+        return bool(other) and text <= other
+    return False
+'''
+
+
+def check_source(name: str) -> str:
+    return CHECK_SOURCE.replace("{name}", name)
+
+
+def describe(rules: List[Dict[str, Any]], limits: List[Dict[str, Any]]) -> List[str]:
+    """One line per rule for the Backend agent: 'reviews.rating: between 1 and 5, else 400 "..."'."""
+    out = []
+    for r in rules:
+        low, high = r.get("min"), r.get("max")
+        what = {"required": "required (not empty)", "max_length": f"at most {high} characters",
+                "min_length": f"at least {low} characters", "email": "a valid email", "date": "a valid date (YYYY-MM-DD)",
+                "unique": "unique", "not_past": "not in the past", "one_of": f"one of {r.get('values')}", "after": f"after {r.get('than')}",
+                "range": (f"between {low} and {high}" if low is not None and high is not None else
+                          f"at most {high}" if low is None else
+                          f"greater than {low}" if r.get("above") else f"at least {low}")}[r["kind"]]
+        out.append(f'{r["table"]}.{r["field"]}: {what}, else HTTPException({r["status"]}, "{r["message"]}")')
+    for limit in limits:
+        out.append(f'{limit["table"]}: at most {limit["max"]} active rows per user, else '
+                   f'HTTPException({limit["status"]}, "{limit["message"]}")')
+    return out

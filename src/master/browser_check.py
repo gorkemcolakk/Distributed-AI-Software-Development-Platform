@@ -58,6 +58,16 @@ def is_enabled() -> bool:
     return smoke_test.is_enabled() and flag not in ("0", "false", "no", "off")
 
 
+def other_browsers(first: str) -> List[str]:
+    """The other Edge / Chrome installations, for when the first one prints nothing."""
+    if os.environ.get("MASTER_BROWSER_PATH", "").strip():
+        return []
+    paths = [p for p in _WINDOWS_BROWSERS if Path(p).is_file()] if os.name == "nt" else []
+    paths += [p for p in (shutil.which(n) for n in _PATH_BROWSERS) if p]
+    return [p for p in dict.fromkeys(paths) if os.path.normcase(p) != os.path.normcase(first)
+            and not (os.name == "nt" and "edge" in Path(p).stem.lower() and "edge" in Path(first).stem.lower())]
+
+
 def find_browser() -> Optional[str]:
     """Headless-capable Edge or Chrome on this machine (MASTER_BROWSER_PATH first), or None."""
     configured = os.environ.get("MASTER_BROWSER_PATH", "").strip()
@@ -297,7 +307,14 @@ def run_page_check(root: Any, page_rel: str, backend: Optional[Path] = None,
         if proc is None:
             return dict(base, status="SKIPPED", reason=f"sayfa sunulamadı: {error}")
         try:
-            dom, log = _run_browser(browser, f"http://127.0.0.1:{port}{PROBE_PATH}", tmp / "profile", timeout)
+            url = f"http://127.0.0.1:{port}{PROBE_PATH}"
+            dom, log = _run_browser(browser, url, tmp / "profile", timeout)
+            # 12 Dec: Edge 159 ignores --dump-dom and prints nothing, so every page check was silently skipped
+            for number, other in enumerate(other_browsers(browser) if not dom.strip() else []):
+                dom, log = _run_browser(other, url, tmp / f"profile{number}", timeout)
+                if dom.strip():
+                    browser = other
+                    break
         except subprocess.TimeoutExpired:
             return dict(base, status="SKIPPED", reason=f"tarayıcı {timeout:.0f} sn içinde bitmedi")
         report = parse_report(dom)
