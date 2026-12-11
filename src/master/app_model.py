@@ -223,6 +223,26 @@ def is_account_entity(table: Any, field_names: Any = ()) -> bool:
     return "password" in names or names <= IDENTITY_FIELDS
 
 
+# Turkish words as field names spell them ("gunluk_ucret" is shown as "Günlük ücret")
+_TR_SPELLING = {
+    "yil": "yıl", "yili": "yılı", "gunluk": "günlük", "ucret": "ücret", "ucreti": "ücreti", "adi": "adı",
+    "soyadi": "soyadı", "kullanici": "kullanıcı", "aciklama": "açıklama", "baslik": "başlık", "icerik": "içerik",
+    "basligi": "başlığı", "baslangic": "başlangıç", "bitis": "bitiş", "dogum": "doğum", "yas": "yaş", "tur": "tür",
+    "turu": "türü", "numarasi": "numarası", "sayisi": "sayısı", "sehir": "şehir", "ulke": "ülke", "ogrenci": "öğrenci",
+    "ogretmen": "öğretmen", "urun": "ürün", "musteri": "müşteri", "calisan": "çalışan", "siparis": "sipariş",
+    "odunc": "ödünç", "oncelik": "öncelik", "olusturma": "oluşturma", "guncelleme": "güncelleme", "sinif": "sınıf",
+    "bolum": "bölüm", "agirlik": "ağırlık", "sure": "süre", "suresi": "süresi", "acik": "açık", "kapali": "kapalı",
+    "tamamlandi": "tamamlandı", "aciklamasi": "açıklaması", "yayinevi": "yayınevi", "basim": "basım", "arac": "araç",
+    "saglik": "sağlık", "maas": "maaş", "eposta": "e-posta", "alis": "alış", "satis": "satış", "cikis": "çıkış", "giris": "giriş", "toplanti": "toplantı", "katilimci": "katılımcı", "sifre": "şifre",
+}
+
+
+def turkish_label(name: Any) -> str:
+    """"Günlük ücret" for gunluk_ucret."""
+    text = " ".join(_TR_SPELLING.get(w, w) for w in str(name or "").replace("_", " ").split())
+    return "İ" + text[1:] if text.startswith("i") else humanize(text)
+
+
 def humanize(name: Any) -> str:
     text = str(name or "").replace("_", " ").strip()
     return text[:1].upper() + text[1:]
@@ -238,8 +258,8 @@ def field_label(name: str, declared: Optional[str] = None) -> str:
     if key.endswith("_id") and key != "user_id":
         target = TABLE_LABELS.get(plural(key[:-3]))
         if target:
-            return _singular_tr(target)
-    return humanize(key)
+            return singular_tr(target)
+    return turkish_label(key)
 
 
 def table_label(table: str, declared: Optional[str] = None) -> str:
@@ -291,7 +311,7 @@ def short_title(text: Any, limit: int = 60) -> str:
 
 
 def singular_label(label: str) -> str:
-    return _singular_tr(label)
+    return singular_tr(label)
 
 
 def endpoint_label(model: "AppModel", ep: Dict[str, Any]) -> str:
@@ -303,7 +323,7 @@ def endpoint_label(model: "AppModel", ep: Dict[str, Any]) -> str:
             from_verb = next((v for v, t in VERB_TABLES.items() if t == table), None)
             if from_verb:
                 return action_label(from_verb)
-        return f"{_singular_tr(info.get('label') or 'Kayıt')} ekle"
+        return f"{singular_tr(info.get('label') or 'Kayıt')} ekle"
     if role in ("list", "search", "mine", "by_user"):
         return info.get("label") or humanize(table)
     if role == "link":
@@ -321,7 +341,7 @@ def endpoint_label(model: "AppModel", ep: Dict[str, Any]) -> str:
     return str(ep.get("label") or "") or humanize(str(ep.get("path") or "").strip("/").replace("/", " "))
 
 
-def _singular_tr(label: str) -> str:
+def singular_tr(label: str) -> str:
     """'Kitaplar' -> 'Kitap', 'Ödünç aldıklarım' -> unchanged (only a trailing -lar / -ler is dropped)."""
     words = label.split(" ")
     last = words[-1]
@@ -474,6 +494,10 @@ class AppModel:
         classified = {i: self._classify(raw_endpoints[i]) for i in order}
         self.endpoints = [classified[i] for i in range(len(raw_endpoints))]
         self._link_tables()  # tables implied by endpoints (POST /books/{id}/borrow without a loans entity)
+        for raw, ep in zip(raw_endpoints, self.endpoints):  # GET /posts/{id} shows the post with its "comments"
+            if ep["role"] == "get" and raw.get("children"):
+                inside = [(key, self.resolve_table(key)) for key in raw["children"]]
+                ep["children"] = [(key, t, self.fk_for(t, ep["table"])) for key, t in inside if t and self.fk_for(t, ep["table"])]
         self._finish_tables()
 
     # ------------------------------------------------------------------ tables
@@ -603,13 +627,26 @@ class AppModel:
         for table, info in self.tables.items():
             state = next((f for f in info["fields"] if f in STATE_FIELD_NAMES), None)
             # a review / comment is never returned or cancelled: no state column for public link tables
-            needs_state = (info["is_link"] and table not in PUBLIC_LINK_TABLES) or any(
-                ep.get("role") in ("state", "close") and ep.get("table") == table for ep in self.endpoints)
+            # and a document's plain child records (a student's grades) get only the columns it names
+            plain = self.contract.get("spec") and not info["exclusive"] and not info["membership"]
+            needs_state = (info["is_link"] and table not in PUBLIC_LINK_TABLES and not plain) or any(
+                ep.get("role") in ("state", "close") and ep.get("table") == table and not self._flags_set(ep)
+                for ep in self.endpoints)
             english = self.contract.get("spec") and self.contract.get("lang") == "en"
             info["state_field"] = state or (("status" if english else STATE_FIELD) if needs_state else None)
             if info["state_field"]:
                 info["fields"].setdefault(info["state_field"], "TEXT")
                 info["labels"].setdefault(info["state_field"], "Status" if english else "Durum")
+
+    def _flags_set(self, ep: Dict[str, Any]) -> List[str]:
+        """The yes / no fields a document's answer shows as true after this action ({"done": true}): they hold
+        the state, so no status column is added next to them."""
+        if not self.contract.get("spec") or ep.get("role") != "state":
+            return []
+        key = route_key(ep["method"], ep["path"])
+        raw = next((e for e in self.contract.get("endpoints") or [] if isinstance(e, dict)
+                    and route_key(e.get("method"), e.get("path")) == key), {})
+        return [ident(k) for k, v in (raw.get("example") or {}).items() if v is True]
 
     def _stated_order(self, table: str) -> List[str]:
         """The document's fields of the add request, the one its "... is required" message names first."""
@@ -728,6 +765,8 @@ class AppModel:
                 out["role"] = "mine" if method == "GET" else "create"
             elif rest[0] in SEARCH_SEGMENTS:
                 out["role"] = "search" if method == "GET" else "other"
+            elif method == "GET" and rest[0] in ("random", "rastgele") and self.contract.get("spec"):
+                out["role"] = "random"
             else:
                 sub = self.resolve_table(rest[0])
                 if sub and method == "GET":
@@ -763,6 +802,25 @@ class AppModel:
             return out
         verb = ident(sub_raw).replace("-", "_")
         out["verb"] = verb
+        if self.contract.get("spec") and method != "GET":  # 12 Dec: what the document's own fields say
+            fields = self.tables[table]["fields"]
+            if method in ("PUT", "PATCH", "POST") and verb in fields and request and all(f in fields for f in request):
+                out["role"] = "update"  # PUT /orders/{id}/status {"status": "served"}
+                return out
+            lists = self._list_fields(table)
+            tally = next((n for n in (f"{verb}s", verb, f"{verb}_counts") if n in lists), None)
+            choices = next((x for x in lists if x != tally and len(request) == 1
+                            and request[0].startswith(singular(x))), None)
+            if tally and choices and method != "DELETE":  # POST /polls/{id}/vote {"option": "Tea"}
+                out.update(role="tally", field=tally, choices=choices, by=request[0])
+                return out
+            if any(w in verb for w in ("toggle", "flip", "switch")) and not request:
+                out["role"] = "toggle"
+                return out
+            counter = self._counter(verb, fields)
+            if counter and not request:
+                out.update(role="bump", field=counter, step=-1 if method == "DELETE" else 1)
+                return out
         if method == "GET":
             out["role"] = "get"
             return out
@@ -796,6 +854,19 @@ class AppModel:
         link = self.choose_link(table, verb, request) or self._implied_link(table, verb, request)
         out.update(role="link", link=link, fk=self.fk_for(link, table), target=table)
         return out
+
+    def _list_fields(self, table: str) -> List[str]:
+        return [ident(f.get("name")) for e in self.contract.get("entities") or [] if isinstance(e, dict)
+                and ident(e.get("table") or e.get("name")) == table for f in e.get("fields") or []
+                if isinstance(f, dict) and str(f.get("type") or "").lower() == "list"]
+
+    @staticmethod
+    def _counter(verb: str, fields: Dict[str, str]) -> Optional[str]:
+        """"likes" for POST /quotes/{id}/like: the number this action raises by one."""
+        stem = verb[2:] if verb.startswith("up") and len(verb) > 4 else verb
+        names = [n for v in (verb, stem, re.sub(r"^(?:add|increment|increase)_", "", verb))
+                 for n in (f"{v}s", f"{v}_count", f"{v}s_count", f"{v}_sayisi", f"{v}i", f"{v}i_sayisi", v)]
+        return next((n for n in names if fields.get(n) == "INTEGER"), None)
 
     def _unknown_base(self, out: Dict[str, Any], method: str, request: List[str]) -> Dict[str, Any]:
         if method == "GET":
@@ -852,6 +923,15 @@ class AppModel:
                 return f"return every row of {table} (there is no login: do not call current_user)"
             if role == "create":
                 return f"insert into {table}; return the stored row (with id); there is no login"
+        if role == "toggle":
+            return f"flip the true / false value of this {singular(table)} and return the updated row"
+        if role == "tally":
+            return (f"add one to the number in {table}.{ep.get('field')} at the position of the chosen value of "
+                    f"{ep.get('choices')} (400 when it is not one of them) and return the updated row")
+        if role == "random":
+            return f"return ONE random row of {table} (ORDER BY RANDOM() LIMIT 1), 404 when there is none"
+        if role == "bump":
+            return f"change {table}.{ep.get('field')} of this row by {ep.get('step', 1)} and return the updated row"
         if role == "list":
             return (f"return every row of {table} to every logged-in user (shared table: do NOT filter by user_id)"
                     if vis == "shared" else f"return only the logged-in user's rows of {table} (WHERE user_id = ?)")

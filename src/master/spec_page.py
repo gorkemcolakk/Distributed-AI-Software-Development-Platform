@@ -27,7 +27,7 @@ import html as html_lib
 import json
 from typing import Any, Dict, List, Optional
 
-from src.master.app_model import EN_VALUES, auth_paths, build_app_model, humanize, singular
+from src.master.app_model import EN_VALUES, auth_paths, build_app_model, field_label, humanize, singular, singular_tr, turkish_label
 
 TEXTS = {
     "en": {"add": "Add a {one}", "save": "Save", "saved": "{One} saved.", "search": "Search {many}",
@@ -55,7 +55,10 @@ LONG_TEXT = ("description", "content", "comment", "notes", "body", "details", "a
 HIDDEN_FIELDS = ("id", "user_id", "password", "password_hash", "token")
 
 
-def _words(table: str, lang: str) -> Dict[str, str]:
+def _words(table: str, lang: str, label: str = "") -> Dict[str, str]:
+    if lang == "tr" and label:  # "Araçlar" -> "Araç ekle", "Araçlar ara"
+        one = singular_tr(label)
+        return {"one": one.lower(), "One": one, "many": label.lower(), "Many": label}
     one = singular(table).replace("_", " ")
     many = table.replace("_", " ")
     return {"one": one, "One": humanize(one), "many": many, "Many": humanize(many)}
@@ -100,15 +103,19 @@ def spec_views(contract: Dict[str, Any]) -> Dict[str, Any]:
             continue
         if role == "nested":  # GET /doctors/{id}/appointments: a button on the doctor that opens the list
             rows.setdefault(table, []).append({"method": "GET", "path": path, "table": ep.get("link"), "request": [],
-                                               "label": humanize(ep.get("link"))})
+                                               "label": model.tables[ep["link"]]["label"] if lang == "tr" and ep.get("link")
+                                               in model.tables else humanize(ep.get("link"))})
+        elif src.get("stats") and "{" in path:  # GET /students/{id}/average: a button that shows the numbers
+            rows.setdefault(table, []).append({"method": "GET", "path": path, "stats": True, "request": [],
+                                               "label": (turkish_label if lang == "tr" else humanize)(path.rstrip("/").split("/")[-1])})
         if role in ("delete", "update", "link", "close", "state") or (method != "GET" and "{" in path):
             label = (t["delete"] if role == "delete" else t["edit"] if role == "update"
-                     else humanize(ep.get("verb") or path.rstrip("/").split("/")[-1]))
+                     else (turkish_label if lang == "tr" else humanize)(ep.get("verb") or path.rstrip("/").split("/")[-1]))
             rows.setdefault(table, []).append({"method": method, "path": path, "label": label,
                                                "request": [f for f in src.get("request") or []
                                                            if isinstance(f, str)]})
     for table in model.tables:
-        words = _words(table, lang)
+        words = _words(table, lang, model.tables[table]["label"])
         eps = [ep for ep in model.endpoints if ep.get("table") == table]
         lists = [ep for ep in eps if ep["method"] == "GET" and "{" not in ep["path"]
                  and not raw.get((ep["method"], ep["path"]), {}).get("stats")]
@@ -162,10 +169,13 @@ def spec_views(contract: Dict[str, Any]) -> Dict[str, Any]:
     options = {r["field"]: r["values"] for r in contract.get("checks") or [] if r.get("kind") == "one_of"}
     envelopes = {str(ep.get("path")): ep.get("envelope") for ep in contract.get("endpoints") or []
                  if isinstance(ep, dict) and ep.get("envelope")}
+    # "Günlük ücret" for gunluk_ucret, also for what only the form asks for
+    turkish = {f: field_label(f) for f in {*(x for names in fields_of.values() for x in names),
+                                          *(x for ep in raw.values() for x in ep.get("request") or [] if isinstance(x, str))}}
     return {"views": views, "rows": rows, "fields": fields_of, "types": _field_types(contract), "texts": t,
             "error_key": contract.get("error_key") or "error", "envelopes": envelopes, "auth": auth, "links": links,
             "options": options, "long": list(LONG_TEXT), "main": {t_: i["main"] for t_, i in model.tables.items()},
-            "names": EN_NAMES if lang == "en" else {}, "values": EN_VALUES if lang == "en" else {}}
+            "own": contract.get("names") or {}, "names": EN_NAMES if lang == "en" else turkish, "values": EN_VALUES if lang == "en" else {}}
 
 
 def _asked(ep: Dict[str, Any]) -> List[str]:
@@ -266,9 +276,9 @@ function cell(f, v) {
   if (Array.isArray(v)) return v.join(", ");
   return shown(v);
 }
-function makeInput(f, id, query) {
+function makeInput(f, id, query, own) {
   const kind = APP.types[f] || "text";
-  const list = APP.options[f] || (APP.links[f] ? [] : null);
+  const list = own || APP.options[f] || (APP.links[f] ? [] : null);
   if (list) {
     const select = el("select", { id, name: f });
     select.appendChild(el("option", { value: "" }, query ? T.any : T.choose));
@@ -317,14 +327,20 @@ function errorText(status, data) {
   }
   return T.server;
 }
+function renamed(value, names) {  // due_date on this page, "dueDate" in the API
+  if (Array.isArray(value)) return value.map(x => renamed(x, names));
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value).map(([k, v]) => [names[k] || k, renamed(v, names)]));
+}
+const SNAKE = Object.fromEntries(Object.entries(APP.own || {}).map(([k, v]) => [v, k]));
 async function call(method, path, body) {
   try {
     const opts = { method, headers: {} };
     if (token) opts.headers.Authorization = "Bearer " + token;
-    if (body !== undefined) { opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
+    if (body !== undefined) { opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(renamed(body, APP.own || {})); }
     const res = await fetch(path, opts);
     let data = null;
-    try { data = await res.json(); } catch (e) { data = null; }
+    try { data = renamed(await res.json(), SNAKE); } catch (e) { data = null; }
     if (res.status === 401 && APP.auth && token && path !== APP.auth.login) { setToken(null); show(); }
     return { ok: res.ok, status: res.status, data };
   } catch (e) {
@@ -360,7 +376,9 @@ function renderRows(list, table, rows, reload) {
       const btn = el("button", { class: "small", type: "button" }, act.label);
       btn.addEventListener("click", async () => {
         if (act.method === "GET") { openNested(li, act, row); return; }
-        if (act.method === "PUT" || act.method === "PATCH" || act.request.length) { editRow(li, table, row, act, reload); return; }
+        // PATCH /tasks/{id}/complete takes nothing: it acts at once; PUT /tasks/{id} opens the record's form
+        const edits = (act.method === "PUT" || act.method === "PATCH") && act.path.replace(/\/$/, "").endsWith("}");
+        if (edits || act.request.length) { editRow(li, table, row, act, reload); return; }
         const r = await call(act.method, fill(act.path, row.id));
         if (!r.ok) { li.appendChild(el("span", { class: "msg err" }, errorText(r.status, r.data))); return; }
         reload();
@@ -376,6 +394,12 @@ async function openNested(li, act, row) {
   if (old) { old.remove(); return; }
   const list = el("ul", { class: "rows" });
   li.appendChild(list);
+  if (act.stats) {
+    const r = await call("GET", fill(act.path, row.id));
+    if (!r.ok) { list.appendChild(el("li", {}, errorText(r.status, r.data))); return; }
+    Object.entries(r.data || {}).forEach(([k, n]) => list.appendChild(el("li", {}, label(k) + ": " + n)));
+    return;
+  }
   await loadList(fill(act.path, row.id), act.table, list, null, act.path);
 }
 function editRow(li, table, row, act, reload) {
@@ -383,7 +407,8 @@ function editRow(li, table, row, act, reload) {
   const editing = act.method !== "POST";
   const inputs = (act.request.length ? act.request : (APP.fields[table] || [])).map(f => {
     form.appendChild(el("label", {}, label(f)));
-    const input = makeInput(f, "row-" + row.id + "-" + f);
+    const own = [f + "s", f + "es"].map(k => row[k]).find(v => Array.isArray(v));  // vote for one of this poll's options
+    const input = makeInput(f, "row-" + row.id + "-" + f, false, own);
     input.setAttribute("aria-label", label(f));
     if (editing) setInput(input, row[f]);
     form.appendChild(input);

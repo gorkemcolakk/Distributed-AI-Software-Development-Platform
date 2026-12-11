@@ -243,3 +243,273 @@ GET /api/v1/recipes/{id}
 200 { "id": 1, "name": "Soup", "minutes": 20, "vegan": true, "tags": ["hot", "easy"] }
 404 { "detail": "Recipe not found." }
 '''
+
+OPENAPI_FILE = '''openapi: 3.0.0
+info:
+  title: Contact Book
+paths:
+  /api/contacts:
+    get:
+      summary: List contacts
+      responses:
+        '200':
+          description: array of contacts
+    post:
+      summary: Create a contact
+      requestBody:
+        content:
+          application/json:
+            example: { "name": "Ayse", "phone": "05551234567", "email": "ayse@x.com" }
+      responses:
+        '201':
+          description: { "id": 1, "name": "Ayse", "phone": "05551234567", "email": "ayse@x.com" }
+        '400':
+          description: { "error": "Name is required." }
+  /api/contacts/{id}:
+    delete:
+      summary: Delete a contact
+      responses:
+        '204':
+          description: deleted
+        '404':
+          description: { "error": "Contact not found." }
+'''
+
+STUDENT_GRADES = '''Student Grades Service (no login)
+Endpoint: /api/students
+Method: POST
+Request: { "name": "Ali", "number": "101" }
+Response (201): { "id": 1, "name": "Ali", "number": "101" }
+Response (409): { "error": "Student number already exists." }
+Endpoint: /api/students
+Method: GET
+Response (200): [ { "id": 1, "name": "Ali", "number": "101" } ]
+Endpoint: /api/students/{id}/grades
+Method: POST
+Request: { "course": "Math", "score": 85 }
+Response (201): { "id": 1, "student_id": 1, "course": "Math", "score": 85 }
+Response (400): { "error": "Score must be between 0 and 100." }
+Response (404): { "error": "Student not found." }
+Endpoint: /api/students/{id}/grades
+Method: GET
+Response (200): [ { "id": 1, "student_id": 1, "course": "Math", "score": 85 } ]
+Endpoint: /api/students/{id}/average
+Method: GET
+Response (200): { "average": 85.0 }
+'''
+
+CAFE_ORDERS = '''Cafe Orders API. No authentication.
+GET /menu -> 200 [ { "id": 1, "name": "Latte", "price": 60.0, "available": true } ]
+POST /menu { "name": "Latte", "price": 60.0 } -> 201 { "id": 1, "name": "Latte", "price": 60.0, "available": true }
+POST /orders { "table_number": 4, "menu_id": 1, "quantity": 2 } -> 201 { "id": 1, "table_number": 4, "menu_id": 1, "quantity": 2, "total_price": 120.0, "status": "pending" }
+GET /orders?status=pending -> 200 [ { "id": 1, "table_number": 4, "menu_id": 1, "quantity": 2, "total_price": 120.0, "status": "pending" } ]
+PUT /orders/{id}/status { "status": "served" } -> 200 { "id": 1, "table_number": 4, "menu_id": 1, "quantity": 2, "total_price": 120.0, "status": "served" }
+Status must be one of: pending, preparing, served, paid.
+Quantity must be at least 1.
+An unknown menu item returns 404 { "detail": "Menu item not found." }
+total_price is price times quantity.
+'''
+
+TURKISH_TABLES = '''Araç Kiralama Uygulaması - Gereksinim Dokümanı
+Giriş sistemi bulunmayacaktır.
+| Metot | Adres | Açıklama | Başarılı Yanıt | Hata |
+| POST | /api/araclar | Araç ekler | 201 | 400, 409 |
+| GET | /api/araclar | Araçları listeler | 200 | - |
+| PUT | /api/araclar/{id} | Aracı günceller | 200 | 404 |
+| DELETE | /api/araclar/{id} | Aracı siler | 204 | 404 |
+Araç alanları:
+| Alan | Tip | Zorunlu | Açıklama |
+| plaka | metin | Evet | benzersiz |
+| marka | metin | Evet | en fazla 50 karakter |
+| yil | sayı | Hayır | 1990 ile 2027 arasında |
+| gunluk_ucret | ondalık | Evet | sıfırdan büyük olmalı |
+Hata yanıtları { "hata": "..." } biçimindedir.
+'''
+
+QUOTES_IN_SENTENCES = '''Quote of the Day
+The app has two pages: Add Quote and Quotes. There is no login.
+The client calls `POST /quotes` with `{"text": "Be yourself.", "author": "Wilde"}` and gets `201` with the saved quote `{"id": 1, "text": "Be yourself.", "author": "Wilde", "likes": 0}`. If the text is missing the server answers `400` with `{"error": "Quote text is required."}`. If the text is longer than 280 characters it answers `400` with `{"error": "Quote is too long."}`.
+`GET /quotes` gives `200` and all quotes, newest first. `POST /quotes/{id}/like` adds one like and answers `200` with the quote. `GET /quotes/random` gives one random quote.
+'''
+
+TODO_WITH_RECENT = '''Project Title: To-Do List Web Application
+1. Overview
+A simple web application to manage daily tasks. Stack: FastAPI backend, SQLite database, HTML/JS frontend.
+No authentication is required.
+2. Pages
+Page 1: Add Task - a form with title and due date and an "Add" button. Below the form the last 5 added tasks are listed.
+Page 2: Search Tasks - a search box; results show title, due date and whether the task is done.
+3. API Endpoints
+3.1 Create task
+POST /api/tasks
+Request body
+{
+  "title": "Buy milk",
+  "due_date": "2026-12-20"
+}
+Responses
+201 Created
+{ "id": 1, "title": "Buy milk", "due_date": "2026-12-20", "done": false }
+400 Bad Request (empty title)
+{ "error": "Task title cannot be empty." }
+400 Bad Request (title longer than 100 characters)
+{ "error": "Task title must be at most 100 characters." }
+409 Conflict (same title exists)
+{ "error": "This task already exists." }
+3.2 Search tasks
+GET /api/tasks/search?q=milk
+200 OK
+{ "count": 1, "tasks": [ { "id": 1, "title": "Buy milk", "due_date": "2026-12-20", "done": false } ] }
+If nothing is found, count is 0 and tasks is an empty list.
+3.3 Recent tasks
+GET /api/tasks/recent
+Returns the 5 most recently added tasks in the same format.
+3.4 Complete a task
+PATCH /api/tasks/{id}/complete
+200 OK
+{ "id": 1, "title": "Buy milk", "due_date": "2026-12-20", "done": true }
+404 Not Found
+{ "error": "Task not found." }
+4. Business Rules
+- Titles are compared case-insensitively ("buy milk" and "Buy Milk" are the same).
+- Leading and trailing spaces are removed before saving.
+5. Out of Scope
+Editing, deleting, categories, user accounts.
+'''
+
+TURKISH_STOCK = '''STOK TAKİP SİSTEMİ - Proje Şartnamesi
+1. Amaç: Bir kırtasiyenin ürünlerini ve stok hareketlerini takip eden web uygulaması. Kullanıcı girişi yoktur.
+2. Uç Noktalar
+2.1 Ürün Ekleme
+POST /api/urunler
+İstek: { "ad": "Kalem", "fiyat": 12.5, "stok": 100 }
+Yanıt 201: { "id": 1, "ad": "Kalem", "fiyat": 12.5, "stok": 100 }
+Hata 400: { "hata": "Ürün adı boş olamaz." }
+Hata 409: { "hata": "Bu ürün zaten kayıtlı." }
+2.2 Ürünleri Listeleme
+GET /api/urunler
+Yanıt 200: { "adet": 1, "urunler": [ { "id": 1, "ad": "Kalem", "fiyat": 12.5, "stok": 100 } ] }
+2.3 Ürün Arama
+GET /api/urunler/ara?q=kal
+Yanıt 200: { "adet": 1, "urunler": [ { "id": 1, "ad": "Kalem", "fiyat": 12.5, "stok": 100 } ] }
+2.4 Stok Güncelleme
+PATCH /api/urunler/{id}/stok
+İstek: { "stok": 80 }
+Yanıt 200: { "id": 1, "ad": "Kalem", "fiyat": 12.5, "stok": 80 }
+Hata 400: { "hata": "Stok negatif olamaz." }
+Hata 404: { "hata": "Ürün bulunamadı." }
+2.5 Ürün Silme
+DELETE /api/urunler/{id}
+Yanıt 200: { "mesaj": "Ürün silindi." }
+Hata 404: { "hata": "Ürün bulunamadı." }
+3. Kurallar
+- Fiyat sıfırdan büyük olmalıdır.
+- Ürün adı en fazla 80 karakter olabilir.
+- Liste alfabetik sıralanır.
+'''
+
+BLOG_MARKDOWN = '''# Mini Blog API
+Simple blog without login.
+
+## Posts
+**POST** `/posts`
+Request:
+```json
+{"title": "Hello", "content": "First post", "author": "Ada"}
+```
+Response `201 Created`:
+```json
+{"id": 1, "title": "Hello", "content": "First post", "author": "Ada", "created_at": "2026-12-12T10:00:00"}
+```
+Errors: `422` `{"detail": "Title and content are required."}`
+
+**GET** `/posts` - returns all posts, newest first.
+Response `200 OK`:
+```json
+[{"id": 1, "title": "Hello", "content": "First post", "author": "Ada", "created_at": "2026-12-12T10:00:00"}]
+```
+
+**GET** `/posts/{post_id}` - one post with its comments.
+```json
+{"id": 1, "title": "Hello", "content": "First post", "author": "Ada", "created_at": "2026-12-12T10:00:00", "comments": [{"id": 1, "name": "Bob", "text": "Nice"}]}
+```
+`404` `{"detail": "Post not found."}`
+
+## Comments
+**POST** `/posts/{post_id}/comments`
+Request:
+```json
+{"name": "Bob", "text": "Nice"}
+```
+Response `201 Created`:
+```json
+{"id": 1, "post_id": 1, "name": "Bob", "text": "Nice"}
+```
+`404` `{"detail": "Post not found."}`
+
+**DELETE** `/posts/{post_id}` - `204 No Content`, its comments are deleted too.
+'''
+
+ONE_PARAGRAPH = '''Build a small currency note app with FastAPI. No login. Endpoints: POST /notes (title, body) creates a note, GET /notes lists them, GET /notes/{id} returns one, PUT /notes/{id} updates it, DELETE /notes/{id} removes it. Title is required and max 60 characters. Unknown ids return 404.'''
+
+POLLS = '''Poll App Specification
+No user accounts.
+Endpoint 1: Create Poll
+Method: POST
+URL: /api/polls
+Body: { "question": "Tea or coffee?", "options": ["Tea", "Coffee"] }
+Success: 201 { "id": 1, "question": "Tea or coffee?", "options": ["Tea", "Coffee"], "votes": [0, 0] }
+Error: 400 { "error": "Question cannot be empty." }
+Endpoint 2: List Polls
+Method: GET
+URL: /api/polls
+Success: 200 [ { "id": 1, "question": "Tea or coffee?", "options": ["Tea", "Coffee"], "votes": [0, 0] } ]
+Endpoint 3: Vote
+Method: POST
+URL: /api/polls/{id}/vote
+Body: { "option": "Tea" }
+Success: 200 { "id": 1, "question": "Tea or coffee?", "options": ["Tea", "Coffee"], "votes": [1, 0] }
+Error: 400 { "error": "Unknown option." }
+Error: 404 { "error": "Poll not found." }
+'''
+
+CAMEL_CASE = '''# Library REST API
+No login is needed.
+### POST /api/books
+Request: { "bookTitle": "Dune", "authorName": "Herbert", "publishYear": 1965, "ISBN": "978" }
+Response: 201 { "id": 1, "bookTitle": "Dune", "authorName": "Herbert", "publishYear": 1965, "ISBN": "978", "isAvailable": true }
+400 { "error": "bookTitle is required." }
+409 { "error": "This book already exists." }
+publishYear must be between 1450 and 2026.
+### GET /api/books?authorName=Herbert
+Response: 200 { "totalCount": 1, "bookList": [ { "id": 1, "bookTitle": "Dune", "authorName": "Herbert", "publishYear": 1965, "ISBN": "978", "isAvailable": true } ] }
+### GET /api/books/{bookId}
+Response: 200 { "id": 1, "bookTitle": "Dune", "authorName": "Herbert", "publishYear": 1965, "ISBN": "978", "isAvailable": true }
+404 { "error": "Book not found." }
+### POST /api/reviews
+Request: { "bookId": 1, "reviewText": "Great", "starCount": 5 }
+Response: 201 { "id": 1, "bookId": 1, "reviewText": "Great", "starCount": 5, "createdAt": "2026-12-12T10:00:00" }
+404 { "error": "Book not found." }
+starCount must be between 1 and 5.
+'''
+
+CAMEL_SIGN_IN = '''# Task Manager API
+POST /api/auth/register
+Body: { "fullName": "Ali Veli", "emailAddress": "ali@x.com", "password": "secret12" }
+201 { "id": 1, "fullName": "Ali Veli", "emailAddress": "ali@x.com" }
+409 { "message": "Email already in use." }
+POST /api/auth/login
+Body: { "emailAddress": "ali@x.com", "password": "secret12" }
+200 { "accessToken": "abc" }
+401 { "message": "Wrong email or password." }
+Users see only their own tasks.
+POST /api/tasks
+Body: { "taskName": "Buy milk", "dueDate": "2026-12-20" }
+201 { "id": 1, "taskName": "Buy milk", "dueDate": "2026-12-20", "isDone": false }
+400 { "message": "taskName is required." }
+GET /api/tasks
+200 [ { "id": 1, "taskName": "Buy milk", "dueDate": "2026-12-20", "isDone": false } ]
+PATCH /api/tasks/{taskId}/toggle
+200 { "id": 1, "taskName": "Buy milk", "dueDate": "2026-12-20", "isDone": true }
+404 { "message": "Task not found." }
+'''

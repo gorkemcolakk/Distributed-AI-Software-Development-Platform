@@ -3,8 +3,10 @@ S5 (12 Dec): requirement documents written in many ways. For each one the Master
 document's addresses, statuses, messages and rules, and the smoke test must notice a backend that does not.
 """
 import importlib.util
+import json
 import os
 import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,7 +18,7 @@ from src.agents.frontend_agent import FrontendAgent
 from src.agents.testing_agent import TestingAgent, find_auth_problems, task_auth
 from src.agents.api_contract import contract_endpoints
 from src.master import browser_check, page_scaffold, scaffold, smoke_test, spec_reader
-from src.master.contract_completion import complete_contract, fallback_contract
+from src.master.contract_completion import complete_contract, fallback_contract, strip_spec_details
 from tests import spec_documents as docs
 
 
@@ -135,6 +137,131 @@ class MasterBackendPerDocument(SpecCase):
         self.say(c, "POST", "/api/appointments", 404, dict(visit, doctor_id=7), answer={"error": "Doctor not found."})
         self.assertEqual(self.say(c, "POST", "/api/appointments/1/cancel", 200)["status"], "cancelled")
 
+    def test_an_openapi_file(self):
+        contract = self.contract(docs.OPENAPI_FILE)
+        self.assertEqual([(e["method"], e["path"]) for e in contract["endpoints"]],
+                         [("GET", "/api/contacts"), ("POST", "/api/contacts"), ("DELETE", "/api/contacts/{id}")])
+        c = self.client(contract)
+        self.say(c, "POST", "/api/contacts", 400, {"name": ""}, answer={"error": "Name is required."})
+        person = {"name": "Ali", "phone": "1", "email": "a@x.com"}
+        self.say(c, "POST", "/api/contacts", 201, person, answer={"id": 1, **person})
+        self.say(c, "DELETE", "/api/contacts/1", 204)
+        self.say(c, "DELETE", "/api/contacts/1", 404, answer={"error": "Contact not found."})
+
+    def test_records_under_a_record_and_their_average(self):
+        c = self.client(self.contract(docs.STUDENT_GRADES))
+        self.say(c, "POST", "/api/students", 201, {"name": "Ali", "number": "101"},
+                 answer={"id": 1, "name": "Ali", "number": "101"})
+        self.say(c, "POST", "/api/students", 409, {"name": "Veli", "number": "101"},
+                 answer={"error": "Student number already exists."})
+        first = self.say(c, "POST", "/api/students/1/grades", 201, {"course": "Math", "score": 80},
+                         answer={"id": 1, "student_id": 1, "course": "Math", "score": 80})
+        self.say(c, "POST", "/api/students/1/grades", 201, {"course": "Art", "score": 91})
+        self.say(c, "POST", "/api/students/1/grades", 400, {"course": "Math", "score": 101},
+                 answer={"error": "Score must be between 0 and 100."})
+        self.say(c, "POST", "/api/students/7/grades", 404, {"course": "Math", "score": 80},
+                 answer={"error": "Student not found."})
+        self.assertIn(first, self.say(c, "GET", "/api/students/1/grades", 200))
+        self.say(c, "GET", "/api/students/1/average", 200, answer={"average": 85.5})
+
+    def test_orders_state_total_and_unknown_item(self):
+        c = self.client(self.contract(docs.CAFE_ORDERS))
+        self.say(c, "POST", "/menu", 201, {"name": "Latte", "price": 60})
+        order = {"table_number": 4, "menu_id": 1, "quantity": 2}
+        self.say(c, "POST", "/orders", 201, order, answer={"id": 1, **order, "total_price": 120.0, "status": "pending"})
+        self.say(c, "POST", "/orders", 404, dict(order, menu_id=9), answer={"detail": "Menu item not found."})
+        self.say(c, "PUT", "/orders/1/status", 400, {"status": "flying"})
+        self.assertEqual(self.say(c, "PUT", "/orders/1/status", 200, {"status": "served"})["status"], "served")
+        self.assertEqual(self.say(c, "GET", "/orders?status=pending", 200), [])
+        self.assertEqual(len(self.say(c, "GET", "/orders?status=served", 200)), 1)
+
+    def test_turkish_field_table_without_a_separator_line(self):
+        c = self.client(self.contract(docs.TURKISH_TABLES))
+        car = {"plaka": "34 A 1", "marka": "Fiat", "yil": 2020, "gunluk_ucret": 500.0}
+        self.say(c, "POST", "/api/araclar", 201, car, answer={"id": 1, **car})
+        self.say(c, "POST", "/api/araclar", 409, car, answer={"hata": "Plaka zaten kayıtlı."})
+        other = dict(car, plaka="35 B 2")
+        self.say(c, "POST", "/api/araclar", 400, dict(other, marka=""), answer={"hata": "Marka boş olamaz."})
+        self.say(c, "POST", "/api/araclar", 400, dict(other, yil=1950), answer={"hata": "Yıl 1990 ile 2027 arasında olmalı."})
+        self.say(c, "POST", "/api/araclar", 400, dict(other, gunluk_ucret=0),
+                 answer={"hata": "Günlük ücret sıfırdan büyük olmalı."})
+        self.say(c, "DELETE", "/api/araclar/8", 404, answer={"hata": "Araç bulunamadı"})
+
+    def test_like_counter_and_random_record(self):
+        c = self.client(self.contract(docs.QUOTES_IN_SENTENCES))
+        self.say(c, "GET", "/quotes/random", 404)
+        self.say(c, "POST", "/quotes", 201, {"text": "Be", "author": "W"},
+                 answer={"id": 1, "text": "Be", "author": "W", "likes": 0})
+        self.say(c, "POST", "/quotes", 400, {"text": "x" * 281, "author": "W"}, answer={"error": "Quote is too long."})
+        self.say(c, "POST", "/quotes/1/like", 200)
+        self.assertEqual(self.say(c, "POST", "/quotes/1/like", 200)["likes"], 2)
+        self.assertEqual(self.say(c, "GET", "/quotes/random", 200)["text"], "Be")
+
+
+    def test_done_flag_without_an_extra_status_column(self):
+        c = self.client(self.contract(docs.TODO_WITH_RECENT))
+        task = {"id": 1, "title": "Buy milk", "due_date": "2026-12-20", "done": False}
+        self.say(c, "POST", "/api/tasks", 201, {"title": " Buy milk ", "due_date": "2026-12-20"}, answer=task)
+        self.say(c, "POST", "/api/tasks", 409, {"title": "buy MILK"}, answer={"error": "This task already exists."})
+        self.say(c, "POST", "/api/tasks", 400, {"title": "x" * 101}, answer={"error": "Task title must be at most 100 characters."})
+        self.say(c, "PATCH", "/api/tasks/1/complete", 200, answer=dict(task, done=True))
+        self.say(c, "GET", "/api/tasks/search?q=zz", 200, answer={"count": 0, "tasks": []})
+
+    def test_turkish_stock(self):
+        c = self.client(self.contract(docs.TURKISH_STOCK))
+        self.say(c, "POST", "/api/urunler", 201, {"ad": "Kalem", "fiyat": 12.5, "stok": 100})
+        self.say(c, "POST", "/api/urunler", 400, {"ad": "Silgi", "fiyat": 0, "stok": 1}, answer={"hata": "Fiyat sıfırdan büyük olmalıdır."})
+        self.assertEqual(self.say(c, "PATCH", "/api/urunler/1/stok", 200, {"stok": 80})["stok"], 80)
+        self.say(c, "PATCH", "/api/urunler/1/stok", 400, {"stok": -1}, answer={"hata": "Stok negatif olamaz."})
+        self.say(c, "DELETE", "/api/urunler/1", 200, answer={"mesaj": "Ürün silindi."})
+
+    def test_a_record_shown_with_the_records_under_it(self):
+        c = self.client(self.contract(docs.BLOG_MARKDOWN))
+        self.say(c, "POST", "/posts", 201, {"title": "A", "content": "b", "author": "c"})
+        self.say(c, "POST", "/posts", 422, {"title": "A", "author": "c"}, answer={"detail": "Title and content are required."})
+        comment = self.say(c, "POST", "/posts/1/comments", 201, {"name": "Bob", "text": "Nice"})
+        self.assertEqual(self.say(c, "GET", "/posts/1", 200)["comments"], [comment])
+        self.say(c, "DELETE", "/posts/1", 204)
+        self.say(c, "GET", "/posts/1", 404, answer={"detail": "Post not found."})
+
+    def test_fields_named_in_a_sentence(self):
+        c = self.client(self.contract(docs.ONE_PARAGRAPH))
+        self.say(c, "POST", "/notes", 201, {"title": "A", "body": "b"}, answer={"id": 1, "title": "A", "body": "b"})
+        self.say(c, "POST", "/notes", 400, {"title": "", "body": "b"}, answer={"detail": "Title is required."})
+        self.say(c, "POST", "/notes", 400, {"title": "x" * 61})
+        self.say(c, "PUT", "/notes/1", 200, {"title": "B"}, answer={"id": 1, "title": "B", "body": "b"})
+
+        def body(line):
+            return spec_reader.read_endpoints(line + ", GET /zzz lists")[0]["request"]
+        self.assertEqual(body("POST /books - add a book (title, author)"), ["title", "author"])
+        self.assertEqual(body("POST /books (name: string, year: int)"), ["name", "year"])
+        self.assertEqual(body("POST /books creates a book and returns it"), [])
+        self.assertEqual(body("POST /books (admin only)"), [])
+
+    def test_votes_are_counted_per_option(self):
+        c = self.client(self.contract(docs.POLLS))
+        poll = {"id": 1, "question": "Tea?", "options": ["Tea", "Coffee"], "votes": [0, 0]}
+        self.say(c, "POST", "/api/polls", 201, {"question": "Tea?", "options": ["Tea", "Coffee"]}, answer=poll)
+        self.say(c, "POST", "/api/polls/1/vote", 200, {"option": "Coffee"}, answer=dict(poll, votes=[0, 1]))
+        self.say(c, "POST", "/api/polls/1/vote", 400, {"option": "Milk"}, answer={"error": "Unknown option."})
+        self.say(c, "POST", "/api/polls/8/vote", 404, {"option": "Tea"}, answer={"error": "Poll not found."})
+
+    def test_camel_case_names_stay_as_the_document_writes_them(self):
+        contract = self.contract(docs.CAMEL_CASE)
+        c = self.client(contract)
+        book = {"bookTitle": "Dune", "authorName": "Herbert", "publishYear": 1965, "ISBN": "978"}
+        self.say(c, "POST", "/api/books", 201, book, answer={"id": 1, **book, "isAvailable": True})
+        self.say(c, "POST", "/api/books", 400, dict(book, bookTitle=""), answer={"error": "bookTitle is required."})
+        found = self.say(c, "GET", "/api/books?authorName=Herbert", 200)
+        self.assertEqual((found["totalCount"], found["bookList"][0]["bookTitle"]), (1, "Dune"))
+        self.assertEqual(self.say(c, "GET", "/api/books?authorName=Nobody", 200), {"totalCount": 0, "bookList": []})
+        self.say(c, "POST", "/api/reviews", 404, {"bookId": 9, "reviewText": "x", "starCount": 5}, answer={"error": "Book not found."})
+        self.say(c, "POST", "/api/reviews", 400, {"bookId": 1, "reviewText": "x", "starCount": 6},
+                 answer={"error": "starCount must be between 1 and 5."})
+        # the agents that write the page and the tests get the document's spelling
+        told = strip_spec_details(contract)["endpoints"][0]["request"]
+        self.assertEqual(told, ["bookTitle", "authorName", "publishYear", "ISBN"])
+
 
 class SignInAsTheDocumentSays(SpecCase):
     def test_email_sign_in_and_private_totals(self):
@@ -217,6 +344,17 @@ class SignInAsTheDocumentSays(SpecCase):
         self.say(c, "POST", "/api/tasks", 201, {"title": "Milk"}, token,
                  answer={"id": 1, "title": "Milk", "done": False})
 
+    def test_camel_case_sign_in_and_toggle(self):
+        c = self.client(self.contract(docs.CAMEL_SIGN_IN))
+        person = {"fullName": "Ali", "emailAddress": "a@x.com", "password": "secret12"}
+        self.say(c, "POST", "/api/auth/register", 201, person, answer={"id": 1, "fullName": "Ali", "emailAddress": "a@x.com"})
+        self.say(c, "POST", "/api/auth/register", 409, person, answer={"message": "Email already in use."})
+        token = self.say(c, "POST", "/api/auth/login", 200, {"emailAddress": "a@x.com", "password": "secret12"})["accessToken"]
+        task = self.say(c, "POST", "/api/tasks", 201, {"taskName": "Milk", "dueDate": "2026-12-20"}, token,
+                        answer={"id": 1, "taskName": "Milk", "dueDate": "2026-12-20", "isDone": False})
+        self.say(c, "PATCH", "/api/tasks/1/toggle", 200, None, token, answer=dict(task, isDone=True))
+        self.say(c, "PATCH", "/api/tasks/1/toggle", 200, None, token, answer=task)
+
 
 class SmokeTestNoticesBrokenRules(SpecCase):
     def failures(self, text, change):
@@ -236,6 +374,25 @@ class SmokeTestNoticesBrokenRules(SpecCase):
     def test_a_list_everybody_should_read(self):
         said = self.failures(docs.PUBLIC_LIST, [("authorization or M_PUBLIC", "authorization")])
         self.assertIn("herkese açık", said)
+
+    def test_a_like_that_does_not_count(self):
+        self.assertTrue(self.failures(docs.QUOTES_IN_SENTENCES, [("COALESCE({field}, 0) + ?", "COALESCE({field}, 0) + 0 * ?")]))
+
+    def test_one_record_where_the_document_shows_a_list(self):
+        self.assertTrue(self.failures(docs.STUDENT_GRADES, [("return m_list('grades', authorization, where={'student_id': id}, all_users=True)",
+                                                             "return m_get('students', id, authorization)")]))
+
+
+    def test_answers_with_other_field_names(self):
+        said = self.failures(docs.CAMEL_CASE, [("app.router.default_response_class = OwnNamesResponse", "")])
+        self.assertIn("belge", said)
+
+    def test_votes_that_are_not_counted(self):
+        self.assertTrue(self.failures(docs.POLLS, [("counts[at] += 1", "counts[at] += 0")]))
+
+    def test_a_record_without_the_records_under_it(self):
+        said = self.failures(docs.BLOG_MARKDOWN, [("return dict(m_get('posts', post_id, authorization), **", "return (m_get('posts', post_id, authorization), ")])
+        self.assertTrue(said)
 
 
 class PlainRequirements(SpecCase):
@@ -284,6 +441,64 @@ class PagesAndAgentsUseTheDocumentsSignIn(SpecCase):
         said = FrontendAgent._page_fix_message(task, ["sayfa /api/auth/login çağırmıyor (kullanıcı giriş yapamaz)"])
         self.assertIn("fetch('/api/auth/register'", said)
         self.assertIn("{email, password}", said)
+
+
+# just enough DOM for the page script
+FAKE_DOM = r"""
+const ALL = [];
+function mk(tag) {
+  const n = { tag, children: [], attrs: {}, on: {}, className: "", textContent: "", value: "", dataset: {}, hidden: false,
+    setAttribute(k, v) { this.attrs[k] = v; if (["id", "name", "type", "value"].includes(k)) this[k] = v; },
+    appendChild(c) { this.children.push(c); c.parent = this; return c; }, remove() {}, focus() {}, reset() {},
+    addEventListener(k, f) { this.on[k] = f; }, querySelector() { return null; }, querySelectorAll() { return []; },
+    classList: { add() {}, remove() {}, toggle() {} }, insertBefore(c) { this.children.push(c); } };
+  ALL.push(n); return n;
+}
+const NODES = {};
+globalThis.document = { title: "t", createElement: mk, getElementById: id => NODES[id] || (NODES[id] = mk("div")),
+  querySelector: () => mk("div"), querySelectorAll: () => [], addEventListener() {} };
+globalThis.window = { addEventListener() {} }; globalThis.addEventListener = () => {};
+globalThis.location = { hash: "" };
+globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+const SENT = [];
+globalThis.fetch = async (path, o) => { SENT.push([o.method, path, o.body ? JSON.parse(o.body) : null]);
+  return { status: 200, ok: true, json: async () => [] }; };
+"""
+
+
+@unittest.skipUnless(shutil.which("node"), "node yok")
+class RowButtonsOfTheMastersPage(SpecCase):
+    def press(self, text, table, row, label):
+        page = page_scaffold.page_skeleton(self.contract(text), "App", text)
+        script = page.split("<script>", 1)[1].split("</script>", 1)[0]
+        probe = """
+(async () => {
+  await new Promise(r => setTimeout(r, 20)); SENT.length = 0; ALL.length = 0;
+  const list = mk("ul"); renderRows(list, %s, %s, () => {});
+  const btn = ALL.find(n => n.tag === "button" && n.textContent === %s);
+  await btn.on.click();
+  console.log(JSON.stringify({ sent: SENT, forms: ALL.filter(n => n.tag === "form").length,
+    options: ALL.filter(n => n.tag === "option").map(n => n.textContent) }));
+})();
+""" % (json.dumps(table), json.dumps([row]), json.dumps(label))
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        (folder / "page.js").write_text(FAKE_DOM + script + probe, encoding="utf-8")
+        proc = subprocess.run(["node", str(folder / "page.js")], capture_output=True, text=True, encoding="utf-8", timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr[-1500:])
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+
+    def test_complete_acts_at_once(self):
+        got = self.press(docs.TODO_WITH_RECENT, "tasks", {"id": 4, "title": "Milk", "done": False}, "Complete")
+        self.assertEqual((got["sent"], got["forms"]), ([["PATCH", "/api/tasks/4/complete", None]], 0))
+
+    def test_edit_opens_the_form(self):
+        got = self.press(docs.ONE_PARAGRAPH, "notes", {"id": 4, "title": "Milk", "body": "x"}, "Edit")
+        self.assertEqual((got["sent"], got["forms"]), ([], 1))
+
+    def test_a_vote_is_chosen_from_the_polls_options(self):
+        got = self.press(docs.POLLS, "polls", {"id": 2, "question": "Tea?", "options": ["Tea", "Coffee"], "votes": [0, 0]}, "Vote")
+        self.assertEqual(got["options"][1:], ["Tea", "Coffee"])
 
 
 class BrowserFallback(unittest.TestCase):

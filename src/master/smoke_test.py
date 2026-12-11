@@ -52,14 +52,56 @@ def _arg_text(value):
     return Path(value[1:]).read_text(encoding="utf-8") if value.startswith("@") else value
 
 
+class _Named:
+    """An answer whose keys are the contract's (due_date) when the backend used the document's ("dueDate")."""
+
+    def __init__(self, resp, names):
+        self.resp, self.status_code, self.text, self.headers = resp, resp.status_code, resp.text, resp.headers
+        self.back, self.snake = {v: k for k, v in names.items()}, names
+
+    def json(self):
+        def turn(value):
+            if isinstance(value, list):
+                return [turn(x) for x in value]
+            if not isinstance(value, dict):
+                return value
+            # the contract's own spelling in an answer is wrong: the document writes "dueDate"
+            return {self.back.get(k, k + " (belgede: " + self.snake[k] + ")" if k in self.snake else k): turn(v)
+                    for k, v in value.items()}
+        return turn(self.resp.json())
+
+
+class own_names_client:
+    """Sends and reads the document's field names; the rest of this script uses the contract's."""
+
+    def __init__(self, client, names):
+        self.client, self.names = client, names
+
+    def request(self, method, url, json=None, headers=None, **more):
+        if isinstance(json, dict):
+            json = {self.names.get(k, k): v for k, v in json.items()}
+        if "?" in url:
+            path, query = url.split("?", 1)
+            url = path + "?" + "&".join(self.names.get(p.split("=")[0], p.split("=")[0]) + p[len(p.split("=")[0]):]
+                                        for p in query.split("&"))
+        return _Named(self.client.request(method, url, json=json, headers=headers, **more), self.names)
+
+    def get(self, url, **more):
+        return self.request("GET", url, **more)
+
+    def post(self, url, **more):
+        return self.request("POST", url, **more)
+
+
 result = {"checks": [], "error": None, "schema_applied": None, "schema_tables_missing": []}
 try:
     from fastapi.testclient import TestClient
     spec = importlib.util.spec_from_file_location("generated_backend", sys.argv[1])
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    client = TestClient(module.app)
     contract = json.loads(_arg_text(sys.argv[2]))
+    OWN = (contract.get("names") if isinstance(contract, dict) else None) or {}  # {"due_date": "dueDate"}
+    client = TestClient(module.app) if not OWN else own_names_client(TestClient(module.app), OWN)
     if isinstance(contract, list):  # older callers passed only the endpoint list
         contract = {"endpoints": contract}
     endpoints = [ep for ep in contract.get("endpoints") or [] if isinstance(ep, dict)]
@@ -243,7 +285,7 @@ try:
             link_side = is_link_table(table)
             return {"create": 4 if link_side else 2, "list": 6 if link_side else 3, "search": 3, "get": 4,
                     "update": 4, "link": 5, "mine": 6, "nested": 6, "by_user": 6, "me": 3, "summary": 3,
-                    "state": 7, "close": 7, "close_via": 7, "delete": 9, "unlink": 8}.get(kind, 7)
+                    "state": 7, "bump": 5, "toggle": 5, "tally": 5, "random": 4, "close": 7, "close_via": 7, "delete": 9, "unlink": 8}.get(kind, 7)
         if method == "DELETE":
             return 9
         if has_param(path):
@@ -352,7 +394,7 @@ try:
         actor, row_id, link_table = "A", None, i.get("link")
         target_rec = created.get(table) if table else None
         # which record the call is about and who does it
-        if kind in ("get", "update", "delete", "state", "nested") and target_rec:
+        if kind in ("get", "update", "delete", "state", "nested", "bump", "toggle", "tally") and target_rec:
             row_id, actor = target_rec["id"], target_rec["actor"]
         elif kind == "link" and target_rec:
             row_id = target_rec["id"]
@@ -370,6 +412,10 @@ try:
         target_table = link_table if kind == "link" else table
         if kind in ("create", "link", "update") and RULES.get(target_table):
             body = fit(target_table, body)
+        if kind == "tally" and target_rec:  # a vote needs one of the record's own options
+            own = (target_rec.get("row") or {}).get(i.get("choices"))
+            if isinstance(own, list) and own:
+                body[i.get("by")] = own[0]
         if r in ("register", "login"):
             if SPEC:
                 body = dict(fit("users", body), **secrets_of(ep.get("request"), USER["password"]))
@@ -467,7 +513,7 @@ try:
                 ok, error = False, "sözleşmedeki alanlarla gönderilen istek reddedildi (422): " + detail
             else:
                 note = "422 (zorunlu sorgu parametresi bekliyor olabilir)"
-        elif real_id and code in (404, 409) and kind in ("link", "get", "update", "state", "close", "close_via",
+        elif real_id and code in (404, 409) and kind in ("link", "get", "update", "state", "bump", "toggle", "tally", "close", "close_via",
                                                           "nested", "delete", "unlink"):
             ok = False
             if kind == "link" and actor == "B":
@@ -479,6 +525,19 @@ try:
             env = ep.get("envelope")
             if isinstance(want, int) and method != "GET" and code != want:
                 ok, error = False, "belge " + str(want) + " durum kodu istiyor, " + str(code) + " döndü"
+            elif ep.get("shape") == "list" and method == "GET" and not isinstance(data, list):
+                ok, error = False, "yanıt belgedeki gibi bir liste değil: " + detail[:80]
+            elif kind == "random" and not (isinstance(data, dict) and "id" in data):
+                ok, error = False, "tek bir rastgele kayıt bekleniyordu, gelen: " + detail[:80]
+            elif kind == "create" and isinstance(data, dict) and any(
+                    f in data and data[f] is None and re.search("total|toplam|tutar", f) for f in ep.get("example") or {}):
+                ok, error = False, "hesaplanan toplam boş: " + detail[:80]
+            elif ep.get("children") and (not isinstance(data, dict) or any(not isinstance(data.get(k), list) for k in ep["children"])):
+                ok, error = False, "yanıtta alt kayıtlar yok (" + ", ".join(ep["children"]) + "): " + detail[:80]
+            elif (isinstance(data, dict) and isinstance(ep.get("example"), dict) and "id" in ep["example"] and "id" in data
+                    and any(k not in data for k in ep["example"])):
+                ok, error = False, ("yanıtta belgedeki alan yok: " + ", ".join(k for k in ep["example"] if k not in data)
+                                    + " (gelen: " + detail[:80] + ")")
             elif ep.get("stats") and not (isinstance(data, dict) and all(
                     isinstance(data.get(k), (int, float)) for k in ep["stats"])):
                 ok, error = False, "özet sayıları eksik (" + ", ".join(ep["stats"]) + " bekleniyordu): " + detail[:80]
@@ -575,9 +634,31 @@ try:
             except Exception:
                 pass
         # 12 Dec: every value rule is tried once: the broken value must be refused, with the document's message
-        if ok and code < 300 and kind in ("create", "link") and method == "POST":
+        if SPEC and ok and code < 300 and kind == "link" and method == "POST":
+            flow.setdefault("under", []).append([link_table, str(row_id)])
+        if SPEC and ok and code < 300 and kind == "nested" and [link_table, str(row_id)] in flow.get("under", []) and (
+                data == [] or (isinstance(data, dict) and data.get((ep.get("envelope") or {}).get("list")) == [])):
+            record(ep, code, False, "az önce eklenen kayıt bu listede yok", kind="behavior", routes=[[method, path]])
+        if SPEC and ok and code < 300 and kind == "tally" and real_id:
+            counts = (data or {}).get(i.get("field")) if isinstance(data, dict) else None
+            if not (isinstance(counts, list) and sum(x for x in counts if isinstance(x, int)) >= 1):
+                record(ep, code, False, "seçim sayılmıyor: " + str(i.get("field")), kind="behavior", routes=[[method, path]])
+            try:
+                bad = client.request(method, url, json={i.get("by"): "__none__"}, headers=headers)
+                if bad.status_code < 300:
+                    record(ep, bad.status_code, False, "listede olmayan seçim kabul edildi", kind="behavior", routes=[[method, path]])
+            except Exception:
+                pass
+        if SPEC and ok and code < 300 and kind == "bump" and isinstance(data, dict) and real_id:
+            try:  # "adds one like": the number of the record really changes
+                field, again = info(ep).get("field"), body_json(client.request(method, url, headers=headers))
+                if not (isinstance(again, dict) and again.get(field) == (data.get(field) or 0) + info(ep).get("step", 1)):
+                    record(ep, code, False, "sayaç artmıyor: " + str(field), kind="behavior", routes=[[method, path]])
+            except Exception:
+                pass
+        if ok and code < 300 and ((kind in ("create", "link") and method == "POST") or (SPEC and kind == "update" and real_id)):
             for rule in RULES.get(target_table) or []:
-                if rule["field"] not in body:
+                if rule["field"] not in body or (kind == "update" and rule["kind"] == "unique"):
                     continue
                 wrong = broken(rule, body)
                 if wrong is None:
@@ -613,7 +694,7 @@ try:
             target = link_table if kind == "link" else table
             if isinstance(data, dict) and data.get("id") is not None and target:
                 main_field = (tables.get(target) or {}).get("main")
-                created[target] = {"id": data["id"], "actor": actor,
+                created[target] = {"id": data["id"], "actor": actor, "row": data,
                                    "main": (main_field, body.get(main_field)) if main_field in body else None}
             elif target and kind == "create":
                 main_field = (tables.get(target) or {}).get("main")

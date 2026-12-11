@@ -105,10 +105,15 @@ def _field_types(contract: Dict[str, Any]) -> Dict[str, str]:
     return types
 
 
-def _model(name: str, fields: List[str], types: Dict[str, str]) -> str:
+def _model(name: str, fields: List[str], types: Dict[str, str], names: Optional[Dict[str, str]] = None) -> str:
+    """`names`: the document's own spelling ({"due_date": "dueDate"}); the client may send either."""
     lines = [f"class {name}(BaseModel):"]
+    own = {_ident(f): names[_ident(f)] for f in fields if _ident(f) in (names or {})}
+    if own:
+        lines.append('    model_config = {"populate_by_name": True}')
     for f in fields:
-        lines.append(f"    {_ident(f)}: Optional[{types.get(_ident(f), 'str')}] = None")
+        default = f'Field(None, alias={own[_ident(f)]!r})' if _ident(f) in own else "None"
+        lines.append(f"    {_ident(f)}: Optional[{types.get(_ident(f), 'str')}] = {default}")
     return "\n".join(lines if len(lines) > 1 else lines + ["    pass"])
 
 
@@ -126,16 +131,19 @@ def _endpoint_parts(contract: Dict[str, Any]) -> List[Dict[str, Any]]:
         func = _func_name(method, path)
         params = [p.strip("{}:") for p in path.split("/") if p.startswith(("{", ":"))]
         args = [f"{_ident(p)}: int" for p in params]
-        fastapi_path = "/".join("{" + p[1:] + "}" if p.startswith(":") else p for p in path.split("/"))
+        # {bookId} gets the name of its argument, else FastAPI looks for it in the query (422)
+        fastapi_path = "/".join("{" + _ident(p.strip("{}:")) + "}" if p.startswith((":", "{")) else p for p in path.split("/"))
         request = [f for f in ep.get("request") or [] if _ident(f) not in [_ident(p) for p in params]]
         model_name, model_src, query_args = None, None, []
         if method in ("POST", "PUT", "PATCH") and request:
             model_name = "Body_" + func
-            model_src = _model(model_name, request, types)
+            model_src = _model(model_name, request, types, contract.get("names"))
             args.append(f"body: {model_name}")
         elif method == "GET" and request:
             query_args = [_ident(f) for f in request]
-            args += [f"{_ident(f)}: Optional[{types.get(_ident(f), 'str')}] = None" for f in request]
+            own = contract.get("names") or {}
+            args += [f"{_ident(f)}: Optional[{types.get(_ident(f), 'str')}] = "
+                     + (f"Query(None, alias={own[_ident(f)]!r})" if _ident(f) in own else "None") for f in request]
         args.append("authorization: Optional[str] = Header(None)")
         parts.append({"ep": ep, "method": method, "path": path, "fastapi_path": fastapi_path, "func": func,
                       "params": [_ident(p) for p in params], "args": args, "model_name": model_name,
@@ -185,6 +193,7 @@ def backend_skeleton(contract: Optional[Dict[str, Any]]) -> str:
     # 11 Dec: an app without sign-in gets no users table, /register, /login or current_user either
     if contract.get("spec"):
         code = _with_list_fields(code, contract)
+        code = _with_own_names(code, contract.get("names") or {})
     return _for_spec(code, contract, model) if contract.get("spec") or not model.auth else code
 
 
@@ -284,12 +293,42 @@ def _with_list_fields(code: str, contract: Dict[str, Any]) -> str:
                         "return [_from_db(dict(r)) for r in db.execute(sql, params).fetchall()]", 1)
 
 
+_NAMES_BLOCK = '''OWN_NAMES = <names>  # this file uses due_date, the document (and so the client) "dueDate"
+
+
+def _own_names(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {OWN_NAMES.get(k, k): _own_names(v) for k, v in value.items()}
+    return [_own_names(v) for v in value] if isinstance(value, list) else value
+
+
+class OwnNamesResponse(JSONResponse):
+    def render(self, content: Any) -> bytes:
+        return super().render(_own_names(content))
+
+
+app.router.default_response_class = OwnNamesResponse
+'''
+
+
+def _with_own_names(code: str, names: Dict[str, str]) -> str:
+    """12 Dec: every answer carries the document's spelling of its fields, whoever wrote the endpoint."""
+    if not names:
+        return code
+    line = "from fastapi.responses import FileResponse, HTMLResponse\n"
+    code = code.replace(line, "from fastapi.responses import FileResponse, HTMLResponse, JSONResponse\n", 1)
+    code = code.replace("from fastapi import FastAPI, Header, HTTPException\n", "from fastapi import FastAPI, Header, HTTPException, Query\n", 1)
+    code = code.replace("from pydantic import BaseModel\n", "from pydantic import BaseModel, Field\n", 1)
+    cors = 'app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])\n'
+    return code.replace(cors, cors + _NAMES_BLOCK.replace("<names>", repr(names)) + "\n\n", 1)
+
+
 def _for_spec(code: str, contract: Dict[str, Any], model: AppModel) -> str:
     """The skeleton for a written specification: its error body format ({"error": "..."}) for every error, and
     no sign-up / log-in / users table when the document has no login."""
     key = contract.get("error_key")
     if key:
-        code = code.replace("from pydantic import BaseModel\n", "from pydantic import BaseModel\n" + SPEC_IMPORTS, 1)
+        code = re.sub(r"(from pydantic import BaseModel(?:, Field)?\n)", lambda m: m.group(1) + SPEC_IMPORTS, code, count=1)
         cors = 'app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])\n'
         english = contract.get("lang") == "en"
         flags = "".join(f"{k!r}: {'exc.status_code' if v == '$status' else repr(v)}, "
@@ -354,7 +393,7 @@ def _with_spec_auth(code: str, contract: Dict[str, Any], model: AppModel) -> str
     }
     for name in ("Credentials", "register", "login"):
         code = _drop_def(code, name)
-    body = "\n".join(f"    {f}: Optional[str] = None" for f in dict.fromkeys(fields + [secret] + repeats))
+    body = "\n".join(_model("_", list(dict.fromkeys(fields + [secret] + repeats)), {}, contract.get("names")).split("\n")[1:])
     source = (_SPEC_AUTH.replace("<check>", check_source("_breaks")).replace("<settings>", repr(settings))
               .replace("<body>", body).replace("<secret>", secret).replace("<register>", register).replace("<login>", login)
               .replace("<created>", str(sign_up.get("status") or 201))
@@ -526,6 +565,8 @@ def insert(table: str, data: Dict[str, Any]) -> Dict[str, Any]:
             if notnull and not pk and default is None and data.get(name) is None:
                 data[name] = _filler(name, kind, data)
         cols = [k for k in data if k in _columns(table) and k != "id"]
+        if not cols:
+            cols, data = ["id"], {{"id": None}}  # a record without any value yet
         cur = db.execute(f"INSERT INTO {{table}} ({{', '.join(cols)}}) VALUES ({{', '.join('?' for _ in cols)}})",
                          [data[c] for c in cols])
         db.commit()
@@ -788,6 +829,7 @@ _HELPERS = r'''
 # borrow / return, join / cancel...). The endpoints below that call m_* functions were written by the Master.
 import sqlite3
 import json as _m_json
+import time
 import threading as _m_threading
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional
@@ -861,7 +903,10 @@ def _m_get(table: str, row_id: Any, user: Optional[Dict[str, Any]]) -> Dict[str,
     row = _m_row(table, row_id)
     if row is None or not _m_visible(table, row, user):
         said = ((MASTER_APP.get("spec") or {}).get("messages") or {}).get(table) or {}
-        raise HTTPException(404, said.get("not_found") or _m_t(f"{_m_name(table)} bulunamadı", f"{_m_singular(_m_name(table))} not found"))
+        name = _m_name(table)
+        if MASTER_APP.get("spec") is not None and name.endswith(("lar", "ler")):  # "Araç bulunamadı", not "Araçlar"
+            name = name[:-3]
+        raise HTTPException(404, said.get("not_found") or _m_t(f"{name} bulunamadı", f"{_m_singular(_m_name(table))} not found"))
     return row
 
 
@@ -1016,11 +1061,19 @@ def m_sum(rows: List[Dict[str, Any]], field: str) -> Any:
     return int(total) if total == int(total) else total
 
 
-def m_stats(table: Optional[str], keys: List[str], authorization: Optional[str]) -> Dict[str, Any]:
-    """The document's summary numbers ({"total": 3, "done": 1, "average_rating": 4.5}) from the records."""
+def m_stats(table: Optional[str], keys: List[str], authorization: Optional[str], parent: Any = None) -> Dict[str, Any]:
+    """The document's summary numbers ({"total": 3, "done": 1, "average_rating": 4.5}) from the records; with
+    a parent id (GET /students/{id}/average) from the records that belong to it."""
     user = m_viewer(authorization)
+    child, fk = None, None
+    if parent is not None:
+        _m_get(table, parent, user)
+        child, fk = next(((t, k) for t, i in MASTER_APP["tables"].items() for k, v in i["links"].items() if v == table),
+                         (None, None))
 
     def rows_of(name):
+        if parent is not None:
+            return query(f"SELECT * FROM {name} WHERE {fk if name == child else 'id'} = ?", (parent,))
         mine = user is not None and _m_info(name)["visibility"] == "private"
         return query(f"SELECT * FROM {name}" + (" WHERE user_id = ?" if mine else ""), (user["id"],) if mine else ())
 
@@ -1030,7 +1083,7 @@ def m_stats(table: Optional[str], keys: List[str], authorization: Optional[str])
         word = "".join("_" + c.lower() if c.isupper() else c for c in key).strip("_").lower()
         named = next((t for t in sorted(MASTER_APP["tables"], key=len, reverse=True)
                       if t in word or _m_singular(t) in word.split("_")), None)
-        base = named or table or next(iter(MASTER_APP["tables"]), None)
+        base = (child or table) if parent is not None else named or table or next(iter(MASTER_APP["tables"]), None)
         if base is None:
             out[key] = 0
             continue
@@ -1039,6 +1092,9 @@ def m_stats(table: Optional[str], keys: List[str], authorization: Optional[str])
         average = any(p in ("average", "avg", "mean", "ortalama") for p in parts)
         rest = "_".join(p for p in parts if p not in fill_words)
         flags = list(info.get("bools") or ())
+        if not rest and (average or (parent is not None and any(p in ("total", "sum", "toplam") for p in parts))):
+            rest = next((f for f, kind in info["fields"].items() if kind in ("INTEGER", "REAL") and f not in flags
+                         and f not in info["links"] and f not in ("id", "user_id")), "")
         if rest in info["fields"] and info["fields"][rest] in ("INTEGER", "REAL") and rest not in flags:
             numbers = [_m_number(r.get(rest)) for r in rows if _m_number(r.get(rest)) is not None]
             value = round(sum(numbers) / len(numbers) if average and numbers else sum(numbers), 2)
@@ -1096,6 +1152,42 @@ def _m_check_link(table: str, data: Dict[str, Any], user: Optional[Dict[str, Any
             raise HTTPException(409, _m_t("Bu işlemi bu kayıt için zaten yaptınız", "You already did this for this record"))
 
 
+def _m_totals(table: str, data: Dict[str, Any], old: Optional[Dict[str, Any]] = None):
+    """total_price = price x quantity when the document shows it but nobody sends it (an order of a menu item)."""
+    info, whole = _m_info(table), dict(old or {}, **data)
+    if old is not None and not any(k in data for k in list(info["links"]) + ["quantity", "adet", "count", "price", "fiyat"]):
+        return
+    field = next((f for f, kind in info["fields"].items() if kind in ("INTEGER", "REAL") and f not in data
+                  and any(w in f for w in ("total", "toplam", "tutar", "subtotal"))), None)
+    amount = next((_m_number(whole.get(f)) for f in ("quantity", "qty", "adet", "miktar", "count", "seats", "nights")
+                   if _m_number(whole.get(f)) is not None), None)
+    if field is None or amount is None or field not in _columns(table):
+        return
+    sources = [whole] + [_m_row(target, whole[fk]) or {} for fk, target in info["links"].items() if whole.get(fk)]
+    price = next((_m_number(s[f]) for s in sources for f in s if f != field and _m_number(s.get(f)) is not None
+                  and any(w in f for w in ("price", "fiyat", "ucret", "cost", "fee"))), None)
+    if price is not None:
+        total = round(price * amount, 2)
+        data[field] = int(total) if info["fields"][field] == "INTEGER" else total
+
+
+def m_bump(table: str, row_id: Any, field: str, step: int, authorization: Optional[str]) -> Dict[str, Any]:
+    """POST /quotes/{id}/like: the counter of the record goes up (or down) by one."""
+    _m_get(table, row_id, m_viewer(authorization))
+    with DB_LOCK:
+        db.execute(f"UPDATE {table} SET {field} = MAX(COALESCE({field}, 0) + ?, 0) WHERE id = ?", (step, row_id))
+        db.commit()
+    return m_get(table, row_id, authorization)
+
+
+def m_random(table: str, authorization: Optional[str]) -> Dict[str, Any]:
+    rows = m_list(table, authorization)
+    if not rows:
+        said = ((MASTER_APP.get("spec") or {}).get("messages") or {}).get(table) or {}
+        raise HTTPException(404, said.get("not_found") or _m_t("Henüz kayıt yok", "Nothing here yet"))
+    return rows[int(time.time() * 1000) % len(rows)]
+
+
 def _m_check_unique(table: str, data: Dict[str, Any], own_id: Any = None):
     """ "isbn: unique" in the document: no second record with the same value."""
     for rule in (MASTER_APP.get("checks") or {}).get(table) or []:
@@ -1115,17 +1207,20 @@ def m_create(table: str, data: Dict[str, Any], authorization: Optional[str]) -> 
     spec = MASTER_APP.get("spec") or {}
     said = (spec.get("messages") or {}).get(table) or {}  # 11 Dec: the document's own error messages
     if (not info["links"] or said.get("empty")) and main and main in info["fields"]             and str(data.get(main) or "").strip() == "":
-        raise HTTPException(spec.get("invalid", 422), said.get("empty") or _m_t(f"{main} boş olamaz", f"{main} cannot be empty"))
+        raise HTTPException(spec.get("invalid", 422), said.get("empty") or next((
+            r["message"] for r in (MASTER_APP.get("checks") or {}).get(table) or [] if r["field"] == main and r["kind"] == "required"),
+            _m_t(f"{main} boş olamaz", f"{main} cannot be empty")))
     if main and isinstance(data.get(main), str) and spec:
         data[main] = data[main].strip()
     _m_check(table, data)
     limit = said.get("too_long")
     if limit and main and len(str(data.get(main) or "")) > limit[0]:
-        raise HTTPException(400, limit[1])
+        raise HTTPException(spec.get("invalid", 400), limit[1])
     with _M_LOCK:
         if info["links"]:
             _m_check_link(table, data, user)
         _m_check_unique(table, data)
+        _m_totals(table, data)
         same = [f for f in (spec.get("unique") or {}).get(table) or [] if f in _columns(table)]
         if same and any(_m_active(table, r) for r in query(
                 f"SELECT * FROM {table} WHERE " + " AND ".join(f"lower({f}) = lower(?)" for f in same),
@@ -1140,6 +1235,9 @@ def m_create(table: str, data: Dict[str, Any], authorization: Optional[str]) -> 
             data["user_id"] = user["id"]
         if info.get("state") and not data.get(info["state"]):
             data[info["state"]] = said.get("active") or MASTER_ACTIVE
+        for field, choices in (said.get("tally") or {}).items():  # a new poll starts with no votes
+            if isinstance(data.get(choices), list) and data.get(field) is None:
+                data[field] = [0] * len(data[choices])
         for field, value in (said.get("defaults") or {}).items():
             data.setdefault(field, value)
         for field, kind in info["fields"].items():
@@ -1187,9 +1285,12 @@ def m_update(table: str, row_id: Any, data: Dict[str, Any], authorization: Optio
     if spec and main in data and str(data[main]).strip() == "":
         said = (spec.get("messages") or {}).get(table) or {}
         raise HTTPException(spec.get("invalid", 422),
-                            said.get("empty") or _m_t(f"{main} boş olamaz", f"{main} cannot be empty"))
+                            said.get("empty") or next((
+            r["message"] for r in (MASTER_APP.get("checks") or {}).get(table) or [] if r["field"] == main and r["kind"] == "required"),
+            _m_t(f"{main} boş olamaz", f"{main} cannot be empty")))
     _m_check(table, dict(row, **data), data)
     _m_check_unique(table, data, row_id)
+    _m_totals(table, data, row)
     if data:
         with DB_LOCK:
             db.execute(f"UPDATE {table} SET {', '.join(k + ' = ?' for k in data)} WHERE id = ?",
@@ -1204,6 +1305,10 @@ def m_delete(table: str, row_id: Any, authorization: Optional[str]) -> Dict[str,
     row = _m_get(table, row_id, user)
     _m_own(row, user)
     with DB_LOCK:
+        if MASTER_APP.get("spec") is not None:  # a post's comments go with the post
+            for child, info in MASTER_APP["tables"].items():
+                for fk in [k for k, target in info["links"].items() if target == table and child != table]:
+                    db.execute(f"DELETE FROM {child} WHERE {fk} = ?", (row_id,))
         db.execute(f"DELETE FROM {table} WHERE id = ?", (row_id,))
         db.commit()
     said = ((MASTER_APP.get("spec") or {}).get("messages") or {}).get(table) or {}
@@ -1215,9 +1320,9 @@ def m_link(table: str, fk: str, target_id: Any, data: Dict[str, Any], authorizat
     return m_create(table, dict(data or {}, **{fk: target_id}), authorization)
 
 
-def _m_set_state(table: str, row: Dict[str, Any], verb: str, label: str) -> Dict[str, Any]:
+def _m_set_state(table: str, row: Dict[str, Any], verb: str, label: str, sets: Optional[List[str]] = None) -> Dict[str, Any]:
     info = _m_info(table)
-    changes: Dict[str, Any] = {}
+    changes: Dict[str, Any] = {f: 1 for f in sets or ()}  # the document's answer shows them as true
     if info.get("state"):
         changes[info["state"]] = label
     stems = MASTER_STEMS.get(verb) or (verb[:5],)
@@ -1265,7 +1370,8 @@ def m_close_via(table: str, fk: str, target_id: Any, verb: str, label: str,
         return _m_set_state(table, rows[0], verb, label)
 
 
-def m_state(table: str, row_id: Any, verb: str, label: str, authorization: Optional[str]) -> Dict[str, Any]:
+def m_state(table: str, row_id: Any, verb: str, label: str, authorization: Optional[str],
+            sets: Optional[List[str]] = None) -> Dict[str, Any]:
     """Complete a task / approve an order: the row's state (and its done / date field) changes."""
     user = m_viewer(authorization)
     row = _m_get(table, row_id, user)
@@ -1273,7 +1379,40 @@ def m_state(table: str, row_id: Any, verb: str, label: str, authorization: Optio
     said = ((MASTER_APP.get("spec") or {}).get("messages") or {}).get(table) or {}
     if said.get("closed") and row.get(_m_info(table).get("state")) == label:  # "Ticket is already closed."
         raise HTTPException(*said["closed"])
-    return _m_set_state(table, row, verb, label)
+    if said.get("closed") and sets and all(row.get(f) for f in sets):  # "Task is already completed."
+        raise HTTPException(*said["closed"])
+    return _m_set_state(table, row, verb, label, sets)
+
+
+def m_toggle(table: str, row_id: Any, authorization: Optional[str]) -> Dict[str, Any]:
+    """PATCH /tasks/{id}/toggle: done becomes not done and the other way round."""
+    user = m_viewer(authorization)
+    row = _m_get(table, row_id, user)
+    _m_own(row, user)
+    flags = [f for f in _m_info(table).get("bools") or () if f in _columns(table)]
+    if flags:
+        with DB_LOCK:
+            db.execute(f"UPDATE {table} SET {flags[0]} = ? WHERE id = ?", (0 if row.get(flags[0]) else 1, row_id))
+            db.commit()
+    return m_get(table, row_id, authorization)
+
+
+def m_tally(table: str, row_id: Any, field: str, choices: str, value: Any, wrong: Optional[str],
+            authorization: Optional[str]) -> Dict[str, Any]:
+    """POST /polls/{id}/vote {"option": "Tea"}: one more vote at the option's place."""
+    row = _m_get(table, row_id, m_viewer(authorization))
+    options = row.get(choices) if isinstance(row.get(choices), list) else []
+    at = options.index(value) if value in options else value if type(value) is int and 0 <= value < len(options) else None
+    if at is None:
+        raise HTTPException((MASTER_APP.get("spec") or {}).get("invalid", 400),
+                            wrong or _m_t("Geçersiz seçim.", "Unknown choice."))
+    counts = row.get(field) if isinstance(row.get(field), list) else []
+    counts = (counts + [0] * len(options))[:len(options)]
+    counts[at] += 1
+    with DB_LOCK:
+        db.execute(f"UPDATE {table} SET {field} = ? WHERE id = ?", (_m_json.dumps(counts), row_id))
+        db.commit()
+    return m_get(table, row_id, authorization)
 
 
 def m_unlink(table: str, fk: str, target_id: Any, authorization: Optional[str]) -> Dict[str, Any]:
@@ -1387,6 +1526,12 @@ def _spec_messages(model: AppModel) -> Dict[str, Dict[str, Any]]:
         if str(raw.get("method") or "").upper() == "DELETE" and isinstance(raw.get("done_body"), dict):
             said["deleted"] = raw["done_body"]
         info = model.tables[ep["table"]]
+        if ep.get("role") == "tally":
+            out.setdefault(ep["table"], {}).setdefault("tally", {})[ep["field"]] = ep["choices"]
+            for item in raw.get("messages") or []:
+                if item.get("kind") == "not_found":
+                    out[ep["table"]].setdefault("not_found", str(item.get("message") or ""))
+            continue
         if ep.get("role") == "create":  # {"done": false, "votes": 0} in the answer but not in the request
             sent = {_ident(x) for x in raw.get("request") or []}
             defaults = {_ident(k): int(v) for k, v in (raw.get("example") or {}).items()
@@ -1398,6 +1543,8 @@ def _spec_messages(model: AppModel) -> Dict[str, Dict[str, Any]]:
             if not isinstance(item, dict):
                 continue
             kind, text = item.get("kind"), str(item.get("message") or "")
+            if kind == "too_long" and _about_other_field(info, text):
+                continue  # "Comment must be at most 500 characters.": contract["checks"] has it
             if ep.get("role") == "link" and ep.get("link"):  # "This book is already borrowed."
                 if kind == "duplicate" and not re.search(r"(?i)more than|at most|maximum|limit|en fazla|en çok", text):
                     out.setdefault(ep["link"], {}).setdefault("taken", [int(item["status"]), text])
@@ -1477,7 +1624,17 @@ def _call(part: Dict[str, Any], info: Dict[str, Any]) -> str:
     search_arg = next((a for a in qargs if a in ("q", "query", "search", "keyword", "keywords", "term", "text")), None)
     filters = "{" + ", ".join(f"{a!r}: {a}" for a in qargs if a != search_arg) + "}"
     if part["ep"].get("stats"):
-        return f"return m_stats({table!r}, {list(part['ep']['stats'])!r}, authorization)"
+        return f"return m_stats({table!r}, {list(part['ep']['stats'])!r}, authorization" + (f", {pid})" if pid and table else ")")
+    if role == "toggle" and table and pid:
+        return f"return m_toggle({table!r}, {pid}, authorization)"
+    if role == "tally" and table and pid:
+        wrong = next((m["message"] for m in part["ep"].get("messages") or [] if m.get("status") in (400, 422)), None)
+        return (f"return m_tally({table!r}, {pid}, {info['field']!r}, {info['choices']!r}, {body}.get({info['by']!r}), "
+                f"{wrong!r}, authorization)")
+    if role == "bump" and table and pid:
+        return f"return m_bump({table!r}, {pid}, {info['field']!r}, {info.get('step', 1)}, authorization)"
+    if role == "random" and table:
+        return f"return m_random({table!r}, authorization)"
     if role == "logout":
         return f"return m_logout(authorization, {part['ep'].get('done_body') or {'message': 'Logged out.'}!r})"
     if role == "list" and table:
@@ -1492,6 +1649,10 @@ def _call(part: Dict[str, Any], info: Dict[str, Any]) -> str:
         return f"return m_list({table!r}, authorization, where={{'user_id': {pid}}}, all_users=True)"
     if role == "create" and table:
         return f"return m_create({table!r}, {body}, authorization)"
+    if role == "get" and table and pid and info.get("children"):
+        inside = ", ".join(f"{key!r}: m_list({t!r}, authorization, where={{{fk!r}: {pid}}}, all_users=True)"
+                           for key, t, fk in info["children"])
+        return f"return dict(m_get({table!r}, {pid}, authorization), **{{{inside}}})"
     if role == "get" and table and pid:
         return f"return m_get({table!r}, {pid}, authorization)"
     if role == "update" and table and pid:
@@ -1506,7 +1667,8 @@ def _call(part: Dict[str, Any], info: Dict[str, Any]) -> str:
         return (f"return m_close_via({info['link']!r}, {info['fk']!r}, {pid}, {verb!r}, "
                 f"{info.get('state_value') or close_label(verb)!r}, authorization)")
     if role == "state" and table and pid:
-        return f"return m_state({table!r}, {pid}, {verb!r}, {info.get('state_value') or state_label(verb)!r}, authorization)"
+        return f"return m_state({table!r}, {pid}, {verb!r}, {info.get('state_value') or state_label(verb)!r}, authorization" + (
+            f", sets={info['sets']!r})" if info.get("sets") else ")")
     if role == "nested" and info.get("link") and pid:
         return f"return m_list({info['link']!r}, authorization, where={{{info['fk']!r}: {pid}}}, all_users=True)"
     if role == "unlink" and info.get("link") and pid:

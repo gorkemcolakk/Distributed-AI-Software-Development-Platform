@@ -189,6 +189,28 @@ _UNDER_PATH = re.compile(r"(?i)\b(?:endpoints?|routes?|paths?|urls?|apis?|u\u00e
                          r"|\b(?:u\u00e7lar\w*|adresler\w*)\s+`?(/[A-Za-z][\w/\-]*)`?['\u2019]?\s*(?:ile|alt\u0131nda|\w{0,3} alt\u0131nda)")
 
 
+_YAML_PATH = re.compile(r"^(\s*)[\"']?(/[^\s:\"']*(?:\{[^}]*\}[^\s:\"']*)*)[\"']?\s*:\s*$")
+_YAML_METHOD = re.compile(r"^(\s*)(get|post|put|patch|delete)\s*:\s*$")
+
+
+def from_openapi(text: str) -> str:
+    """12 Dec: an OpenAPI / Swagger file ("/api/contacts:" with "get:" and "post:" under it) as "GET /api/contacts"."""
+    if not re.search(r"(?m)^\s*[\"']?/[^\s]*[\"']?\s*:\s*$", str(text or "")):
+        return str(text or "")
+    out, path = [], None
+    for line in str(text).split("\n"):
+        at = _YAML_PATH.match(line)
+        if at:
+            path = (len(at.group(1)), at.group(2))
+            continue
+        verb = _YAML_METHOD.match(line)
+        if verb and path and len(verb.group(1)) > path[0]:
+            out.append(f"{verb.group(1)}{verb.group(2).upper()} {path[1]}")
+            continue
+        out.append(re.sub(r"\b(example|value)\s*:\s*(?=\{)", "Request body: ", line) if path else line)
+    return "\n".join(out)
+
+
 def same_writing(flat: str) -> str:
     """Endpoints in tables, code marks, "Method: / Path:" lines or full URLs as plain "POST /api/books"."""
     for pattern, new in _WRITINGS:
@@ -416,6 +438,33 @@ def _request_block(snippet: str) -> Optional[str]:
     return None
 
 
+_BODY_WORDS = r"(?:with|takes?|accepts?|expects?|receives?|sends?|containing|request|body|json|payload|fields?|parameters?|alanlar\w*|g[\u00f6o]vde\w*|istek)"
+_NOT_FIELDS = {"required", "optional", "json", "none", "public", "protected", "admin", "create", "creates", "list", "lists", "add",
+               "adds", "update", "updates", "delete", "deletes", "auth", "new", "single", "id", "zorunlu", "opsiyonel", "ekle", "ekler",
+               "guncelle", "guncelleme", "ekleme", "silme", "sil", "yeni", "a", "an", "the", "and", "or", "ve", "optionally", "success", "error", "errors", "response", "returns"}
+
+
+def _named_body(text: str) -> List[str]:
+    """12 Dec: "POST /notes (title, body) creates a note" / "POST /notes with title and body": the body in words."""
+    head = re.split(r"(?<=[a-z)])\.(?:\s|$)", text, maxsplit=1)[0]
+    m = (re.match(rf"^[\s`*:,\-\u2013\u2014]*(?:{_BODY_WORDS}\s*:?\s*){{0,3}}[(\[]([^()\[\]{{}}]{{3,160}}(?:\([^()]*\)[^()\[\]{{}}]*)*)[)\]]", head, re.IGNORECASE)
+         or re.search(rf"(?i)\b{_BODY_WORDS}\s*:?\s*\(([^(){{}}]{{3,160}})\)", head)
+         or re.search(rf"(?i)\b{_BODY_WORDS}\s*:?\s+(?:an? |the )?((?:`?\w+`?(?:\s*\([^()]*\))?\s*,\s*)*`?\w+`?(?:\s*\([^()]*\))?\s*,?\s+(?:and|ve)\s+(?:an? |the )?`?\w+`?)", head)
+         or re.search(rf"(?i)\b{_BODY_WORDS}\s*:\s*((?:`?\w+`?(?:\s*\([^()]*\))?\s*,\s*)+`?\w+`?)", head))
+    m = m or re.match(r"^[^(){}]{0,80}\(([^(){}]{3,160})\)", head)  # "POST /books - add a book (title, author)"
+    if not m:
+        return []
+    names = []
+    for part in re.split(r",|;|\b(?:and|ve)\b(?![^()]*\))", re.sub(r"\([^()]*\)", " ", m.group(1))):
+        item = re.fullmatch(r"\s*(?:an? |the )?[`\"']?([A-Za-z\u00c7\u011e\u0130\u00d6\u015e\u00dc\u00e7\u011f\u0131\u00f6\u015f\u00fc][\w]*)[`\"'*?]*\s*(?::\s*\w+|required|optional)?\s*", part)
+        if not item or item.group(1).lower() in _NOT_FIELDS:
+            return []
+        names.append(re.sub(r"\W", "_", item.group(1).translate(_FOLD)))
+    if len(names) == 1 and names[0].lower() not in ("title", "name", "text", "content", "message", "task", "note", "ad", "baslik", "metin", "isim"):
+        return []
+    return names[:12]
+
+
 def _query_names(query: Optional[str]) -> List[str]:
     if not query:
         return []
@@ -447,10 +496,13 @@ _PUBLIC = re.compile(r"\b(?:auth\w*(?: required| needed)?\s*[:|]\s*(?:no\b|none|
                      r"|giris (?:gerekmez|gerektirmez|gerekli degil|zorunlu degil)|giris yapmadan|herkese acik|token gerekmez)")
 
 
+_LIST_ANSWER = re.compile(r"(?i)(?:\bresponse\b|yan[\u0131i]t|\b200\b)[^{}\[\]]{0,60}\[\s*\{")
+
+
 def read_endpoints(text: str) -> List[Dict[str, Any]]:
     """The endpoints the requirement names, in document order, each once, with what the text around its
     richest mention says about it."""
-    flat = same_writing(flatten(text).replace("\u201c", '"').replace("\u201d", '"'))
+    flat = same_writing(flatten(from_openapi(text)).replace("\u201c", '"').replace("\u201d", '"'))
     base = base_path(flat)
     found = [(m.start(), m.group(1), _norm_path(m.group(2)), m.group(3)) for m in _ENDPOINT.finditer(flat)]
     found = [f for f in found if f[2] != "/" and not _is_noise(f[2])]
@@ -487,9 +539,17 @@ def read_endpoints(text: str) -> List[Dict[str, Any]]:
         ep["errors"] = sorted({int(c) for c in _ERROR_CODES.findall(body_text)})
         if ep["method"] == "GET" and not ep["query"] and not ep["path"].endswith("}"):
             ep["query"] = _stated_filters(body_text)
-        request = _request_block(body_text) if ep["method"] in ("POST", "PUT", "PATCH") else None
+        # the address itself is not part of the body ("PUT /orders/{id}/status { "status": "served" }")
+        after = re.sub(rf"^{ep['method']}\s+\S+", "", body_text)
+        request = _request_block(after) if ep["method"] in ("POST", "PUT", "PATCH") else None
         ep["request"] = _json_keys(request) if request else list(ep["query"])
+        if not ep["request"] and ep["method"] in ("POST", "PUT", "PATCH"):
+            ep["request"] = _named_body(after)
         response = _response_block(body_text)
+        if response is None and ep["method"] == "GET" and "{" in after:  # "GET /posts - one post { ... }"
+            block = _balanced(after, after.find("{"))
+            if block and "id" in _json_keys(block) and not _ERROR_CODES.search(after[:after.find("{")]):
+                response = block
         answer = _parsed(response)
         wrap = _wrapper(answer)
         if wrap:  # {"success": true, "data": {...}}: the record is the inner object
@@ -499,6 +559,13 @@ def read_endpoints(text: str) -> List[Dict[str, Any]]:
         ep["value_types"] = {**value_types(answer if not isinstance(answer, dict) or "id" in answer else
                                            next((v for v in answer.values() if isinstance(v, list)), answer)),
                              **value_types(_parsed(request))}
+        if isinstance(answer, dict) and "id" in answer and ep["method"] == "GET":
+            # {"id": 1, "title": "...", "comments": [{...}]}: one record with the records that belong to it
+            inside = [k for k, v in answer.items() if isinstance(v, list) and v and all(isinstance(x, dict) for x in v)]
+            if inside:
+                ep["children"] = inside
+                answer = {k: v for k, v in answer.items() if k not in inside}
+                response = json.dumps(answer, ensure_ascii=False)
         statistics = _statistics(answer, ep["method"], ep["path"])
         envelope = None if statistics else _envelope(response)
         same_as_before = envelope is None and ep["method"] == "GET" and bool(re.search(r"(?i)same format", body_text))
@@ -508,6 +575,8 @@ def read_endpoints(text: str) -> List[Dict[str, Any]]:
         if same_as_before and last_envelope and not fields:
             fields = list(last_envelope[1])
         fields = [f for f in fields if f not in [v for v in (envelope or {}).values() if isinstance(v, str)]]
+        if _LIST_ANSWER.search(body_text) and not envelope:
+            ep["shape"] = "list"  # "200 [ { ... } ]"
         if statistics:
             ep["stats"], fields = statistics, []
         if fields and not envelope and set(fields) <= MESSAGE_KEYS:  # {"message": "Deleted."}: no data columns
@@ -588,7 +657,7 @@ def declared_fields(text: str, names: List[str]) -> List[Dict[str, str]]:
     for line in source.split("\n"):
         if line.count("|") < 2:
             if line.strip():
-                heading = fold(line) if columns is None or re.match(r"\s*#|\s*\d", line) else heading
+                heading = fold(line) if columns is None or re.match(r"\s*#|\s*\d", line) or line.rstrip().endswith(":") else heading
             columns = None
             continue
         cells = [c.strip() for c in line.strip().strip("|").split("|")]
@@ -606,7 +675,7 @@ def declared_fields(text: str, names: List[str]) -> List[Dict[str, str]]:
 
 
 # "Empty title 400 Bad Request { "error": "Book name cannot be empty." }": each error case with its message
-_ERROR_ROW = re.compile(r"([^{}\n|]{0,60}?)\b([45]\d\d)\b[^{}\n]{0,40}?(?P<body>\{[^{}]{3,400}\})")
+_ERROR_ROW = re.compile(r"([^{}\n|]{0,60}?)\b([45]\d\d)\b(?!\s*(?:char|karakter|letter|harf))(?:(?!\b[1-5]\d\d\b(?!\s*(?:char|karakter|letter|harf)))[^{}\n]){0,90}?(?P<body>\{[^{}]{3,400}\})")
 # {"error": "..."} or {"success": false, "message": "..."}: which key carries the message
 _MESSAGE_FIRST = ("message", "error", "detail", "msg", "hata", "mesaj", "description")
 
@@ -671,8 +740,9 @@ def error_messages(text: str) -> List[Dict[str, Any]]:
         case = " ".join(w for w in words[-6:] if re.search(r"\w", w))
         item: Dict[str, Any] = {"status": status, "case": case, "message": message}
         both = f"{case} {message}"
-        long = _LONG_WORDS.search(message)
-        if status == 400 and (long or re.search(r"(?i)\btoo long|uzun\b", case)):
+        short = re.search(r"(?i)\b(?:at least|min\w*|too short|shorter|en az|k[\u0131i]sa)\b", both)
+        long = None if short else _LONG_WORDS.search(message) or _LONG_WORDS.search(case)
+        if status in (400, 422) and not short and (long or re.search(r"(?i)\btoo long|uzun\b", both)):
             item["kind"] = "too_long"
             if long:
                 item["limit"] = int(long.group(1))
@@ -693,6 +763,10 @@ def error_key(text: str) -> Optional[str]:
     """'error' when the document's error bodies look like {"error": "..."}; None when it shows none."""
     flat = flatten(text)
     flat = flat.replace("\u201c", '"').replace("\u201d", '"')
+    # "Hata yanıtları { "hata": "..." } biçimindedir": the format itself is stated
+    stated = re.findall(r"(?i)\b(?:errors?|error (?:responses?|format|body)|hata\w*(?: yan[\u0131i]t\w*| format\w*| g[\u00f6o]vde\w*)?)\b[^{}.]{0,60}\{\s*\"(\w+)\"\s*:\s*\"[^\"]*\"\s*\}", flat)
+    if stated:
+        return stated[0]
     # the key of the bodies shown after a 4xx / 5xx status ("hata" in a Turkish document), else the usual names
     keys = [key for _, _, key, _, _ in _error_rows(flat)] or _ERROR_KEY.findall(flat)
     if not keys:
@@ -711,6 +785,25 @@ def error_flags(text: str) -> Dict[str, Any]:
     return {k: v for k, v in rows[0].items() if all(r.get(k) == v for r in rows)}
 
 
+def _move_to_linked(endpoints: List[Dict[str, Any]]):
+    """"An unknown menu item returns 404" next to PUT /orders/{id}/status is about adding an order with a menu_id."""
+    for ep in endpoints:
+        for item in list(ep.get("messages") or []):
+            said = fold(item["message"])
+            if item["status"] != 404 or _resource(ep["path"]) in said:
+                continue
+            for other in endpoints:
+                linked = [str(r)[:-3] for r in other.get("request") or [] if str(r).endswith("_id")]
+                if other is not ep and other["method"] == "POST" and any(x.replace("_", " ") in said for x in linked):
+                    ep["messages"].remove(item)
+                    if not any(m["message"] == item["message"] for m in other.get("messages") or []):
+                        other.setdefault("messages", []).append(item)
+                        other["errors"] = sorted({*(other.get("errors") or []), 404})
+                    if not any(m["status"] == 404 for m in ep["messages"]):
+                        ep["errors"] = [e for e in ep.get("errors") or [] if e != 404]
+                    break
+
+
 def _spread_messages(endpoints: List[Dict[str, Any]], flat: str):
     """A general "Errors" section (after the endpoint table, or before it) belongs to the endpoints it talks
     about: 400 cases to the ones that add records, 404 to the ones that take an {id}."""
@@ -719,6 +812,7 @@ def _spread_messages(endpoints: List[Dict[str, Any]], flat: str):
                    or ep["method"] in ("GET", "DELETE") and m["status"] in (400, 422) and "{" in ep["path"])]
     loose = [m for m in error_messages(flat) if m["message"] not in own]
     if not loose:
+        _move_to_linked(endpoints)
         return
     for ep in endpoints:
         if ep.get("messages"):
@@ -731,6 +825,7 @@ def _spread_messages(endpoints: List[Dict[str, Any]], flat: str):
         for ep in named or targets:
             ep.setdefault("messages", []).append(dict(item))
             ep["errors"] = sorted({*(ep.get("errors") or []), item["status"]})
+    _move_to_linked(endpoints)
 
 
 def _is_sign_in(path: str) -> bool:

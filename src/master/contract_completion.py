@@ -30,7 +30,7 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.master import spec_reader, spec_rules
-from src.master.app_model import (AUTH_TABLES, LOGIN_SEGMENTS, PASSWORD_FIELDS, REGISTER_SEGMENTS, PRIVATE_TABLES, PUBLIC_LINK_TABLES, STATE_FIELD, STATE_FIELD_NAMES,
+from src.master.app_model import (AUTH_TABLES, LOGIN_SEGMENTS, PASSWORD_FIELDS, PREFIX_SEGMENTS, REGISTER_SEGMENTS, PRIVATE_TABLES, PUBLIC_LINK_TABLES, STATE_FIELD, STATE_FIELD_NAMES,
                                   build_app_model, ident, is_account_entity, password_field, repeats_password, route_key, singular, table_label)
 
 MAX_ENTITIES = 6          # 5 from the planner + one the requirement's words need (loans, reviews...)
@@ -541,7 +541,7 @@ def _complete_tool(contract: Dict[str, Any], text: str) -> Dict[str, Any]:
 # it, no extra fields, no borrow / delete / edit), and per endpoint what the document says about it.
 QUERY_ONLY = ("search", "q", "query", "filter", "keyword", "term", "page", "limit", "offset", "sort", "order")
 SPEC_ENDPOINT_KEYS = ("status", "errors", "envelope", "messages", "done_body", "example", "order", "limit", "stats",
-                      "wrap", "public", "spec")
+                      "wrap", "public", "shape", "children", "spec")
 
 
 def _stripped_key(method: Any, path: Any) -> Tuple[str, str]:
@@ -568,7 +568,8 @@ def _named_in(name: str, text: str) -> bool:
     """The field name (or its words: created_at -> 'created at') appears in the text."""
     folded = fold(text)
     return bool(re.search(r"\b" + re.escape(name) + r"\b", folded)
-                or re.search(r"\b" + re.escape(name.replace("_", " ")) + r"\b", folded))
+                or re.search(r"\b" + re.escape(name.replace("_", " ")) + r"\b", folded)
+                or ("_" in name and re.search(r"\b" + re.escape(name.replace("_", "")) + r"\b", folded)))
 
 
 def _english_labels(contract: Dict[str, Any]):
@@ -582,9 +583,10 @@ def _english_labels(contract: Dict[str, Any]):
 
 
 def _guess_type(name: str) -> str:
-    if name == "id" or name.endswith("_id") or name in ("count", "quantity", "year", "age", "capacity", "stock"):
+    if name == "id" or name.endswith("_id") or name in ("count", "quantity", "year", "age", "capacity", "stock", "yil",
+                                                        "adet", "yas", "kapasite", "stok", "miktar", "sayfa_sayisi"):
         return "integer"
-    if name in ("price", "amount", "total", "rating", "score_avg"):
+    if name in ("price", "amount", "total", "rating", "score_avg", "fiyat", "tutar", "ucret", "puan"):
         return "real"
     return "text"
 
@@ -652,8 +654,88 @@ def _is_personal(table: str, requirement: str) -> bool:
     return False
 
 
+def _snake(name: Any) -> str:
+    """"due_date" for "dueDate", "book_title" for "Book Title"."""
+    text = str(name or "")
+    return ident(fold(text if text.isupper() else re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", text)))
+
+
+def _own_names(spec: Dict[str, Any]) -> Dict[str, str]:
+    """12 Dec: a document may write its fields as "dueDate" or "ISBN". The tables, rules and helpers use due_date
+    and isbn; the returned {"due_date": "dueDate"} brings the document's spelling back where a client sees it:
+    the request bodies, the answers, the page and the smoke test."""
+    names: Dict[str, str] = {}
+
+    def snake(key: Any) -> Any:
+        key = str(key)
+        new = _snake(key)
+        if new != key and not key.startswith("$"):
+            names.setdefault(new, key)
+        return new
+
+    def record(value: Any) -> Any:
+        return {snake(k): record(v) if isinstance(v, dict) else v for k, v in value.items()} if isinstance(value, dict) else value
+
+    for ep in spec["endpoints"]:
+        for key in ("request", "query", "response_fields"):
+            if ep.get(key):
+                ep[key] = [snake(x) for x in ep[key]]
+        if ep.get("value_types"):
+            ep["value_types"] = {snake(k): v for k, v in ep["value_types"].items()}
+        if ep.get("example"):
+            ep["example"] = record(ep["example"])
+        sums = (ep.get("envelope") or {}).get("sums")
+        if sums:
+            ep["envelope"]["sums"] = {k: snake(v) if isinstance(v, str) else v for k, v in sums.items()}
+    return names
+
+
+def _seed_tables(contract: Dict[str, Any], endpoints: List[Dict[str, Any]], auth: Optional[Dict[str, Any]]):
+    """12 Dec: the document's records with the fields its examples show, before the endpoints get their meaning:
+    POST /students/{id}/grades keeps "grades" (not the students), POST /quotes/{id}/like raises quotes.likes."""
+    signing = {(auth or {}).get("register"), (auth or {}).get("login")}
+
+    def entity_for(table: str) -> Dict[str, Any]:
+        entity = _entity(contract, table)
+        if entity is None:
+            entity = {"name": singular(table).title(), "table": table, "fields": []}
+            contract["entities"].append(entity)
+        return entity
+
+    for ep in endpoints:
+        segs = [s.lower() for s in ep["path"].strip("/").split("/") if s]
+        while segs and segs[0] in PREFIX_SEGMENTS:
+            segs = segs[1:]
+        if not segs or ep["path"].rstrip("/") in signing or segs[0].startswith(("{", ":")) or segs[0] in AUTH_TABLES:
+            continue
+        shown = {**{ident(f): _guess_type(ident(f)) for f in ep.get("_fields") or []}, **ep["_types"]}
+        nested = len(segs) == 3 and segs[1].startswith(("{", ":")) and not segs[2].startswith(("{", ":"))
+        if len(segs) == 1 or (len(segs) == 2 and segs[1].startswith(("{", ":"))):
+            table = ident(segs[0]).replace("-", "_")
+        elif nested and ep["method"] in ("GET", "POST") and shown:
+            table = ident(segs[2]).replace("-", "_")
+            parent = {ident(f) for other in endpoints for f in other.get("_fields") or []
+                      if other["path"].rstrip("/") == ep["path"].rsplit("/", 2)[0].rstrip("/")}
+            records = re.search(r"(?:[^s]s|lar|ler)$", table) and table not in STATE_FIELD_NAMES
+            if not records or ep.get("stats") or set(shown) - {"id"} <= parent or _entity(contract, table):
+                continue
+            shown = {f"{singular(ident(segs[0]))}_id": "integer", **shown}
+        else:
+            continue
+        if not shown:
+            continue
+        entity = entity_for(table)
+        have = {ident(f.get("name")) for f in entity["fields"] if isinstance(f, dict)}
+        for name, kind in shown.items():
+            if name not in have and (kind in ("integer", "list") or nested):  # only what the meaning depends on
+                entity["fields"].append({"name": name, "type": kind})
+
+
 def _complete_from_spec(contract: Dict[str, Any], spec: Dict[str, Any], requirement: str = "") -> Optional[Dict[str, Any]]:
     planner = contract["endpoints"]
+    names = _own_names(spec)
+    if names:
+        contract["names"] = names
     auth = _spec_auth(spec, requirement)
     contract["spec"], contract["lang"] = True, spec["lang"]
     if auth:
@@ -675,6 +757,7 @@ def _complete_from_spec(contract: Dict[str, Any], spec: Dict[str, Any], requirem
         ep["_types"] = {ident(k): v for k, v in (sep.get("value_types") or {}).items()}
         endpoints.append(ep)
     contract["endpoints"] = endpoints
+    _seed_tables(contract, endpoints, auth)
     model = build_app_model(contract)
     if not model.tables:
         return None
@@ -691,9 +774,20 @@ def _complete_from_spec(contract: Dict[str, Any], spec: Dict[str, Any], requirem
         elif auth and _is_personal(table, requirement):
             entity["visibility"] = "private"
         # a field the planner added that the document never names (author, isbn in an out-of-scope list) goes
-        named = {table, singular(table), table.replace("_", " "), singular(table).replace("_", " ")}
+        named = {table, singular(table), table.replace("_", " "), singular(table).replace("_", " "),
+                 re.sub(r"(?:lar|ler)$", "", table).replace("_", " ")}
+        if spec["lang"] == "tr" and not entity.get("label"):  # "Araçlar" as the document writes it, not "Araclar"
+            words = re.findall(r"\w+", requirement)
+            own = next((w for w in words if spec_reader.fold(w) == table and w.lower() != table), None)
+            stem = re.sub(r"(?:lar|ler)$", "", table)
+            if own is None and stem != table:
+                own = next((w + table[-3:] for w in words if spec_reader.fold(w) == stem), None)
+            if own:
+                entity["label"] = own[0].replace("i", "İ").upper() + own[1:]
         declared = spec_reader.declared_fields(requirement, sorted(named))
         for field in declared:  # "Product: id, name (required), quantity (integer), category"
+            if field["type"] == "real" and _guess_type(field["name"]) == "integer":  # "year | number"
+                field["type"] = "integer"
             if not any(ident(f.get("name")) == field["name"] for f in entity["fields"] if isinstance(f, dict)):
                 entity["fields"].append({"name": field["name"], "type": field["type"] or _guess_type(field["name"])})
         entity["fields"] = [f for f in entity["fields"] if isinstance(f, dict)
@@ -707,7 +801,7 @@ def _complete_from_spec(contract: Dict[str, Any], spec: Dict[str, Any], requirem
                 continue
             for name, kind in ep["_types"].items():  # the example's value says the type ("rating": 5)
                 types.setdefault(name, kind)
-            body = [] if ep["method"] == "GET" else [ident(r) for r in ep.get("request") or []]
+            body = [] if ep["method"] == "GET" or found.get("role") == "tally" else [ident(r) for r in ep.get("request") or []]
             for name in body + [ident(f) for f in ep["_fields"]]:
                 if name and name != "id" and name not in known:
                     entity["fields"].append({"name": name, "type": _guess_type(name)})
@@ -740,9 +834,14 @@ def strip_spec_details(contract: Optional[Dict[str, Any]]) -> Optional[Dict[str,
     if not isinstance(contract, dict) or not contract.get("spec"):
         return contract
     out = copy.deepcopy(contract)
+    names = out.get("names") or {}
     for ep in out.get("endpoints") or []:
         if isinstance(ep, dict):
             ep.pop("spec", None)
+            if names:  # the agents write the page and the tests: they need the document's spelling ("dueDate")
+                ep["request"] = [names.get(x, x) for x in ep.get("request") or []]
+                if isinstance(ep.get("example"), dict):
+                    ep["example"] = {names.get(k, k): v for k, v in ep["example"].items()}
     return out
 
 
@@ -787,6 +886,8 @@ def complete_contract(contract: Optional[Dict[str, Any]], requirement: str = "",
                 out["error_flags"] = spec["error_flags"]
         if done.get("auth"):
             out["auth"] = done["auth"]
+        if contract.get("names"):
+            out["names"] = contract["names"]
     if kind != "tool":  # 12 Dec: "rating between 1 and 5", "at most 3 books": enforced and tried, not only passed on
         codes = {e for ep in out["endpoints"] for e in ep.get("errors") or []}
         status = 422 if (not spec["is_spec"] or (422 in codes and 400 not in codes)) else 400

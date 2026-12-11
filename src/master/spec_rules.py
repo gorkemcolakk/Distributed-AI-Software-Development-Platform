@@ -22,7 +22,7 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from src.master.app_model import FIELD_LABELS, TABLE_LABELS, build_app_model, humanize, ident, singular
+from src.master.app_model import FIELD_LABELS, TABLE_LABELS, build_app_model, field_label, humanize, ident, singular
 from src.master.spec_reader import condensed, fold, scope_text
 
 _WORD_NUMBERS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "ten": 10, "bir": 1, "iki": 2,
@@ -38,6 +38,9 @@ _PATTERNS: Tuple[Tuple[str, "re.Pattern[str]"], ...] = tuple((k, re.compile(p)) 
     ("len_between", rf"\b(?:between )?(\d+)\s*(?:and|to|-|–|ile)\s*(\d+){_CHARS}"),
     ("max_length", rf"\b{_MAX}\s*:?\s*(\d+){_CHARS}"),
     ("max_length", rf"\b(\d+){_CHARS}\s*(?:max\w*\b|or (?:less|fewer)|at most|limit\w*|asamaz|gecemez|uzun olamaz|veya daha az)"),
+    ("longer", rf"\b(?:must|should|has to|have to|shall) be (?:longer|more) than (\d+){_CHARS}"),
+    ("max_length", rf"\b(?:longer than|more than|exceeds?|exceeding|over)\s*(\d+){_CHARS}|\b(\d+){_CHARS}\s*(?:uzun|fazla)\w*"),
+    ("min_length", rf"\b(?:shorter than|less than|fewer than|under)\s*(\d+){_CHARS}|\b(\d+){_CHARS}\s*(?:kisa|az)\w*"),
     ("min_length", rf"\b{_MIN}\s*:?\s*(\d+){_CHARS}"),
     ("min_length", rf"\b(\d+){_CHARS}\s*(?:or more|kisa olamaz|den az olamaz)"),
     ("between", rf"\bbetween {_N} and {_N}"),
@@ -46,6 +49,8 @@ _PATTERNS: Tuple[Tuple[str, "re.Pattern[str]"], ...] = tuple((k, re.compile(p)) 
     ("between", rf"\b{_N}\s*(?:to|-|–)\s*{_N}\b(?!\s*(?:-|/|\d))"),
     ("above", rf"\b(?:greater|more|higher|bigger|larger) than (?!or equal){_N}"),
     ("above", r"\b(?:must|should|has to|have to|shall) be (?:a )?positive\b|\bpositive (?:number|integer|value|amount)|\bpozitif\b()"),
+    ("above", r"\b(?:greater|more|higher|bigger) than zero\b()|\bsifirdan (?:buyuk|fazla)\b()"),
+    ("at_least", r"\bsifirdan (?:kucuk|az) olamaz\b()|\bat least zero\b()"),
     ("above", rf"\b{_N}\s*'?\s*(?:dan|den|tan|ten)\s*buyuk\b"),
     ("at_least", r"\b(?:not|cannot|can't|never) be negative\b|\bnon-?negative\b|\bnegati[fv]e? olamaz\b|\bnegative (?:\w+ )?(?:is |are )?not allowed\b()"),
     ("at_least", rf"\b(?:greater than or equal to|{_MIN[3:-1]})\s*:?\s*{_N}(?!{_CHARS})"),
@@ -84,7 +89,7 @@ SKIPPED_FIELDS = {"id", "user_id", "token"}
 def _clauses(text: str) -> List[str]:
     """Sentences / bullet lines of the requirement; a line that only continues the previous one is joined."""
     text = condensed(scope_text(text), 60000)
-    text = re.sub(r"\n+(?=[a-zçğıöşü(])", " ", text)
+    text = re.sub(r"(?<![}\]])\n+(?=[a-zçğıöşü(])", " ", text)  # not "... }" + "starCount must be ..."
     parts = re.split(r"\n+|(?<=[.!?;])\s+(?=\S)", text)
     return [re.sub(r"\s+", " ", p).strip() for p in parts if p.strip()]
 
@@ -92,7 +97,7 @@ def _clauses(text: str) -> List[str]:
 def _field_pattern(name: str, also: Tuple[str, ...] = ()) -> "re.Pattern[str]":
     """Matches the field in folded text by its name (book_id, "book id") or its Turkish label with suffixes;
     `also` holds more patterns for it."""
-    words = list(also) + [re.escape(name), re.escape(name.replace("_", " "))]
+    words = list(also) + [re.escape(name), re.escape(name.replace("_", " ")), re.escape(name.replace("_", ""))]
     if name.endswith("_id"):
         words.append(re.escape(name[:-3].replace("_", " ")))
     label = fold(FIELD_LABELS.get(name) or "")
@@ -179,6 +184,8 @@ def _clause_rules(clause: str, fields) -> List[Dict[str, Any]]:
             rule: Dict[str, Any] = {}
             if kind == "len_between":
                 rule = {"kind": "max_length", "max": int(nums[1]), "min": int(nums[0])}
+            elif kind == "longer":
+                rule = {"kind": "min_length", "min": int(nums[0]) + 1}
             elif kind in ("max_length", "min_length"):
                 rule = {"kind": kind, "max" if kind == "max_length" else "min": int(nums[0])}
             elif kind == "between":
@@ -265,14 +272,14 @@ def _default_message(rule: Dict[str, Any], lang: str) -> str:
                 "date": f"{label} must be a valid date.", "not_past": f"{label} cannot be in the past.",
                 "one_of": f"{label} must be one of: {', '.join(rule.get('values') or [])}.",
                 "after": f"{label} must be after {str(rule.get('than') or '').replace('_', ' ')}."}[kind]
-    label = FIELD_LABELS.get(name) or humanize(name)
+    label = field_label(name)
     if kind == "range":
         if low is not None and high is not None:
             return f"{label} {low} ile {high} arasında olmalı."
         if high is not None:
             return f"{label} en fazla {high} olabilir."
         if rule.get("above"):
-            return f"{label} {low} değerinden büyük olmalı."
+            return f"{label} sıfırdan büyük olmalı." if low == 0 else f"{label} {low} değerinden büyük olmalı."
         return f"{label} negatif olamaz." if low == 0 else f"{label} en az {low} olmalı."
     return {"required": f"{label} boş olamaz.", "max_length": f"{label} en fazla {high} karakter olabilir.",
             "min_length": f"{label} en az {low} karakter olmalı.", "email": f"{label} geçerli bir e-posta olmalı.",
@@ -301,7 +308,7 @@ def _tables_for(contract: Dict[str, Any], fields, clause: str, owner: Optional[s
     folded = fold(clause)
     named = []
     for table in fields:
-        words = {table.replace("_", " "), singular(table).replace("_", " ")}
+        words = {table.replace("_", " "), singular(table).replace("_", " "), re.sub(r"(?:lar|ler)$", "", table)}
         label = fold(TABLE_LABELS.get(table) or "")
         if label and len(label) > 4:
             words.add(re.sub(r"(?:lar|ler|larim|lerim)$", "", label))
@@ -385,6 +392,9 @@ def read_rules(text: str, contract: Optional[Dict[str, Any]], status: int = 400)
             continue
         else:
             match = next((i for t, i in said if t == rule["table"]
+                          and i.get("kind") == "too_long"), None) if rule["kind"] == "max_length" and len(
+                [r for r in rules if r["table"] == rule["table"] and r["kind"] == "max_length"]) == 1 else None
+            match = match or next((i for t, i in said if t == rule["table"]
                           and i.get("kind") not in ("empty", "too_long", "duplicate", "not_found")
                           and pattern.search(fold(f"{i.get('case')} {i.get('message')}"))), None)
         rule["message"] = match["message"] if match else rule.get("sentence") or _default_message(rule, lang)
@@ -397,7 +407,7 @@ def read_rules(text: str, contract: Optional[Dict[str, Any]], status: int = 400)
 def _own_words(clause: str) -> Optional[str]:
     """The document's sentence as the message ("Kapasite 1 ile 500 arasında olmalıdır."), when it is one."""
     text = re.sub(r"^(?:[-\u2022*]\s*|[A-Z]{1,4}-?\d+\s*[:.)]?\s+|\d+(?:\.\d+)*[.)]?\s+)+", "", clause).strip()
-    if not 12 <= len(text) <= 120 or not text.endswith(".") or not text[0].isupper() or re.search(r"[|(){}\"/`]", text):
+    if not 12 <= len(text) <= 120 or not text.endswith(".") or not (text[0].isupper() or re.match(r"[a-z]+(?:[A-Z]|_[a-z])", text)) or re.search(r"[|(){}\"/`]", text):
         return None
     return text
 
