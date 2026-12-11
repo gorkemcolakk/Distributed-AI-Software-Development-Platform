@@ -360,7 +360,7 @@ def check_app_title(code: str, task: Dict[str, Any]) -> str:
             continue  # a page without <h1> is allowed; the title still names the app
         if norm in GENERIC_TITLES or (task_title and norm == task_title) or "frontend" in norm:
             raise ModelOutputError(f"Sayfa başlığı uygulamanın adı değil ({label}: '{text or '(boş)'}'). "
-                                   "Gereksinimden kısa bir Türkçe uygulama adı kullanılmalı.")
+                                   "Gereksinimden, gereksinimin dilinde kısa bir uygulama adı kullanılmalı.")
 
     context = task.get("context_artifacts") or {}
     source = " ".join(str(context.get(k) or "") for k in ("requirement", "project_title"))
@@ -839,7 +839,7 @@ class FrontendAgent(BaseAgent):
 
         # Warnings only (no fetch at all after the retry, unused endpoints, English labels); off-contract
         # calls never get here because they are rejected above.
-        english = find_english_labels(code)
+        english = [] if self.spec_language(task) == "en" else find_english_labels(code)  # 11 Dec: English is asked for
         if english:
             logs.append(f"[{self.name}] [UYARI] İngilizce etiketler: {', '.join(english)}")
         contract = check_fetch_against_contract(code, endpoints) if endpoints else {
@@ -942,8 +942,70 @@ class FrontendAgent(BaseAgent):
         contract = (task.get("context_artifacts") or {}).get("shared_contract") or {}
         return isinstance(contract, dict) and str(contract.get("kind") or "").lower() == "tool"
 
+    @staticmethod
+    def spec_language(task: Dict[str, Any]) -> Optional[str]:
+        """11 Dec: 'en' / 'tr' when the Master read the contract from a written specification, else None."""
+        contract = (task.get("context_artifacts") or {}).get("shared_contract") or {}
+        if not isinstance(contract, dict):
+            return None
+        if contract.get("spec"):
+            return "en" if contract.get("lang") == "en" else "tr"
+        # an app asked for in English is built in English (games / tools keep the Turkish tool prompt)
+        return "en" if contract.get("lang") == "en" and contract.get("kind") != "tool" else None
+
+    @staticmethod
+    def is_spec_task(task: Dict[str, Any]) -> bool:
+        contract = (task.get("context_artifacts") or {}).get("shared_contract") or {}
+        return isinstance(contract, dict) and bool(contract.get("spec"))
+
+    def build_spec_prompt(self, task: Dict[str, Any], lang: str) -> str:
+        """
+        11 Dec: the instructor's sample brief describes its own screens ("Add Book" and "Search Books" pages, a
+        navigation bar with the current page highlighted), labels and messages ("Book saved.", "No books found.")
+        in English, without login. The usual rules (Turkish, a card per record, sign-up first) would contradict
+        it, so the page follows the SPECIFICATION the Master puts into the task description.
+        """
+        context = task.get("context_artifacts") or {}
+        context_text = json.dumps(context, ensure_ascii=False, indent=2)[:3000] if context else "(none)"
+        language = "English" if lang == "en" else "Turkish"
+        return (
+            "You are a senior frontend engineer. Build ONE complete web page that implements the SPECIFICATION "
+            "in the task description exactly"
+            + ("" if self.is_spec_task(task) else
+               " (here the SPECIFICATION is the user's requirement in the context: build what it asks for, "
+               "with a page per main task, e.g. add and list)")
+            + ".\n"
+            "Rules:\n"
+            "- Reply with exactly one ```html code block and nothing else.\n"
+            f"- Full HTML document: <!DOCTYPE html>, <html lang=\"{lang}\">, <head> with <meta charset=\"utf-8\">, "
+            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"> and <title> (the application "
+            "name the specification gives), then <body>, ending with </body></html>. Close every tag you open.\n"
+            f"- LANGUAGE: every visible text is {language}. Copy the specification's own headings, field labels, "
+            "button texts and messages word for word (e.g. its success, error, count and empty-result messages).\n"
+            "- PAGES: every page the specification lists is one <section class=\"section\"> of this file. A <nav> "
+            "in <header class=\"app-header\"> has one link per page; clicking a link shows that section and hides the "
+            "others with .hidden; the link of the visible page gets class \"active\"; the first page is visible "
+            "when the app opens. Build ONLY the pages and features the specification lists (no login unless it "
+            "has one).\n"
+            "- STYLE: the page already gets a ready stylesheet. Do NOT write a <style> block, style=\"...\" "
+            f"attributes, CDN links or CSS frameworks. Use ONLY these classes: {CSS_CLASS_GUIDE}.\n"
+            "- JS: one <script> at the end of <body>. Use fetch ONLY on the API CONTRACT paths below, relative "
+            "(e.g. fetch('/api/books')), with JSON bodies; read list answers in the shape the specification shows "
+            "(e.g. data.books, data.count); show the error text the server returns in its error body. Put user "
+            "data on the page ONLY with textContent (never innerHTML), so typed HTML stays text. Forms submit "
+            "with the button and with Enter. Write the complete working code, never a placeholder comment.\n"
+            "- Keep it compact (about 200 lines), no comments.\n\n"
+            f"{self._contract_rules(task)}"
+            f"Task title: {task.get('title', '')}\n"
+            f"Task description: {task.get('description', '')}\n"
+            f"Context from upstream agents:\n{context_text}\n"
+        )
+
     def build_prompt(self, task: Dict[str, Any]) -> str:
         context = task.get("context_artifacts") or {}
+        spec_lang = self.spec_language(task)
+        if spec_lang:
+            return self.build_spec_prompt(task, spec_lang)
         context_text = json.dumps(context, ensure_ascii=False, indent=2)[:4000] if context else "(none)"
         requirement = str(context.get("requirement") or "").strip()[:1500]
         tool = self.is_tool(task)
@@ -1025,8 +1087,10 @@ class FrontendAgent(BaseAgent):
             f"{listed}\n"
             "Do not invent other paths (/cart, /checkout, /api/v1/...) or methods. A page that calls any "
             "other endpoint is rejected.\n"
-            + ("MUST LOAD - fetch each of these lists when the page opens (or right after login) and show "
-               "them as cards; this is the app's main data: "
+            + (("MUST CALL - the page uses each of these lists where the specification shows it (e.g. a recent "
+                "list under the add form, the results of a search): " if FrontendAgent.is_spec_task(task) else
+                "MUST LOAD - fetch each of these lists when the page opens (or right after login) and show "
+                "them as cards; this is the app's main data: ")
                + ", ".join(f"GET {p}" for p in list_endpoints(endpoints)) + "\n"
                if list_endpoints(endpoints) else "")
             + (("MUST USE - call each of these with fetch automatically when a game / calculation finishes "

@@ -65,6 +65,9 @@ def check_page(html: Optional[str], contract: Optional[Dict[str, Any]]) -> List[
     if not html or "<" not in html:
         return ["sayfa yok"]
     from src.agents.frontend_agent import find_fetch_calls, missing_actions, missing_list_loads
+    from src.master.spec_page import MARKER
+    if MARKER in html and (contract or {}).get("spec"):
+        return []  # 11 Dec: the Master's own specification page, built from this contract (paths come from data)
     endpoints = _endpoints(contract)
     problems: List[str] = []
     if has_auth(contract):
@@ -104,6 +107,13 @@ UI_BRIEF_HEADER = "APP SCREENS (from the Master: use these Turkish labels and ex
 ROW_ROLES = ("link", "close", "close_via", "state", "delete", "update", "unlink", "nested", "get")
 
 
+def own_language(contract: Optional[Dict[str, Any]]) -> bool:
+    """11 Dec: the page follows the requirement's own words and language, not the Master's Turkish screens:
+    a written specification, or a records app asked for in English."""
+    c = contract or {}
+    return bool(c.get("spec")) or (c.get("lang") == "en" and c.get("kind") != "tool")
+
+
 def ui_brief(contract: Optional[Dict[str, Any]]) -> str:
     """
     4 Dec: a short plan of the page for the Frontend agent: one line per screen with who sees the rows, the
@@ -111,8 +121,8 @@ def ui_brief(contract: Optional[Dict[str, Any]]) -> str:
     The agent's context is cut at 4000 characters, so the contract alone did not always reach it.
     """
     from src.master.app_model import action_label, build_app_model, singular
-    if not contract:
-        return ""
+    if not contract or own_language(contract):
+        return ""  # 11 Dec: its Turkish labels would contradict the requirement's own words
     model = build_app_model(contract)
     lines = [UI_BRIEF_HEADER]
     if contract.get("kind") == "tool":
@@ -221,6 +231,11 @@ def page_skeleton(contract: Optional[Dict[str, Any]], title: str, requirement: s
     requirement names a known one (XOX, calculator...); its results are saved to the contract's table."""
     from src.master import tool_pages
     contract = contract or {}
+    if contract.get("spec") or (own_language(contract) and not has_auth(contract)):
+        # 11 Dec: a written specification (or an English app without sign-in) gets its own screens and language
+        from src.master.app_model import short_title
+        from src.master.spec_page import spec_page
+        return spec_page(contract, short_title(title) or title)
     tool = tool_pages.choose_tool(f"{title} {requirement}") if contract.get("kind") == "tool" else None
     data = {
         "endpoints": [ep for ep in contract.get("endpoints") or [] if isinstance(ep, dict)],

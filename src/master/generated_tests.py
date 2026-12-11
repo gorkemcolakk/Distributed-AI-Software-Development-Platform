@@ -72,6 +72,14 @@ def summarize(cases: List[Dict[str, Any]], collection_errors: int = 0) -> Dict[s
             "pass_rate": round(passed / executed, 4) if executed else None}
 
 
+def _calls_the_app(path: Path) -> bool:
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return True
+    return any(w in text for w in ("TestClient", "requests.", "httpx", "client.", "import app"))
+
+
 def run_generated_tests(workspace_path: Any, timeout: float = DEFAULT_TIMEOUT) -> Dict[str, Any]:
     """PASSED when every generated test passes, FAILED otherwise, SKIPPED when there are no test files."""
     workspace = Path(str(workspace_path or ""))
@@ -80,6 +88,12 @@ def run_generated_tests(workspace_path: Any, timeout: float = DEFAULT_TIMEOUT) -
     tests = find_test_files(workspace)
     if not tests:
         return {"status": "SKIPPED", "reason": "üretilmiş test dosyası yok", "pass_rate": None, "cases": []}
+
+    # 11 Dec: an agent's labelled template asserts on literal dicts and never calls the app; its 3/3 said
+    # nothing about the delivered backend, so it is not reported as a pass
+    if not any(_calls_the_app(t) for t in tests):
+        return {"status": "SKIPPED", "reason": "test dosyası uygulamayı çağırmıyor (şablon test), sonuç sayılmadı",
+                "pass_rate": None, "cases": [], "test_files": [t.name for t in tests]}
 
     if importlib.util.find_spec("pytest") is None:
         return {"status": "SKIPPED", "reason": "pytest kurulu değil (pip install -r requirements.txt)",

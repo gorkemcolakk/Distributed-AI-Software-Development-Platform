@@ -288,20 +288,33 @@ class BackendAgent(BaseAgent):
         category = str(task.get("category", "BACKEND")).strip().upper()
         context_text = json.dumps(context, ensure_ascii=False, indent=2)[:5000] if context else "(none)"
 
+        contract = context.get("shared_contract") if isinstance(context.get("shared_contract"), dict) else {}
+        # 11 Dec: a written specification (contract "spec") or an app without login has no users / tokens tables
+        has_login = not contract or any(str(ep.get("path") or "").rstrip("/") == "/login"
+                                        for ep in contract.get("endpoints") or [] if isinstance(ep, dict))
+        from src.agents.frontend_agent import FrontendAgent  # the page language rule lives there
+        spec_lang = FrontendAgent.spec_language(task)
         if category == "DATABASE":
+            users_rule = (
+                "- Always include `users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE, password TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'user')` and `tokens (token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), created_at REAL)` alongside all domain tables in the contract/requirements.\n"
+                if has_login else
+                "- Create exactly the tables and columns of the shared contract (this app has no login: no users or tokens tables).\n")
             return (
                 "You are a senior database engineer. Design a relational SQLite 3 database schema.\n"
                 "Rules:\n"
                 "- Reply with exactly one ```sql code block and nothing else.\n"
                 "- The SQL must run unchanged on SQLite 3 (no SERIAL, no AUTO_INCREMENT, no ENUM, no schema names).\n"
                 "- Use ONLY CREATE TABLE IF NOT EXISTS and CREATE INDEX IF NOT EXISTS statements, with INTEGER PRIMARY KEY, NOT NULL, UNIQUE, and FOREIGN KEY ... REFERENCES constraints.\n"
-                "- Always include `users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE, password TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'user')` and `tokens (token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), created_at REAL)` alongside all domain tables in the contract/requirements.\n"
+                + users_rule +
                 "- Do NOT use CHECK(...) constraints, triggers, subqueries, PRAGMA, ATTACH, DETACH, or VACUUM.\n"
                 "- Do NOT output Python or prose.\n\n"
                 f"Task title: {title}\n"
                 f"Task description: {description}\n"
                 f"Project context:\n{context_text}\n"
             )
+
+        if category == "FRONTEND" and spec_lang:
+            return FrontendAgent.build_spec_prompt(FrontendAgent.__new__(FrontendAgent), task, spec_lang)
 
         if category == "FRONTEND":
             return (
@@ -332,17 +345,35 @@ class BackendAgent(BaseAgent):
             )
 
         if "BACKEND SKELETON" in description:
+            keep = ("the existing imports, `CORSMiddleware`, `sqlite3` database setup, tables, error handlers, "
+                    "`insert`, `query`, or `GET /` plumbing. This app has NO login: do not add users, tokens, "
+                    "/register, /login or current_user.") if not has_login else (
+                    "the existing imports, `CORSMiddleware`, `sqlite3` database setup, tables (`users` and domain "
+                    "tables), `/register`, `/login`, `current_user`, `insert`, `query`, or `GET /` plumbing. Do NOT "
+                    "add a separate tokens table; keep token authentication on the `users.token` column as "
+                    "implemented in the skeleton.")
+            # 11 Dec: the instructor's brief gives statuses, bodies and messages per endpoint
+            spec_rule = (
+                "6. FOLLOW THE SPECIFICATION in the description for every endpoint: the exact path, the success "
+                "status (already in the decorator), the response body shape, input clean-up (strip text first: "   " counts as empty) and "
+                "every validation / error case with its status and the document's exact message: "
+                "`raise HTTPException(<status>, \"<message>\")` (the skeleton turns it into the document's error "
+                "body). Add nothing the specification does not ask for.\n") if contract.get("spec") else ""
             return (
                 "You are an expert Backend Software Architect and Senior Python Engineer.\n"
                 f"Complete the FastAPI backend skeleton provided below for task '{task_id}': {title}.\n\n"
                 f"Requirements & Skeleton:\n{description}\n\n"
                 f"Architecture Context:\n{context_text}\n\n"
                 "STRICT SKELETON RULES (MUST FOLLOW EVERY RULE):\n"
-                "1. KEEP THE MASTER'S SKELETON INTACT: Do NOT remove, rewrite, or alter the existing imports, `CORSMiddleware`, `sqlite3` database setup, tables (`users` and domain tables), `/register`, `/login`, `current_user`, `insert`, `query`, or `GET /` plumbing. Do NOT add a separate tokens table; keep token authentication on the `users.token` column as implemented in the skeleton.\n"
-                "2. FILL ONLY THE STUBS: Replace ONLY the `raise HTTPException(501, ...)` endpoint stubs using the skeleton's `insert`, `query` and `current_user` helpers with working `sqlite3` business logic matching the requirements and `shared_contract`.\n"
+                + (f"1. KEEP THE MASTER'S SKELETON INTACT: Do NOT remove, rewrite, or alter {keep}\n"
+                   "2. FILL ONLY THE STUBS: Replace ONLY the `raise HTTPException(501, ...)` endpoint stubs using the skeleton's "
+                   + ("`insert` and `query`" if not has_login else "`insert`, `query` and `current_user`")
+                   + " helpers with working `sqlite3` business logic matching the requirements and `shared_contract`.\n")
+                +
                 "3. NO FORBIDDEN LIBRARIES: NEVER import SQLAlchemy, `OAuth2PasswordRequestForm`, or `OAuth2PasswordBearer`.\n"
                 "4. DYNAMIC DATES (NO HARDCODED DATES): NEVER hardcode literal date/timestamp strings (such as `'2023-12-31'`, `'2024-01-01'`, etc.) in SQL queries, default values, or business logic. The skeleton adds no new imports, so compute dates inside SQL with SQLite `CURRENT_TIMESTAMP` / `date('now', '+14 days')` (e.g. `query(\"SELECT date('now', '+14 days') AS d\")[0]['d']`); never use `datetime`, `date` or `timedelta` unless the skeleton already imports them.\n"
                 "5. Output the COMPLETE runnable Python file enclosed in ```python ``` markdown fences.\n"
+                + spec_rule
             )
 
         return (

@@ -528,8 +528,11 @@ class AppModel:
         return None
 
     def _finish_tables(self):
+        # 11 Dec: a written specification without login gets exactly its columns (no owner column)
+        owners = self.auth or not self.contract.get("spec")
         for table, info in self.tables.items():
-            info["fields"].setdefault("user_id", "INTEGER")
+            if owners:
+                info["fields"].setdefault("user_id", "INTEGER")
             info["is_link"] = bool(info["links"])
             words = " ".join([table, info["name"].lower()] + [ep.get("verb") or "" for ep in self.endpoints
                                                                 if table in (ep.get("table"), ep.get("link"))])
