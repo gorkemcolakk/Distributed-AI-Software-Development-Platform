@@ -45,6 +45,13 @@ DEFAULT_TIMEOUT = 40.0
 _RUNNER = r'''
 import importlib.util, json, sqlite3, sys
 from pathlib import Path
+
+
+def _arg_text(value):
+    """An argument passed as @file (11 Dec: a long contract went over Windows' command-line limit)."""
+    return Path(value[1:]).read_text(encoding="utf-8") if value.startswith("@") else value
+
+
 result = {"checks": [], "error": None, "schema_applied": None, "schema_tables_missing": []}
 try:
     from fastapi.testclient import TestClient
@@ -52,15 +59,37 @@ try:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     client = TestClient(module.app)
-    contract = json.loads(sys.argv[2])
+    contract = json.loads(_arg_text(sys.argv[2]))
     if isinstance(contract, list):  # older callers passed only the endpoint list
         contract = {"endpoints": contract}
     endpoints = [ep for ep in contract.get("endpoints") or [] if isinstance(ep, dict)]
     schema_arg = sys.argv[3] if len(sys.argv) > 3 else ""
     has_page = len(sys.argv) > 4 and sys.argv[4] == "1"
-    app = json.loads(sys.argv[5]) if len(sys.argv) > 5 and sys.argv[5] else {"tables": {}, "endpoints": []}
+    app_text = _arg_text(sys.argv[5]) if len(sys.argv) > 5 and sys.argv[5] else ""
+    app = json.loads(app_text) if app_text else {"tables": {}, "endpoints": []}
     tables = app.get("tables") or {}
     flow = {"registered": None, "logged_in": None, "token": False}
+    SPEC = bool(contract.get("spec"))  # 11 Dec: a written specification's statuses, shapes and errors are checked
+    ERROR_KEY = contract.get("error_key") or "error"
+
+    def said(ep, kind):
+        """The document's error case of this kind for the endpoint: {"status", "message", "limit"?} or None."""
+        return next((m for m in ep.get("messages") or [] if isinstance(m, dict) and m.get("kind") == kind), None)
+
+    def message_problem(resp, case):
+        """The error body does not carry the document's message (the instructor's tests compare it)."""
+        if not case or not case.get("message"):
+            return None
+        try:
+            got = resp.json()
+        except Exception:
+            got = None
+        text = got.get(ERROR_KEY) if isinstance(got, dict) else None
+        if text is None and isinstance(got, dict):
+            text = got.get("detail")
+        if str(text or "").strip() != case["message"]:
+            return f"hata mesajı belgedeki gibi değil: {str(text)[:80]!r} (belge: {case['message']!r})"
+        return None
 
     def rkey(method, path):
         parts = ["{}" if p.startswith(("{", ":")) else p.lower() for p in str(path or "").strip().strip("/").split("/") if p]
@@ -334,7 +363,68 @@ try:
                 error = "başka kullanıcının eklediği kayıt üzerinde işlem yapılamıyor (" + str(code) + "): " + detail
             else:
                 error = "gerçek kayıt id'siyle " + str(code) + " döndü: " + detail
+        if SPEC and ok and code < 300 and not ep.get("page"):
+            want = ep.get("status")
+            env = ep.get("envelope")
+            if isinstance(want, int) and method != "GET" and code != want:
+                ok, error = False, "belge " + str(want) + " durum kodu istiyor, " + str(code) + " döndü"
+            elif env and method == "GET" and not (
+                    isinstance(data, dict) and isinstance(data.get(env.get("list")), list)
+                    and (not env.get("count") or isinstance(data.get(env["count"]), int))):
+                ok = False
+                error = ("yanıt belgedeki biçimde değil: {" + ('"' + env["count"] + '": n, ' if env.get("count") else "")
+                         + '"' + str(env.get("list")) + '": [...]} bekleniyordu, gelen: ' + detail[:80])
+        elif SPEC and code == 400 and method in ("POST", "PUT", "PATCH") and not param:
+            ok, error = False, "belgedeki alanlarla gönderilen geçerli istek 400 ile reddedildi: " + detail
         record(ep, code, ok, error, note)
+
+        if SPEC and ok and code < 300 and kind == "create" and method == "POST" and not param:
+            errs = ep.get("errors") or []
+            main_field = (tables.get(table) or {}).get("main")
+            if 409 in errs:  # the document: adding the same thing again is a conflict
+                try:
+                    dup = client.request(method, url, json=body, headers=headers)
+                    if dup.status_code < 300:
+                        record(ep, dup.status_code, False, "aynı kayıt ikinci kez eklenebiliyor (belge 409 istiyor)",
+                               kind="behavior", routes=[[method, path]])
+                    elif dup.status_code < 500 and message_problem(dup, said(ep, "duplicate")):
+                        record(ep, dup.status_code, False, "aynı kayıt: " + message_problem(dup, said(ep, "duplicate")),
+                               kind="behavior", routes=[[method, path]])
+                    elif dup.status_code >= 500:
+                        record(ep, dup.status_code, False, "aynı kaydı tekrar ekleme sunucu hatası verdi: "
+                               + dup.text[:120], kind="behavior", routes=[[method, path]])
+                except Exception:
+                    pass
+            if 400 in errs and main_field and main_field in body:  # the document: an empty value is rejected
+                try:
+                    bad = client.request(method, url, json=dict(body, **{main_field: "   "}), headers=headers)
+                    if bad.status_code < 300:
+                        record(ep, bad.status_code, False, "boş " + main_field + " kabul edildi (belge 400 istiyor)",
+                               kind="behavior", routes=[[method, path]])
+                    elif bad.status_code < 500 and message_problem(bad, said(ep, "empty")):
+                        record(ep, bad.status_code, False, "boş " + main_field + ": " + message_problem(bad, said(ep, "empty")),
+                               kind="behavior", routes=[[method, path]])
+                    elif bad.status_code >= 500:
+                        record(ep, bad.status_code, False, "boş " + main_field + " sunucu hatası verdi: "
+                               + bad.text[:120], kind="behavior", routes=[[method, path]])
+                except Exception:
+                    pass
+            too_long = said(ep, "too_long")
+            if too_long and too_long.get("limit") and main_field and main_field in body:  # "max 200 characters"
+                try:
+                    long = client.request(method, url, json=dict(body, **{main_field: "x" * (int(too_long["limit"]) + 1)}),
+                                          headers=headers)
+                    if long.status_code < 300 or long.status_code >= 500:
+                        record(ep, long.status_code, False, f"{int(too_long['limit']) + 1} karakterlik {main_field} "
+                               f"{'kabul edildi' if long.status_code < 300 else 'sunucu hatası verdi'} (belge "
+                               f"{too_long.get('status', 400)} istiyor)", kind="behavior", routes=[[method, path]])
+                    elif message_problem(long, too_long):
+                        record(ep, long.status_code, False, "uzun " + main_field + ": " + message_problem(long, too_long),
+                               kind="behavior", routes=[[method, path]])
+                except Exception:
+                    pass
+        if SPEC and ok and code < 300 and kind == "search" and table and created.get(table)                 and created[table].get("main") and contains(rows_of(data), created[table]) is False:
+            record(ep, code, False, "eklenen kayıt aramada bulunmuyor", kind="behavior", routes=[[method, path]])
 
         if not ok or code >= 300 or not kind:
             continue
@@ -418,6 +508,32 @@ try:
                     if code2 >= 300:
                         record(ep, code2, False, "iade / iptal edilen kayıt yeniden alınamıyor (" + str(code2) + "): "
                                + text2, kind="behavior", routes=[[method, path], [again["method"], again["path"]]])
+    # 11 Dec: "the 3 most recently added", "sorted alphabetically": with more records than the limit, in mixed order
+    for ep in endpoints if SPEC else []:
+        table = info(ep).get("table")
+        if str(ep.get("method")).upper() != "GET" or has_param(str(ep.get("path"))) or not (ep.get("limit") or ep.get("order") == "main"):
+            continue
+        main_field = (tables.get(table) or {}).get("main")
+        add = next((e for e in endpoints if info(e).get("table") == table and info(e).get("role") == "create"), None)
+        if add is None or not main_field or main_field not in (add.get("request") or []) or is_link_table(table):
+            continue
+        try:
+            headers = headers_for("A")
+            for n in range(int(ep.get("limit") or 1) + 2):
+                word = ("mango", "Apple", "zebra", "banana")[n % 4] + " " + str(len(result["checks"])) + str(n)
+                client.request(add["method"], add["path"], json=dict({f: sample(f) for f in add["request"]}, **{main_field: word}), headers=headers)
+            resp = client.get(ep["path"], headers=headers)
+            rows = rows_of(body_json(resp))
+        except Exception:
+            continue
+        if resp.status_code >= 300 or not isinstance(rows, list):
+            continue
+        route = [["GET", str(ep["path"])]]
+        if ep.get("limit") and len(rows) != int(ep["limit"]):
+            record(ep, resp.status_code, False, f"{len(rows)} kayıt döndü (belge {ep['limit']} istiyor)", kind="behavior", routes=route)
+        names = [str(r.get(main_field) or "").casefold() for r in rows if isinstance(r, dict)]
+        if ep.get("order") == "main" and names != sorted(names):
+            record(ep, resp.status_code, False, "liste alfabetik sıralı değil (belge istiyor)", kind="behavior", routes=route)
     result["flow"] = flow
 
     # Check whether the backend initialized app.db with the tables from the workspace's schema.sql
@@ -520,9 +636,16 @@ def run_smoke_test(workspace_path: Any, contract: Optional[Dict[str, Any]],
                 pass
         target = copy / backend.relative_to(workspace)
         schema_copy = str(copy / schema.relative_to(workspace)) if schema is not None else ""
+        # 11 Dec: the runner, the contract and the app model go through files: on the command line a long
+        # contract went over Windows' 32k limit (WinError 206). exec keeps the -c behaviour (sys.path[0] = cwd).
+        runner_file, contract_file, app_file = Path(tmp) / "runner.py", Path(tmp) / "contract.json", Path(tmp) / "app.json"
+        runner_file.write_text(_RUNNER, encoding="utf-8")
+        contract_file.write_text(json.dumps(contract or {}), encoding="utf-8")
+        app_file.write_text(app_json, encoding="utf-8")
         try:
-            proc = subprocess.run([sys.executable, "-c", _RUNNER, str(target), json.dumps(contract or {}), schema_copy,
-                                   "1" if has_page else "0", app_json],
+            loader = f"exec(compile(open({str(runner_file)!r}, encoding='utf-8').read(), '<smoke>', 'exec'))"
+            proc = subprocess.run([sys.executable, "-c", loader, str(target), "@" + str(contract_file), schema_copy,
+                                   "1" if has_page else "0", ("@" + str(app_file)) if app_json else ""],
                                   cwd=str(target.parent), capture_output=True, text=True,
                                   timeout=timeout, encoding="utf-8", errors="replace")
         except subprocess.TimeoutExpired:

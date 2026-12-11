@@ -109,6 +109,43 @@ TOOL_RULES = {
                  "Never hard-coded sample data."),
     "NO_LOGIN": " This app has no login: do not call current_user and do not send an Authorization header.",
 }
+# 11 Dec: the rules for an app without sign-in (the requirement says "no login") and for a written specification
+# (the instructor's sample brief states its endpoints, status codes, messages and screens)
+NO_LOGIN_RULES = {
+    "BACKEND": ("Start from the BACKEND SKELETON in this task: it already has the imports, CORS, the SQLite "
+                "connection, schema.sql loading, every contract table and GET / serving the page. The app has no "
+                "login. Return the COMPLETE file: keep the skeleton as it is and replace every stub that raises "
+                "HTTPException(501) with real logic. Use only the helpers insert(table, dict) and query(sql, params). "
+                "Return plain dicts or lists of dicts. No SQLAlchemy, no OAuth2 classes, no new imports."),
+    "FRONTEND": ("Write one HTML5 page in {language}, titled with the application's name, using the Frontend "
+                 "agent's ready stylesheet classes (cards, grid, tabs, alerts) that loads and sends ALL data through "
+                 "the shared contract's endpoints with fetch on relative paths (e.g. fetch('/items')), never "
+                 "hard-coded sample data. Use the contract's field names in forms and lists and show success and "
+                 "error messages. The app has no login: no sign-up / log-in form, no Authorization header."),
+}
+SPEC_RULES = {
+    "DATABASE": ("Use SQLite 3 with only CREATE TABLE IF NOT EXISTS and CREATE INDEX statements; no CHECK "
+                 "constraints, triggers or subqueries. Create exactly the tables and columns of the shared contract "
+                 "(the requirement document defines them) and nothing else."),
+    "BACKEND": ("Start from the BACKEND SKELETON in this task: it already has the imports, CORS, the SQLite "
+                "connection, schema.sql loading, the contract tables, the error body format of the document and "
+                "GET / serving the page. Return the COMPLETE file: keep the skeleton as it is and replace every stub "
+                "that raises HTTPException(501) with the logic the SPECIFICATION gives for that endpoint: its exact "
+                "path, success status, response body shape, validation and error cases (raise "
+                "HTTPException(<status>, \"<the document's message>\")). Use only the helpers insert(table, dict) "
+                "and query(sql, params). Return plain dicts or lists of dicts. No SQLAlchemy, no new imports."),
+    "FRONTEND": ("Write one HTML5 page in {language} that does exactly what the SPECIFICATION describes: every "
+                 "page it lists is a section of this one file, switched by a navigation bar whose current link is "
+                 "highlighted; the first page shows when the app opens. Use the document's exact headings, labels, "
+                 "button texts and messages. Call only the contract's endpoints with fetch on the same relative "
+                 "paths (e.g. fetch('/api/books')), read list answers in the shape the document gives, and show "
+                 "every value with textContent, never innerHTML. No sample data."),
+    "TESTING": ("Write concise pytest tests (under 60 lines) with fastapi.testclient.TestClient(app) for the "
+                "endpoints of the API SPECIFICATION: the success case and the error cases it lists, with the status "
+                "codes, messages and response shapes it gives. Make test data unique (uuid) so tests do not collide; each "
+                "test adds the records it checks itself (never relies on another test's records)."),
+}
+LANGUAGE_NAMES = {"en": "English", "tr": "Turkish"}
 
 CATEGORY_RULES = {
     "REQUIREMENTS": "Keep it a concise FastAPI skeleton (under 45 lines) that follows the shared contract.",
@@ -157,8 +194,11 @@ Rules:
   Each task covers ALL features of the requirement for its layer.
 - depends_on lists ids of tasks that must finish first. DATABASE, BACKEND and FRONTEND only need the contract,
   so they have no dependencies. TESTING depends on BACKEND.
-- A "data" app always has users: the contract includes POST /register and POST /login
-  (request: username, password).
+- A "data" app has users: the contract includes POST /register and POST /login (request: username, password),
+  unless the requirement says there is no login / no user accounts; then it has neither.
+- When the requirement itself lists its API endpoints (e.g. "POST /api/books", "GET /api/books?search="), the
+  contract has exactly those methods and paths (keep prefixes such as /api) and no others. Never add a feature
+  the requirement calls out of scope.
 - Every thing the user creates, rates, reviews, books or joins is its own entity with its own table
   (e.g. reviews with rating and comment, enrollments with user_id and class_id). Do not drop features.
 - Every action verb in the requirement (borrow, return, join, attend, book, cancel, rate, comment...) is its own
@@ -172,7 +212,8 @@ Rules:
 - Tables of things a logged-in user creates or joins have a user_id field. The users table has no user_id.
   user_id is never a request field: the backend takes it from the login token.
 - visibility is "shared" when every user sees all rows (books, events, products, recipes) and "private" when
-  each user sees only their own rows (loans, orders, to-dos, notes). label is the table's Turkish name.
+  each user sees only their own rows (loans, orders, to-dos, notes). label is the table's name in the
+  requirement's language.
 - The contract is shared by every agent: 1 to 5 entities, snake_case table and field names, 3 to 10 endpoints
   that cover every feature in the requirement. Every entity users create or change has a POST (or PUT) endpoint,
   every list or search has a GET endpoint. "request" lists the body or query field names, "response" names what comes back.
@@ -319,15 +360,30 @@ class RequirementsAnalyzer:
 
     @staticmethod
     def _tool_rules(tasks: List[Dict[str, Any]], contract: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """A tool's page holds the logic (not a CRUD screen); an app without /login must not ask for a token."""
+        """A tool's page holds the logic (not a CRUD screen); an app without /login must not ask for a token.
+        11 Dec: a written specification gets SPEC_RULES, an app without login NO_LOGIN_RULES (the default rules
+        talk about /register and /login), and the page is written in the requirement's language."""
         if not contract:
             return tasks
         tool = contract.get("kind") == "tool"
         login = any(str(ep.get("path") or "").rstrip("/") == "/login" for ep in contract.get("endpoints") or [])
+        language = (LANGUAGE_NAMES.get(contract.get("lang") or "tr", "Turkish")
+                    if contract.get("spec") or contract.get("kind") != "tool" else "Turkish")
         for task in tasks:
             category = task.get("category")
-            if tool and category == "FRONTEND":
-                task["description"] = task["description"].replace(CATEGORY_RULES["FRONTEND"], TOOL_RULES["FRONTEND"])
+            rule = CATEGORY_RULES.get(category, "")
+            if contract.get("spec") and category in SPEC_RULES:
+                new = SPEC_RULES[category].format(language=language)
+            elif tool and category == "FRONTEND":
+                new = TOOL_RULES["FRONTEND"]
+            elif not login and category in NO_LOGIN_RULES:
+                new = NO_LOGIN_RULES[category].format(language=language)
+            else:
+                new = rule
+            if language != "Turkish":
+                new = new.replace("in Turkish", f"in {language}")
+            if rule and new != rule:
+                task["description"] = task["description"].replace(rule, new)
             if not login and category in ("BACKEND", "FRONTEND", "TESTING"):
                 task["description"] += TOOL_RULES["NO_LOGIN"]
         return tasks

@@ -29,6 +29,7 @@ import copy
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
+from src.master import spec_reader
 from src.master.app_model import (AUTH_TABLES, PRIVATE_TABLES, PUBLIC_LINK_TABLES, STATE_FIELD, STATE_FIELD_NAMES,
                                   build_app_model, ident, is_account_entity, route_key, singular, table_label)
 
@@ -390,7 +391,7 @@ def _own_fields(entity: Dict[str, Any]) -> List[str]:
             and f not in STATE_FIELD_NAMES]
 
 
-def _enrich_fields(contract: Dict[str, Any]):
+def _enrich_fields(contract: Dict[str, Any], text: str = ""):
     model = build_app_model(contract)
     for entity in contract["entities"]:
         table = ident(entity.get("table") or entity.get("name"))
@@ -405,7 +406,8 @@ def _enrich_fields(contract: Dict[str, Any]):
             added.append(name)
         if len(own) < 3:
             for name, kind in DOMAIN_FIELDS.get(table, []):
-                if name not in _field_names(entity):
+                # 11 Dec: only a field the requirement names ("due date"), never one it did not ask for
+                if name not in _field_names(entity) and _named_in(name, text):
                     _add_field(entity, name, kind)
                     added.append(name)
         if not added:
@@ -459,11 +461,17 @@ def _done_flag_to_action(contract: Dict[str, Any]):
                                                    f"mark a {singular(table)} done", None, singular(table).title()))
 
 
-def _complete_data(contract: Dict[str, Any], text: str) -> Optional[Dict[str, Any]]:
-    _ensure_auth(contract)
-    _personal_tables(contract, text)
+def _complete_data(contract: Dict[str, Any], text: str, no_auth: bool = False) -> Optional[Dict[str, Any]]:
+    # 11 Dec: "No authentication is required" / "giriş yapmadan" means no sign-in screen, whatever the planner wrote
+    if no_auth:
+        _drop_auth(contract)
+        for entity in contract["entities"]:  # nobody signs in, so nothing belongs to one user
+            entity["visibility"] = "shared"
+    else:
+        _ensure_auth(contract)
+        _personal_tables(contract, text)
     _done_flag_to_action(contract)
-    _enrich_fields(contract)
+    _enrich_fields(contract, text)
     additions = _requirement_links(contract, text)
     model = build_app_model(contract)
     if not model.tables:
@@ -526,26 +534,162 @@ def _complete_tool(contract: Dict[str, Any], text: str) -> Dict[str, Any]:
     return contract
 
 
+# ------------------------------------------------------------------ written specifications
+# 11 Dec: the instructor's sample brief states its API ("POST /api/books", "GET /api/books?search=<text>",
+# "GET /api/books/recent") with status codes, bodies and messages. Then the contract is exactly that API:
+# the document's paths (prefix kept), its request fields, nothing added (no sign-in unless the document has
+# it, no extra fields, no borrow / delete / edit), and per endpoint what the document says about it.
+QUERY_ONLY = ("search", "q", "query", "filter", "keyword", "term", "page", "limit", "offset", "sort", "order")
+SPEC_ENDPOINT_KEYS = ("status", "errors", "envelope", "messages", "done_body", "example", "order", "limit", "spec")
+
+
+def _stripped_key(method: Any, path: Any) -> Tuple[str, str]:
+    m, p = route_key(method, path)
+    segs = [s for s in p.strip("/").split("/") if s]
+    while segs and segs[0] in ("api", "v1", "v2"):
+        segs = segs[1:]
+    return m, "/" + "/".join(segs)
+
+
+def _planner_match(spec_ep: Dict[str, Any], planner: List[Dict[str, Any]]) -> Dict[str, Any]:
+    key = route_key(spec_ep["method"], spec_ep["path"])
+    for ep in planner:
+        if route_key(ep.get("method"), ep.get("path")) == key:
+            return ep
+    stripped = _stripped_key(spec_ep["method"], spec_ep["path"])
+    for ep in planner:
+        if _stripped_key(ep.get("method"), ep.get("path")) == stripped:
+            return ep
+    return {}
+
+
+def _named_in(name: str, text: str) -> bool:
+    """The field name (or its words: created_at -> 'created at') appears in the text."""
+    folded = fold(text)
+    return bool(re.search(r"\b" + re.escape(name) + r"\b", folded)
+                or re.search(r"\b" + re.escape(name.replace("_", " ")) + r"\b", folded))
+
+
+def _english_labels(contract: Dict[str, Any]):
+    """An English requirement gets English names on the page (the planner is told to write Turkish labels)."""
+    for entity in contract.get("entities") or []:
+        table = ident(entity.get("table") or entity.get("name"))
+        entity["label"] = table.replace("_", " ").capitalize()
+        for field in entity.get("fields") or []:
+            if isinstance(field, dict):
+                field.pop("label", None)
+
+
+def _guess_type(name: str) -> str:
+    if name == "id" or name.endswith("_id") or name in ("count", "quantity", "year", "age", "capacity", "stock"):
+        return "integer"
+    if name in ("price", "amount", "total", "rating", "score_avg"):
+        return "real"
+    return "text"
+
+
+def _complete_from_spec(contract: Dict[str, Any], spec: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    planner = contract["endpoints"]
+    endpoints = []
+    for sep in spec["endpoints"]:
+        match = _planner_match(sep, planner)
+        is_list = sep["method"] == "GET" and not sep["path"].rstrip("/").endswith("}")
+        request = list(sep.get("request") or []) or [str(r) for r in match.get("request") or [] if isinstance(r, str)]
+        if sep["method"] == "GET":
+            request = list(sep.get("query") or []) or [r for r in request if ident(r) in QUERY_ONLY]
+        description = str(match.get("description") or "").strip() or f"{sep['method']} {sep['path']}"
+        ep = _endpoint(sep["method"], sep["path"], description, request, match.get("response"))
+        for key in SPEC_ENDPOINT_KEYS:
+            if sep.get(key):
+                ep[key] = sep[key]
+        ep["_fields"] = [f for f in sep.get("response_fields") or []]
+        ep["_list"] = is_list
+        endpoints.append(ep)
+    contract["endpoints"] = endpoints
+    model = build_app_model(contract)
+    if not model.tables:
+        return None
+    # the planner's entities for the tables the document's endpoints use, with the fields the document shows
+    contract["entities"] = [e for e in contract["entities"] if ident(e.get("table") or e.get("name")) in model.tables]
+    for table in model.tables:
+        entity = _entity(contract, table)
+        if entity is None:
+            entity = {"name": singular(table).title(), "table": table, "fields": []}
+            contract["entities"].append(entity)
+        # a field the planner added that the document never names (author, isbn in an out-of-scope list) goes
+        entity["fields"] = [f for f in entity["fields"] if isinstance(f, dict)
+                            and (ident(f.get("name")) == "id" or _named_in(ident(f.get("name")), spec["scope_text"]))]
+        known = {ident(f.get("name")): f.get("type") for f in entity["fields"]}
+        for ep in endpoints:
+            found = model.endpoint(ep["method"], ep["path"]) or {}
+            if found.get("table") != table:
+                continue
+            body = [] if ep["method"] == "GET" else [ident(r) for r in ep.get("request") or []]
+            for name in body + [ident(f) for f in ep["_fields"]]:
+                if name and name != "id" and name not in known:
+                    entity["fields"].append({"name": name, "type": _guess_type(name)})
+                    known[name] = _guess_type(name)
+            if not ep.get("response"):
+                title = singular(table).title()
+                ep["response"] = f"list of {title}" if ep["_list"] else title
+        if not any(ident(f.get("name")) == "id" for f in entity["fields"] if isinstance(f, dict)):
+            entity["fields"].insert(0, {"name": "id", "type": "integer"})
+    for ep in endpoints:
+        ep.pop("_fields", None)
+        ep.pop("_list", None)
+    _declare(contract)
+    return contract
+
+
+def strip_spec_details(contract: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The contract the agents get in their context: without the document excerpts (they get the whole
+    document in the task description instead, and their context JSON is cut at 4000-6000 characters)."""
+    if not isinstance(contract, dict) or not contract.get("spec"):
+        return contract
+    out = copy.deepcopy(contract)
+    for ep in out.get("endpoints") or []:
+        if isinstance(ep, dict):
+            ep.pop("spec", None)
+    return out
+
+
 # ------------------------------------------------------------------ public
 def complete_contract(contract: Optional[Dict[str, Any]], requirement: str = "",
                       title: str = "") -> Optional[Dict[str, Any]]:
     """The planner's (normalised) contract made complete for the requirement; None when it has nothing to
-    store and is not a tool. The input is not changed."""
+    store and is not a tool. The input is not changed.
+
+    11 Dec: words in the requirement's out-of-scope part never add anything, "no login" removes sign-in,
+    and a requirement that states its endpoints gets exactly those (spec mode, see _complete_from_spec)."""
     contract = copy.deepcopy(contract) if isinstance(contract, dict) else {}
     contract["entities"] = [e for e in contract.get("entities") or [] if isinstance(e, dict)]
     for entity in contract["entities"]:
         entity["fields"] = [f if isinstance(f, dict) else {"name": ident(f), "type": "text"}
                             for f in entity.get("fields") or [] if isinstance(f, dict) or ident(f) != "field"]
     contract["endpoints"] = [ep for ep in contract.get("endpoints") or [] if isinstance(ep, dict)]
-    text = fold(f"{title} {requirement}")
-    kind = decide_kind(contract.get("kind"), text)
-    done = _complete_tool(contract, text) if kind == "tool" else _complete_data(contract, text)
+    spec = spec_reader.read_spec(requirement)
+    text = fold(f"{title} {spec['scope_text']}")
+    if spec["is_spec"]:
+        kind = "data"
+        done = _complete_from_spec(contract, spec)
+    else:
+        kind = decide_kind(contract.get("kind"), text)
+        # 11 Dec: sign-in only when the requirement needs it (spec_reader.wants_auth), never by default
+        done = (_complete_tool(contract, text) if kind == "tool" else
+                _complete_data(contract, text, not spec_reader.wants_auth(f"{title}\n{requirement}")))
     if done is None:
         return None
     done["kind"] = kind
     out = {"kind": kind, "entities": done["entities"], "endpoints": done["endpoints"]}
     if contract.get("rules"):
         out["rules"] = list(contract["rules"])
+    out["lang"] = spec["lang"]
+    if spec["lang"] == "en" and kind != "tool":  # 11 Dec: English names for an English app (tool pages are Turkish)
+        _english_labels(out)
+    if spec["is_spec"]:
+        out["spec"] = True
+        if spec["error_key"]:
+            out["error_key"] = spec["error_key"]
     return out
 
 

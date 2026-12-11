@@ -71,13 +71,26 @@ class TestKindDecision(unittest.TestCase):
 class TestContractCompletion(unittest.TestCase):
 
     def test_todo_is_private_with_a_complete_button(self):
-        c = fallback_contract("Yapılacaklar listesi uygulaması, görevler tamamlandı olarak işaretlensin",
+        # 11 Dec: sign-in only when asked for: a personal list ("kişisel", "görevlerim") has accounts
+        c = fallback_contract("Kişisel yapılacaklar listesi, görevler tamamlandı olarak işaretlensin",
                               "Yapılacaklar")
         self.assertEqual(c["kind"], "data")
         self.assertEqual(tables(c)["tasks"]["visibility"], "private")
         self.assertIn("POST /tasks/{id}/complete", routes(c))
         self.assertIn("POST /register", routes(c))
         self.assertIn("POST /login", routes(c))
+
+    def test_plain_todo_has_no_sign_in(self):
+        # 11 Dec ("ne isteniyorsa onu yapsın"): a to-do list nobody asked accounts for is one shared list
+        c = fallback_contract("Yapılacaklar listesi uygulaması, görevler tamamlandı olarak işaretlensin",
+                              "Yapılacaklar")
+        self.assertEqual(tables(c)["tasks"]["visibility"], "shared")
+        self.assertIn("POST /tasks/{id}/complete", routes(c))
+        self.assertNotIn("POST /register", routes(c))
+        self.assertNotIn("POST /login", routes(c))
+        code = scaffold.complete_backend(c)
+        self.assertNotIn("def register(", code)
+        self.assertNotIn("def current_user(", code)
 
     def test_planner_done_flag_becomes_an_action_and_input_is_not_changed(self):
         planner = {"kind": "data",
@@ -352,7 +365,7 @@ class TestSafetyNet(unittest.TestCase):
 
     def test_master_plumbing_survives_a_foreign_users_table(self):
         # 4 Dec e2e: the Database agent's template made users(email NOT NULL, no username): /register was 500
-        todo = fallback_contract("Yapılacaklar", "Yapılacaklar")
+        todo = fallback_contract("Kişisel yapılacaklar", "Yapılacaklar")  # with sign-in
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, "schema.sql").write_text(
                 "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL,"
@@ -383,6 +396,18 @@ class TestTestingOutputGuard(unittest.TestCase):
         err = check_testing_output("TESTING", self.REMOTE, files)
         self.assertIn("CONTRACT_VIOLATION", err)
         self.assertIn("test_*.py", err)
+
+    def test_template_tests_that_never_call_the_app_are_not_counted(self):
+        # 11 Dec: an agent's template (asserts on literal dicts) passed 3/3 and the app looked tested
+        import tempfile
+        from pathlib import Path
+        from src.master import generated_tests
+        ws = Path(tempfile.mkdtemp())
+        (ws / "test_task_qa_1.py").write_text(
+            "def test_health():\n    assert {'status': 'HEALTHY'}['status'] == 'HEALTHY'\n", encoding="utf-8")
+        result = generated_tests.run_generated_tests(ws)
+        self.assertEqual(result["status"], "SKIPPED")
+        self.assertIn("şablon", result["reason"])
 
     def test_test_files_pass_and_other_cases_are_untouched(self):
         for name in ("test_task_qa_1.py", "tests/test_api.py", "api_test.py", "src\\generated\\Test_Books.py"):

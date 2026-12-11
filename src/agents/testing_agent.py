@@ -176,6 +176,7 @@ KNOWN_IMPORTS = {
     "TestClient": "from fastapi.testclient import TestClient",
     "date": "from datetime import date",
     "timedelta": "from datetime import timedelta",
+    "timezone": "from datetime import timezone",  # 11 Dec: datetime.now(timezone.utc) in the library run
 }
 # `datetime.now()` needs the class, `datetime.date.today()` the module
 _DATETIME_CLASS_ATTRS = {"now", "utcnow", "today", "fromisoformat", "strptime", "fromtimestamp", "combine", "min", "max"}
@@ -592,6 +593,12 @@ def _expected_codes(compare: ast.Compare) -> Optional[set]:
     return None
 
 
+def is_spec(task: Dict[str, Any]) -> bool:
+    """11 Dec: the Master marks a contract read from a written specification with "spec": true."""
+    contract = (task.get("context_artifacts") or {}).get("shared_contract")
+    return isinstance(contract, dict) and bool(contract.get("spec"))
+
+
 def find_wrong_status_expectations(code: str, schemas: Dict[Tuple[str, str], Dict[str, Any]],
                                    auth: bool = False) -> List[str]:
     """
@@ -896,7 +903,10 @@ class TestingAgent(BaseAgent):
                     if off_contract:
                         raise ModelOutputError(
                             "Testler sözleşmede olmayan uç noktaları çağırıyor: " + ", ".join(off_contract))
-                    wrong_expectations = find_wrong_status_expectations(code, schemas, auth=bool(auth_paths(endpoints)))
+                    # 11 Dec: a written specification defines its own error cases (400 for an empty title,
+                    # 409 for a duplicate) that a valid-typed body can trigger; only the contract's own rules apply
+                    wrong_expectations = [] if is_spec(task) else find_wrong_status_expectations(
+                        code, schemas, auth=bool(auth_paths(endpoints)))
                     if wrong_expectations:
                         raise ModelOutputError(
                             "Testlerin durum kodu beklentisi sözleşmeye uymuyor: " + "; ".join(wrong_expectations))
@@ -1023,7 +1033,16 @@ class TestingAgent(BaseAgent):
         )
         paths = auth_paths(endpoints)
         domain = {k: s for k, s in schemas.items() if not (paths and _is_auth_or_public(k[1], paths))}
-        if schemas:
+        if schemas and is_spec(task):
+            rules += (
+                "STATUS CODES AND BODIES: follow the API SPECIFICATION in the task description exactly - the\n"
+                "success status it gives (e.g. 201 on create), each error case it lists with its status and\n"
+                "error body, and the response shape of lists (e.g. data['books'] and data['count']).\n"
+                "Use a unique value (uuid) in each created record so a duplicate check does not fail other tests.\n"
+                "Each test creates the records it checks itself (e.g. add 3 records before expecting a list of 3);\n"
+                "never rely on records another test made, and compare error messages exactly as the document writes them.\n"
+            )
+        elif schemas:
             rules += (
                 "STATUS CODES:\n"
                 "- A valid request sends EVERY field of the valid body above with the same value types;\n"
