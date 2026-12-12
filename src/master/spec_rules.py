@@ -479,6 +479,43 @@ def read_defaults(text: str, contract: Optional[Dict[str, Any]]) -> Dict[str, Di
     return out
 
 
+# 12 Dec: "I want to see my expenses and their total", "ortalaması gösterilsin": a line under the list
+_SUM = re.compile(r"\b(?:totals?|sum|summed|toplam\w*)\b(?! (?:number|count|sayi\w*|kac|adet\w*))")
+_AVERAGE = re.compile(r"\b(?:averages?|mean|ortalama\w*)\b")
+_ADDS_UP = ("amount", "tutar", "total", "price", "fiyat", "cost", "expense", "income", "salary", "maas", "fee", "ucret", "calories", "kalori",
+            "distance", "mesafe", "duration", "sure", "hours", "minutes")
+_ONLY_AVERAGES = ("score", "grade", "rating", "puan", "points", "weight")
+
+
+def read_totals(text: str, contract: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The sums / averages a plain requirement asks for: [{"table": "expenses", "field": "amount", "op": "sum"}].
+    (A document with endpoints states its own: {"expenses": [...], "total": 12.5}.)"""
+    if not isinstance(contract, dict) or contract.get("spec"):
+        return []
+    model, fields, out = build_app_model(contract), _fields(contract), []
+    listed = {ep.get("table") for ep in model.endpoints if ep.get("role") in ("list", "search", "mine")}
+    numbers = {t: [n for n, (kind, _) in names.items() if kind in NUMERIC and not n.endswith("_id") and n not in ("year", "age")]
+               for t, names in fields.items() if t in listed}
+    for clause in _clauses(text):
+        folded = fold(clause)
+        for op, words in (("sum", _SUM), ("avg", _AVERAGE)):
+            m = words.search(folded)
+            if not m or re.search(r"\b(?:toplamaz|toplama|toplamda|toplanti\w*)\b", m.group(0)):
+                continue
+            found = [(t, n) for t, names in numbers.items() for n in names if fields[t][n][1].search(folded)]
+            if not found:
+                found = [(t, n) for t, names in numbers.items() for n in names if n in _ADDS_UP or n.split("_")[-1] in _ADDS_UP
+                         or op == "avg" and n in _ONLY_AVERAGES]
+                named = [(t, n) for t, n in found if re.search(r"\b" + re.escape(singular(t).replace("_", " ")), folded)
+                         or any(len(w) > 3 and w in folded for w in [fold(singular_tr(model.tables[t]["label"] or ""))])]
+                found = named or (found if len({t for t, _ in found}) == 1 else [])
+            for table, field in found[:1]:
+                if any(o["table"] == table and o["op"] == op for o in out) or op == "sum" and field.startswith("total"):
+                    continue
+                out.append({"table": table, "field": field, "op": op})
+    return out
+
+
 def read_limits(text: str, contract: Optional[Dict[str, Any]], status: int = 409) -> List[Dict[str, Any]]:
     """"A member can borrow at most 3 books at a time": how many active rows of a link table a user may have."""
     if not isinstance(contract, dict):

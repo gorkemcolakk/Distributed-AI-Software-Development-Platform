@@ -19,6 +19,7 @@ from src.agents.testing_agent import TestingAgent, find_auth_problems, task_auth
 from src.agents.api_contract import contract_endpoints
 from src.master.spec_reader import scope_text
 from src.master import browser_check, page_scaffold, scaffold, smoke_test, spec_reader
+from src.master.page_scaffold import page_skeleton
 from src.master.contract_completion import complete_contract, fallback_contract, strip_spec_details
 from tests import spec_documents as docs
 
@@ -847,6 +848,16 @@ POST /api/tasks {"title": "a", "dueDate": "2026-01-01"} -> 201 {"id": 1, "title"
                                      "Aynı araç aynı tarihlerde iki kez kiralanamasın.")
         self.assertEqual([g["kind"] for g in contract["guards"]], ["overlap"])
         self.assertEqual(smoke_test.run_smoke_test(self.folder(contract), contract)["status"], "PASSED")
+
+    def test_the_total_and_the_average_a_requirement_asks_for(self):
+        expenses = ([("expenses", [("amount", "real"), ("category", "text")])], [("POST", "/expenses", ["amount", "category"]), ("GET", "/expenses", [])])
+        for text, op, shown in (("Expense tracker, no login. I want to see my expenses and their total.", "sum", "Total: "),
+                                ("Harcama takip, giriş yok. Harcamaların ortalamasını göreyim.", "avg", "Ortalama: ")):
+            contract = self.finished(*expenses, text)
+            self.assertEqual(contract["totals"], [{"table": "expenses", "field": "amount", "op": op}])
+            self.assertIn(f'"label": "{shown}"', page_skeleton(contract, "Harcama", text))
+        for text in ("Total number of expenses is shown.", "Toplantı harcamaları eklensin."):
+            self.assertNotIn("totals", self.finished(*expenses, text))
 
     def test_out_of_scope_and_the_stated_message(self):
         contract = fallback_contract("Book inventory. No logins are needed.\nFR-1 The user can add a book with title and author.\n"

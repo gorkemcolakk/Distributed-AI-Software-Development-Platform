@@ -1018,6 +1018,9 @@ def complete_contract(contract: Optional[Dict[str, Any]], requirement: str = "",
         roles = read_roles(requirement, out)
         if roles:
             out["roles"] = roles
+        totals = spec_rules.read_totals(requirement, out)
+        if totals:
+            out["totals"] = totals
         guards = spec_rules.read_guards(requirement, out)
         if guards:
             out["guards"] = guards

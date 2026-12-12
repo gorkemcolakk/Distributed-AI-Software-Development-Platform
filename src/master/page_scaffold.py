@@ -226,7 +226,8 @@ def _page_model(contract: Dict[str, Any]) -> Dict[str, Any]:
         eps[f"{ep['method']} {ep['path']}"] = {"role": role, "table": ep.get("table"), "home": home,
                                                "link": ep.get("link"), "label": endpoint_label(model, ep),
                                                "done": done, "exclusive": exclusive, "fk": ep.get("fk")}
-    return {"tables": tables, "eps": eps, "fields": fields, "kind": contract.get("kind") or "data",
+    totals = [dict(t, label=("Toplam: " if t["op"] == "sum" else "Ortalama: ")) for t in contract.get("totals") or []]
+    return {"tables": tables, "eps": eps, "fields": fields, "totals": totals, "kind": contract.get("kind") or "data",
             "inactive": list(INACTIVE_STATES)}
 
 
@@ -519,6 +520,11 @@ function showList(list, rows, query) {
     return;
   }
   list.ul.replaceChildren(...rows.map(r => rowView(r, list.actions, list.home)));
+  for (const t of (MODEL.totals || []).filter(t => t.table === list.home && rows.length)) {  // "harcamaların toplamı"
+    const all = rows.map(r => r[t.field]).filter(v => v !== null && v !== undefined && v !== "").map(Number);
+    const sum = all.reduce((a, b) => a + b, 0);
+    list.ul.append(el("li", { className: "total", textContent: t.label + Math.round((t.op === "sum" ? sum : sum / (all.length || 1)) * 100) / 100 }));
+  }
   if (!rows.length) list.ul.append(el("li", { className: "meta", textContent: query ? "Sonuç yok." : "Henüz kayıt yok." }));
 }
 async function loadList(list, query) { showList(list, await fetchList(list, query), query); }

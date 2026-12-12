@@ -174,7 +174,9 @@ def spec_views(contract: Dict[str, Any]) -> Dict[str, Any]:
     # "Günlük ücret" for gunluk_ucret, also for what only the form asks for
     turkish = {f: field_label(f) for f in {*(x for names in fields_of.values() for x in names),
                                           *(x for ep in raw.values() for x in ep.get("request") or [] if isinstance(x, str))}}
-    return {"views": views, "rows": rows, "fields": fields_of, "types": _field_types(contract), "texts": t,
+    words = {"sum": "Total", "avg": "Average"} if lang == "en" else {"sum": "Toplam", "avg": "Ortalama"}
+    totals = [dict(x, label=words[x["op"]] + ": ") for x in contract.get("totals") or []]
+    return {"views": views, "rows": rows, "totals": totals, "fields": fields_of, "types": _field_types(contract), "texts": t,
             "error_key": contract.get("error_key") or "error", "envelopes": envelopes, "auth": auth, "links": links,
             "options": options, "long": list(LONG_TEXT), "main": {t_: i["main"] for t_, i in model.tables.items()},
             "own": contract.get("names") or {}, "names": EN_NAMES if lang == "en" else turkish, "values": EN_VALUES if lang == "en" else {}}
@@ -433,7 +435,12 @@ function editRow(li, table, row, act, reload) {
   li.appendChild(form);
 }
 
-function totals(list, data, path) {  // {"expenses": [...], "total": 12.5}
+function totals(list, data, path, table, rows) {  // {"expenses": [...], "total": 12.5}
+  (APP.totals || []).filter(t => t.table === table).forEach(t => {  // a plain "I want to see the total"
+    const all = rows.map(r => r[t.field]).filter(v => v !== null && v !== undefined && v !== "").map(Number);
+    const sum = all.reduce((a, b) => a + b, 0);
+    list.appendChild(el("li", { class: "total" }, t.label + Math.round((t.op === "sum" ? sum : sum / (all.length || 1)) * 100) / 100));
+  });
   const env = APP.envelopes[path];
   Object.keys((env && env.sums) || {}).forEach(k => {
     if (data && data[k] !== undefined) list.appendChild(el("li", {}, label(k) + ": " + data[k]));
@@ -445,7 +452,7 @@ async function loadList(path, table, list, msg, source) {
   const rows = rowsOf(r.data, source || path);
   await loadRefs(APP.fields[table] || []);
   renderRows(list, table, rows, () => loadList(path, table, list, msg, source));
-  if (rows.length) totals(list, r.data, source || path);
+  if (rows.length) totals(list, r.data, source || path, table, rows);
   if (!rows.length) list.appendChild(el("li", { class: "meta" }, T.empty));
   return rows;
 }
@@ -503,7 +510,7 @@ function viewSearch(v, box) {
     const rows = rowsOf(r.data, v.path);
     await loadRefs(APP.fields[v.table] || []);
     renderRows(list, v.table, rows, run);
-    if (rows.length) totals(list, r.data, v.path);
+    if (rows.length) totals(list, r.data, v.path, v.table, rows);
     msg.className = "msg ok";
     msg.textContent = rows.length === 0 ? v.none : rows.length === 1 ? v.found_one : v.found.replace("{n}", rows.length);
   }
