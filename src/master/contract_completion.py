@@ -31,7 +31,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from src.master import spec_reader, spec_rules
 from src.master.app_model import (AUTH_TABLES, LOGIN_SEGMENTS, PASSWORD_FIELDS, PREFIX_SEGMENTS, REGISTER_SEGMENTS, PRIVATE_TABLES, PUBLIC_LINK_TABLES, STATE_FIELD, STATE_FIELD_NAMES,
-                                  build_app_model, ident, is_account_entity, password_field, repeats_password, route_key, singular, table_label)
+                                  build_app_model, ident, is_account_entity, password_field, repeats_password, route_key, RESERVED, SAFE_FIELDS, safe_field, safe_table, singular, table_label)
 
 MAX_ENTITIES = 6          # 5 from the planner + one the requirement's words need (loans, reviews...)
 MAX_ENDPOINTS = 12        # besides POST /register and POST /login
@@ -88,6 +88,10 @@ JOIN_WORDS = _words(r"katil\w*", r"join\w*", r"attend\w*", r"enrol\w*", r"abone 
 ENROLL_WORDS = _words(r"(?:kurs|ders|etkinli|egitim|atolye|seminer|turnuva|kulub|kulup)\w* (?:kaydol\w*|kayit ol\w*)", r"enrol\w*")
 CAPACITY_WORDS = _words(r"kontenjan\w*", r"kapasite\w*", r"capacity", r"capacities")
 ORDER_WORDS = _words(r"siparis\w*", r"satin al\w*", r"(?<!in )(?<!alphabetical )orders?(?! (?:to|by))", r"purchase\w*", r"buy")
+# 12 Dec: "başlangıç ve bitiş tarihi girsin", "with start and end dates", "check-in and check-out"
+PERIOD_WORDS = re.compile(r"\bbaslangic\w*\b.{0,30}\bbitis\w*|\bstart(?:ing|s)?\b.{0,30}\bend(?:ing|s)?\b|\bcheck.?in\b.{0,30}\bcheck.?out\b"
+                          r"|\btarih aralig\w*|\bdate range|\bbetween (?:two )?dates\b|\bfrom date\b.{0,20}\bto date\b|\bgiris\b.{0,10}\bcikis tarih\w*")
+LEAVE_WORDS = _words(r"leaves?", r"left", r"exits?", r"checks? out", r"ayril\w*", r"cikis yap\w*", r"cikar\w*", r"cikinca", r"ciksin")
 CANCEL_WORDS = _words(r"iptal\w*", r"vazgec\w*", r"cancel\w*")
 COMPLETE_WORDS = _words(r"tamamla\w*", r"bitir\w*", r"bitti\w*", r"yapildi\w*", r"complete\w*", r"done",
                         r"mark\w* as")
@@ -312,6 +316,11 @@ def _action_endpoints(model, text: str) -> List[Tuple[int, Dict[str, Any]]]:
                 additions.append((4, _endpoint("POST", f"/{table}/{{id}}/return", f"return a {singular(table)}",
                                                None, singular(table).title())))
                 closed.add(table)
+    table = _main_shared_table(model)
+    if LEAVE_WORDS.search(text) and len([t for t, i in model.tables.items() if not i["is_link"]]) == 1 and not any(
+            i["is_link"] for i in model.tables.values()) and not any(
+            ep.get("role") in ("delete", "close", "state") for ep in model.endpoints):
+        additions.append((4, _endpoint("DELETE", f"/{table}/{{id}}", f"the {singular(table)} leaves")))  # 12 Dec: a car park
     if CANCEL_WORDS.search(text):
         candidates = [t for t, i in model.tables.items() if i["membership"] and t not in closed]
         candidates += [t for t in BOOKING_TABLES if t in model.tables and t not in closed and t not in candidates
@@ -423,7 +432,8 @@ def _enrich_fields(contract: Dict[str, Any], text: str = ""):
         if len(own) < 3:
             for name, kind in DOMAIN_FIELDS.get(table, []):
                 # 11 Dec: only a field the requirement names ("due date"), never one it did not ask for
-                if name not in _field_names(entity) and _named_in(name, text):
+                if name not in _field_names(entity) and _named_in(name, text) and not any(
+                        name in x.split("_") for x in own):  # not "plate" next to plate_number
                     _add_field(entity, name, kind)
                     added.append(name)
         if CAPACITY_WORDS.search(text) and table == _main_shared_table(model) and not any(
@@ -503,8 +513,28 @@ def _complete_data(contract: Dict[str, Any], text: str, no_auth: bool = False) -
     _cap(contract, _action_endpoints(model, text))
     model = build_app_model(contract)
     _searchable(contract, model, text)
+    _period_fields(contract, text)
     _declare(contract)
     return contract
+
+
+def _period_fields(contract: Dict[str, Any], text: str):
+    """12 Dec: a rental / booking "with start and end date" keeps both dates, so two of them can be compared."""
+    if not PERIOD_WORDS.search(text):
+        return
+    model = build_app_model(contract)
+    if any(a in i["fields"] and b in i["fields"] for i in model.tables.values() for a, b in spec_rules.PERIODS):
+        return
+    table = next((t for t in ("rentals", "reservations", "bookings") if t in model.tables and model.tables[t]["links"]), None)
+    entity = _entity(contract, table) if table else None
+    if entity is None:
+        return
+    for name in ("start_date", "end_date"):
+        _add_field(entity, name, "text")
+    for ep in contract["endpoints"]:
+        found = model.endpoint(ep.get("method"), ep.get("path")) or {}
+        if found.get("role") == "link" and found.get("link") == table or found.get("role") == "create" and found.get("table") == table:
+            ep["request"] = list(dict.fromkeys(list(ep.get("request") or []) + ["start_date", "end_date"]))
 
 
 # ------------------------------------------------------------------ tools
@@ -694,7 +724,7 @@ def _is_personal(table: str, requirement: str) -> bool:
 def _snake(name: Any) -> str:
     """"due_date" for "dueDate", "book_title" for "Book Title"."""
     text = str(name or "")
-    return ident(fold(text if text.isupper() else re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", text)))
+    return safe_field(fold(text if text.isupper() else re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", text)))
 
 
 def _own_names(spec: Dict[str, Any]) -> Dict[str, str]:
@@ -710,13 +740,18 @@ def _own_names(spec: Dict[str, Any]) -> Dict[str, str]:
             names.setdefault(new, key)
         return new
 
+    # ?limit=10&order=desc are the page's questions, not fields, unless a record has a field of that name
+    sent = {str(k).lower() for ep in spec["endpoints"] for part in ("request" if ep.get("method") != "GET" else "", "response_fields", "example")
+            for k in (ep.get(part) or [])}
+
     def record(value: Any) -> Any:
         return {snake(k): record(v) if isinstance(v, dict) else v for k, v in value.items()} if isinstance(value, dict) else value
 
     for ep in spec["endpoints"]:
         for key in ("request", "query", "response_fields"):
             if ep.get(key):
-                ep[key] = [snake(x) for x in ep[key]]
+                asked = key == "query" or (key == "request" and ep.get("method") == "GET")
+                ep[key] = [x if asked and x in ("limit", "order") and x not in sent else snake(x) for x in ep[key]]
         if ep.get("value_types"):
             ep["value_types"] = {snake(k): v for k, v in ep["value_types"].items()}
         if ep.get("example"):
@@ -748,7 +783,7 @@ def _seed_tables(contract: Dict[str, Any], endpoints: List[Dict[str, Any]], auth
         shown = {**{ident(f): _guess_type(ident(f)) for f in ep.get("_fields") or []}, **ep["_types"]}
         nested = len(segs) == 3 and segs[1].startswith(("{", ":")) and not segs[2].startswith(("{", ":"))
         if len(segs) == 1 or (len(segs) == 2 and segs[1].startswith(("{", ":"))):
-            table = ident(segs[0]).replace("-", "_")
+            table = safe_table(segs[0])
         elif nested and ep["method"] in ("GET", "POST") and shown:
             table = ident(segs[2]).replace("-", "_")
             parent = {ident(f) for other in endpoints for f in other.get("_fields") or []
@@ -907,9 +942,20 @@ def complete_contract(contract: Optional[Dict[str, Any]], requirement: str = "",
     contract = copy.deepcopy(contract) if isinstance(contract, dict) else {}
     contract["entities"] = [e for e in contract.get("entities") or [] if isinstance(e, dict)]
     for entity in contract["entities"]:
-        entity["fields"] = [f if isinstance(f, dict) else {"name": ident(f), "type": "text"}
+        entity["fields"] = [dict(f, name=safe_field(f.get("name"))) if isinstance(f, dict) else {"name": safe_field(f), "type": "text"}
                             for f in entity.get("fields") or [] if isinstance(f, dict) or ident(f) != "field"]
+        entity["fields"] = list({f.get("name"): f for f in reversed(entity["fields"])}.values())[::-1]  # "class" next to class_name
+        if entity.get("table") or entity.get("name"):
+            entity["table"] = safe_table(entity.get("table") or entity.get("name"))
     contract["endpoints"] = [ep for ep in contract.get("endpoints") or [] if isinstance(ep, dict)]
+    own = {x["name"] for e in contract["entities"] for x in (e["fields"] if isinstance(e, dict) else []) if x.get("name")}
+    for ep in contract["endpoints"]:
+        if isinstance(ep.get("request"), list):
+            if str(ep.get("method") or "").upper() == "GET":  # ?limit=10 is no field
+                ep["request"] = [x if x in ("limit", "order") and safe_field(x) not in own else
+                                 safe_field(x) if isinstance(x, str) and safe_field(x) != ident(x) else x for x in ep["request"]]
+                continue
+            ep["request"] = [safe_field(x) if isinstance(x, str) and safe_field(x) != ident(x) else x for x in ep["request"]]
     spec = spec_reader.read_spec(requirement)
     text = fold(f"{title} {spec['scope_text']}")
     if spec["is_spec"]:
@@ -922,6 +968,14 @@ def complete_contract(contract: Optional[Dict[str, Any]], requirement: str = "",
                 _complete_data(contract, text, not spec_reader.wants_auth(f"{title}\n{requirement}")))
     if done is None:
         return None
+    if not spec["is_spec"] and kind == "data":  # 12 Dec: "Out of scope: editing books"
+        outside = fold(spec_reader.dropped_text(requirement))
+        banned = [role for role, words in (("update", EDIT_WORDS), ("delete", DELETE_WORDS)) if words.search(outside)
+                  and not words.search(text)]
+        if banned:
+            model = build_app_model(done)
+            done["endpoints"] = [ep for ep in done["endpoints"] if (model.endpoint(ep.get("method"), ep.get("path")) or {}).get("role")
+                                 not in banned]
     done["kind"] = kind
     out = {"kind": kind, "entities": done["entities"], "endpoints": done["endpoints"]}
     if contract.get("rules"):
@@ -937,6 +991,11 @@ def complete_contract(contract: Optional[Dict[str, Any]], requirement: str = "",
                 out["error_flags"] = spec["error_flags"]
         if done.get("auth"):
             out["auth"] = done["auth"]
+        back = {SAFE_FIELDS.get(w, w + "_value"): w for w in RESERVED}  # the client still reads and sends "class"
+        for entity in out["entities"]:
+            for x in entity["fields"]:
+                if isinstance(x, dict) and x.get("name") in back:
+                    contract.setdefault("names", {}).setdefault(x["name"], back[x["name"]])
         if contract.get("names"):
             out["names"] = contract["names"]
     if kind != "tool":  # 12 Dec: "rating between 1 and 5", "at most 3 books": enforced and tried, not only passed on

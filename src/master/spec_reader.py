@@ -121,6 +121,11 @@ def scope_text(text: str) -> str:
     return _split_scope(text)[0]
 
 
+def dropped_text(text: str) -> str:
+    """Only the out-of-scope part."""
+    return _split_scope(text)[1]
+
+
 # 12 Dec: a specification that describes sign-in without naming its addresses still needs it
 _SPEC_AUTH = re.compile(r"\b(?:log ?in|logs in|logged in|sign ?in|signs in|sign ?up|password|authenticat\w*|user accounts?"
                         r"|giris yap\w*|kayit ol\w*|uye ol\w*|oturum ac\w*|parola\w*|sifre\w*)\b")

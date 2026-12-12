@@ -26,7 +26,7 @@ import json
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from src.master.app_model import (ACTIVE_STATE, CLOSE_VERBS, INACTIVE_STATES, IRREGULAR_SINGULARS, password_field, repeats_password, VERB_FIELD_STEMS, AppModel,
+from src.master.app_model import (ACTIVE_STATE, CLOSE_VERBS, INACTIVE_STATES, IRREGULAR_SINGULARS, password_field, repeats_password, safe_field, VERB_FIELD_STEMS, AppModel,
                                   auth_paths, build_app_model, close_label, route_key, singular, state_label, PUBLIC_LINK_TABLES)
 from src.master.spec_rules import _field_pattern, check_source, describe
 
@@ -129,10 +129,10 @@ def _endpoint_parts(contract: Dict[str, Any]) -> List[Dict[str, Any]]:
         if path == "/" or (path.rstrip("/") in signing and method == "POST"):
             continue
         func = _func_name(method, path)
-        params = [p.strip("{}:") for p in path.split("/") if p.startswith(("{", ":"))]
+        params = [safe_field(p.strip("{}:")) for p in path.split("/") if p.startswith(("{", ":"))]
         args = [f"{_ident(p)}: int" for p in params]
         # {bookId} gets the name of its argument, else FastAPI looks for it in the query (422)
-        fastapi_path = "/".join("{" + _ident(p.strip("{}:")) + "}" if p.startswith((":", "{")) else p for p in path.split("/"))
+        fastapi_path = "/".join("{" + safe_field(p.strip("{}:")) + "}" if p.startswith((":", "{")) else p for p in path.split("/"))
         request = [f for f in ep.get("request") or [] if _ident(f) not in [_ident(p) for p in params]]
         model_name, model_src, query_args = None, None, []
         if method in ("POST", "PUT", "PATCH") and request:
@@ -1062,6 +1062,7 @@ def m_list(table: str, authorization: Optional[str], filters: Optional[Dict[str,
     by = str(ask.get("sort") or ask.get("sort_by") or ask.get("order_by") or "")
     down = by.startswith("-") or str(ask.get("order") or ask.get("sort_order") or ask.get("direction") or "").lower() == "desc"
     by = by.lstrip("-")
+    by = by if by in cols else (MASTER_APP.get("columns") or {}).get(by, by)  # ?sort=dueDate
     if by in cols:  # ?sort=price&order=desc
         rows.sort(key=lambda r: (r.get(by) is not None, _m_number(r.get(by)) or 0.0, str(r.get(by) or "").casefold()),
                   reverse=down)
@@ -1348,6 +1349,10 @@ def _m_guards(table: str, data: Dict[str, Any], own_id: Any = None) -> List[Any]
                     raise HTTPException(g["status"], g["message"])
             continue
         if own_id is not None:
+            continue
+        if g["kind"] == "room":  # "the car park has 20 spots"
+            if sum(1 for r in query(f"SELECT * FROM {table}") if _m_active(table, r)) >= g["max"]:
+                raise HTTPException(g["status"], g["message"])
             continue
         thing = _m_row(g["target"], data.get(g["fk"])) or {}
         room = _m_number(thing.get(g["field"]))
@@ -1727,6 +1732,7 @@ def _helpers(model: AppModel) -> str:
     for rule in model.contract.get("checks") or []:
         checks.setdefault(rule["table"], []).append({k: v for k, v in rule.items() if k != "table"})
     runtime["checks"] = checks
+    runtime["columns"] = {str(v): k for k, v in (model.contract.get("names") or {}).items()}
     runtime["limits"] = {x["table"]: x for x in model.contract.get("limits") or []}
     if model.contract.get("roles"):
         runtime["roles"] = {k: model.contract["roles"][k] for k in ("name", "sees_all")}

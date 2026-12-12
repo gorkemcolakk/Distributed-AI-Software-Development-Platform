@@ -777,5 +777,84 @@ class Roles(SpecCase):
         self.assertIn("yalnızca admin", json.dumps(result["checks"], ensure_ascii=False))
 
 
+class PlainRequirements(SpecCase):
+    """What the live planner (qwen2.5:7b) answered on 12 Dec for requirements without any endpoint."""
+
+    def finished(self, entities, endpoints, text):
+        contract = complete_contract({"entities": [{"name": t, "table": t, "fields": [{"name": n, "type": k} for n, k in f]} for t, f in entities],
+                                      "endpoints": [{"method": m, "path": p, "request": r} for m, p, r in endpoints]}, text)
+        result = smoke_test.run_smoke_test(self.folder(contract), contract)
+        self.assertEqual(result["status"], "PASSED", f"{result['reason']} {[c for c in result['checks'] if not c['ok']]}")
+        return contract
+
+    def test_field_and_table_names_that_are_words_of_python_or_sql(self):
+        for word in ("class", "from", "to", "order", "group", "limit", "index", "check", "values", "default", "return", "pass", "2fa"):
+            with self.subTest(field=word):
+                self.finished([("items", [("name", "text"), (word, "text")])],
+                              [("POST", "/items", ["name", word]), ("GET", "/items", []), ("PUT", "/items/{id}", ["name", word])], "Eşya listesi")
+        self.finished([("items", [("name", "text"), ("class", "text"), ("class_name", "text")])],
+                      [("POST", "/items", ["name", "class"]), ("GET", "/items", [])], "Eşya listesi")
+        self.finished([("order", [("name", "text")])], [("POST", "/order", ["name"]), ("GET", "/order", [])], "Liste")
+
+    def test_a_document_keeps_its_own_word(self):
+        contract = self.contract("""Students API. No login.
+POST /api/students {"name": "Ali", "class": "9A", "order": 3} -> 201 {"id": 1, "name": "Ali", "class": "9A", "order": 3}
+400 {"error": "Class is required."}
+GET /api/students?class=9A -> 200 [{"id": 1, "name": "Ali", "class": "9A", "order": 3}]
+Order must be at least 1.""")
+        client = self.client(contract)
+        good = {"name": "Ali", "class": "9A", "order": 3}
+        self.say(client, "POST", "/api/students", 201, good, answer=dict(good, id=1))
+        self.say(client, "POST", "/api/students", 400, dict(good, **{"class": ""}), answer={"error": "Class is required."})
+        self.say(client, "POST", "/api/students", 400, dict(good, order=0))
+        self.assertEqual(len(self.say(client, "GET", "/api/students?class=9A", 200)), 1)
+        self.assertEqual(self.say(client, "GET", "/api/students?class=9B", 200), [])
+
+    def test_sort_by_the_documents_own_spelling(self):
+        client = self.client(self.contract("""Tasks API. No login.
+GET /api/tasks?sort=dueDate&order=desc&limit=5
+200 [{"id": 1, "title": "a", "dueDate": "2026-01-01"}]
+POST /api/tasks {"title": "a", "dueDate": "2026-01-01"} -> 201 {"id": 1, "title": "a", "dueDate": "2026-01-01"}"""))
+        for day in ("2026-01-02", "2026-03-01", "2026-02-01"):
+            self.say(client, "POST", "/api/tasks", 201, {"title": "a", "dueDate": day})
+        rows = self.say(client, "GET", "/api/tasks?sort=dueDate&order=desc&limit=2", 200)
+        self.assertEqual([r["dueDate"] for r in rows], ["2026-03-01", "2026-02-01"])
+
+    def test_turkish_rules_about_english_field_names(self):
+        contract = self.finished(
+            [("students", [("name", "text"), ("number", "text"), ("class", "text")]), ("grades", [("student_id", "integer"), ("subject", "text"), ("score", "integer")])],
+            [("POST", "/students", ["name", "number", "class"]), ("POST", "/grades", ["student_id", "subject", "score"]), ("GET", "/students", []),
+             ("GET", "/grades", ["student_id"])],
+            "Öğrenci not takibi.\n1. Öğrenci eklenebilmeli.\n2. Not 0 ile 100 arasında olmalıdır.\n3. Numara benzersiz olmalıdır.\nKullanıcı girişi gerekmez.")
+        self.assertEqual({(r["table"], r["field"], r["kind"]) for r in contract["checks"]}, {("grades", "score", "range"), ("students", "number", "unique")})
+
+    def test_a_fixed_number_of_places(self):
+        for text, count, message in (
+                ('A parking lot system. The lot has 20 spots. When the lot is full, the system shows "Parking lot is full." When the car leaves, the spot becomes free. No login.',
+                 20, "Parking lot is full."),
+                ('Otopark uygulaması, giriş yok. Otopark 25 araçlık. Yer dolunca "Otopark dolu" mesajı göster. Araç çıkınca yer boşalır.', 25, "Otopark dolu")):
+            contract = self.finished([("cars", [("plate_number", "text")])], [("POST", "/cars", ["plate_number"]), ("GET", "/cars", [])], text)
+            self.assertEqual([(g["kind"], g["max"], g["message"]) for g in contract["guards"]], [("room", count, message)])
+            client = self.client(contract)
+            for n in range(count):
+                self.say(client, "POST", "/cars", 201, {"plate_number": f"34 A {n}"})
+            self.say(client, "POST", "/cars", 409, {"plate_number": "34 Z"}, answer={"detail": message})
+            self.say(client, "DELETE", "/cars/1", 200)
+            self.say(client, "POST", "/cars", 201, {"plate_number": "34 Z"})
+
+    def test_a_rental_with_dates(self):
+        contract = fallback_contract("Araç kiralama uygulaması. Araçlar eklensin. Kullanıcı üye olup araç kiralasın, başlangıç ve bitiş tarihi girsin. "
+                                     "Aynı araç aynı tarihlerde iki kez kiralanamasın.")
+        self.assertEqual([g["kind"] for g in contract["guards"]], ["overlap"])
+        self.assertEqual(smoke_test.run_smoke_test(self.folder(contract), contract)["status"], "PASSED")
+
+    def test_out_of_scope_and_the_stated_message(self):
+        contract = fallback_contract("Book inventory. No logins are needed.\nFR-1 The user can add a book with title and author.\n"
+                                     "FR-2 The title cannot be empty. The system shall display \"Book title is required.\"\n"
+                                     "4. Out of scope\nEditing books, user accounts.")
+        self.assertNotIn("PUT", [e["method"] for e in contract["endpoints"]])
+        self.assertIn("Book title is required.", [r["message"] for r in contract["checks"]])
+
+
 if __name__ == "__main__":
     unittest.main()

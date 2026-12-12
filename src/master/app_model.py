@@ -152,7 +152,9 @@ FIELD_LABELS = {
     "return_date": "İade tarihi", "created_at": "Eklenme", "updated_at": "Güncellenme", "time": "Saat",
     "start_time": "Başlangıç saati", "end_time": "Bitiş saati", "location": "Yer", "place": "Yer",
     "capacity": "Kapasite", "status": "Durum", "state": "Durum", "durum": "Durum", "rating": "Puan",
-    "score": "Skor", "comment": "Yorum", "note": "Not", "notes": "Notlar", "completed": "Tamamlandı",
+    "score": "Skor", "grade": "Not", "class_name": "Sınıf", "class_level": "Sınıf", "group_name": "Grup", "order_no": "Sıra",
+    "from_place": "Nereden", "to_place": "Nereye", "number": "Numara", "student_number": "Öğrenci numarası", "subject": "Ders",
+    "plate_number": "Plaka", "comment": "Yorum", "note": "Not", "notes": "Notlar", "completed": "Tamamlandı",
     "is_completed": "Tamamlandı", "done": "Tamamlandı", "priority": "Öncelik", "species": "Tür", "breed": "Cins",
     "age": "Yaş", "weight": "Kilo", "height": "Boy", "gender": "Cinsiyet", "birth_date": "Doğum tarihi",
     "color": "Renk", "size": "Beden", "brand": "Marka", "model": "Model", "plate": "Plaka",
@@ -207,6 +209,29 @@ ROLE_LABELS = {"create": "Ekle", "list": "Listele", "search": "Ara", "mine": "Be
 
 def ident(name: Any) -> str:
     return re.sub(r"[^a-z0-9_]", "_", str(name or "").strip().lower()).strip("_") or "field"
+
+
+# 12 Dec: a field called "class", "order" or "from" stopped the whole app: it is a word of Python or of SQL there
+RESERVED = frozenset("""and as assert async await break class continue def del elif else except finally for from global if import in is
+lambda nonlocal not or pass raise return try while with yield add all alter autoincrement between case cast check collate commit
+constraint create current_date current_time current_timestamp default deferrable delete distinct drop escape exists foreign group
+having index insert intersect into isnull join limit nothing notnull null on order primary references returning select set table then
+to transaction union unique update using values when where""".split())
+SAFE_FIELDS = {"class": "class_name", "group": "group_name", "order": "order_no", "index": "index_no", "from": "from_place",
+               "to": "to_place", "limit": "limit_value", "table": "table_name", "case": "case_name"}
+
+
+def safe_field(name: Any) -> str:
+    """The column / variable name for a field: "class" becomes class_name, "2fa" f_2fa, the others stay."""
+    name = ident(name)
+    if name in RESERVED:
+        return SAFE_FIELDS.get(name, name + "_value")
+    return "f_" + name if name[:1].isdigit() else name
+
+
+def safe_table(name: Any) -> str:
+    name = ident(name).replace("-", "_")
+    return plural(name) if name in RESERVED else name
 
 
 IDENTITY_FIELDS = {"id", "username", "user_name", "password", "password_hash", "hashed_password", "email",
@@ -512,7 +537,7 @@ class AppModel:
 
     # ------------------------------------------------------------------ tables
     def _add_entity(self, entity: Dict[str, Any], implied: bool = False) -> Optional[Dict[str, Any]]:
-        table = ident(entity.get("table") or entity.get("name"))
+        table = safe_table(entity.get("table") or entity.get("name"))
         names = [f.get("name") if isinstance(f, dict) else f for f in entity.get("fields") or []]
         if not table or (table in AUTH_TABLES and (implied or is_account_entity(table, names))):
             return None
@@ -552,7 +577,7 @@ class AppModel:
                     or str(ep.get("path") or "").rstrip("/") in (self.auth_paths or ()) or self.resolve_table(segs[0])):
                 continue
             if len(segs) == 1 or is_param(segs[1]):
-                table = ident(segs[0]).replace("-", "_")
+                table = safe_table(segs[0])
                 names = fields.setdefault(table, [])
                 if len(segs) > 1 or str(ep.get("method") or "").upper() == "POST":
                     records.add(table)
@@ -626,7 +651,9 @@ class AppModel:
             words = " ".join([table, info["name"].lower()] + [ep.get("verb") or "" for ep in self.endpoints
                                                                 if table in (ep.get("table"), ep.get("link"))])
             info["held_label"] = next((label for word, label in HELD_LABELS if word in words), "kullanımda")
-            info["exclusive"] = info["is_link"] and _contains_any(words, EXCLUSIVE_WORDS)
+            # 12 Dec: with start and end dates the car is free again outside the period; the dates decide (guards)
+            by_dates = any(g.get("kind") == "overlap" and g.get("table") == table for g in self.contract.get("guards") or [])
+            info["exclusive"] = info["is_link"] and not by_dates and _contains_any(words, EXCLUSIVE_WORDS)
             info["membership"] = info["is_link"] and not info["exclusive"] and _contains_any(words, MEMBERSHIP_WORDS)
             if info["declared_visibility"]:
                 info["visibility"] = info["declared_visibility"]

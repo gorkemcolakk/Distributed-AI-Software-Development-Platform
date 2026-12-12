@@ -22,7 +22,7 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from src.master.app_model import FIELD_LABELS, TABLE_LABELS, build_app_model, field_label, humanize, ident, singular, singular_tr
+from src.master.app_model import FIELD_LABELS, RESERVED, SAFE_FIELDS, TABLE_LABELS, build_app_model, field_label, humanize, ident, singular, singular_tr
 from src.master.spec_reader import condensed, fold, scope_text
 
 _WORD_NUMBERS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "ten": 10, "bir": 1, "iki": 2,
@@ -96,10 +96,19 @@ def _clauses(text: str) -> List[str]:
     return [re.sub(r"\s+", " ", p).strip() for p in parts if p.strip()]
 
 
+_ORIGINAL = {SAFE_FIELDS.get(w, w + "_value"): w for w in RESERVED}
+# the words a Turkish requirement uses for a field the planner named in English ("Not 0 ile 100 arasında olmalı")
+_TR_ALSO = {"score": ("not(?:u|lar|lari)?", r"puan\w{0,4}"), "grade": ("not(?:u|lar|lari)?",), "mark": ("not(?:u|lar|lari)?",), "points": (r"puan\w{0,4}",),
+            "rating": (r"puan\w{0,4}",), "number": (r"numara\w{0,4}", "no"), "student_number": (r"numara\w{0,4}",), "price": (r"fiyat\w{0,4}", r"ucret\w{0,4}"),
+            "daily_rate": (r"(?:gunluk )?(?:ucret|fiyat)\w{0,4}",), "amount": (r"tutar\w{0,4}", r"miktar\w{0,4}"), "plate_number": (r"plaka\w{0,4}",)}
+
+
 def _field_pattern(name: str, also: Tuple[str, ...] = ()) -> "re.Pattern[str]":
     """Matches the field in folded text by its name (book_id, "book id") or its Turkish label with suffixes;
     `also` holds more patterns for it."""
     words = list(also) + [re.escape(name), re.escape(name.replace("_", " ")), re.escape(name.replace("_", ""))]
+    if name in _ORIGINAL:
+        words.append(re.escape(_ORIGINAL[name]))
     if name.endswith("_id"):
         words.append(re.escape(name[:-3].replace("_", " ")))
     label = fold(FIELD_LABELS.get(name) or "")
@@ -119,7 +128,8 @@ def _fields(contract: Dict[str, Any]) -> Dict[str, Dict[str, Tuple[str, "re.Patt
         if info["main"] in ("title", "name", "full_name") and not {"title", "name"} <= set(names):
             # "Book name must be 200 characters or fewer." is about books.title, "Kurs adı" about courses.title
             also = ("names?", "titles?", r"ad(?:i|ini|inin)?", r"isim\w{0,3}", r"ismi\w{0,3}", r"basli[kg]\w{0,4}")
-        out[table] = {f: (info["fields"][f], _field_pattern(f, also if f == info["main"] else ())) for f in names}
+        more = _TR_ALSO if contract.get("lang") != "en" else {}
+        out[table] = {f: (info["fields"][f], _field_pattern(f, (also if f == info["main"] else ()) + more.get(f, ()))) for f in names}
     account = (contract.get("auth") or {}).get("fields") or []
     if account:
         out["users"] = {ident(f): ("TEXT", _field_pattern(ident(f), (re.escape(ident(f)) + "s",))) for f in account}
@@ -367,11 +377,16 @@ def read_rules(text: str, contract: Optional[Dict[str, Any]], status: int = 400)
             else:
                 said.append((table, item))
     # 2) sentences of the text
-    for clause in _clauses(text):
+    clauses = _clauses(text)
+    for at, clause in enumerate(clauses):
         tables = _tables_for(contract, fields, clause, None)
         hits = [(t, _clause_rules(clause, fields[t])) for t in tables]
         hits = [(t, r) for t, r in hits if r]
         sentence = _own_words(clause) if len(hits) == 1 and len(hits[0][1]) == 1 else None
+        if sentence and not contract.get("spec"):  # ... The system shall display "Book title is required."
+            shown = _shown_text(clause) or (_shown_text(clauses[at + 1]) if at + 1 < len(clauses) and not any(
+                _clause_rules(re.sub(r"[\"\u201c].*", "", clauses[at + 1]), fields[t]) for t in fields) else None)
+            sentence = shown or sentence
         for table, made in hits:
             for rule in made:
                 _merge(rules, dict(rule, table=table, **({"sentence": sentence} if sentence else {})))
@@ -411,8 +426,21 @@ def read_rules(text: str, contract: Optional[Dict[str, Any]], status: int = 400)
     return rules
 
 
+_SHOWN_WORDS = r"(?:display|show|return|message|say|warn|g[\u00f6o]ster|mesaj|uyar[\u0131i]|hata|yaz)\w*\b"
+_SHOWN = re.compile(rf"(?i)(?:\b{_SHOWN_WORDS}[^\"\u201c\u201d.]{{0,60}}[\"\u201c](?P<after>[^\"\u201c\u201d]{{4,120}})[\"\u201d]"
+                    rf"|[\"\u201c](?P<before>[^\"\u201c\u201d]{{4,120}})[\"\u201d]\s*(?:\w+\s+){{0,2}}?{_SHOWN_WORDS})")
+
+
+def _shown_text(clause: str) -> Optional[str]:
+    """'Book title is required.' of 'The system shall display "Book title is required."', also '"..." mesajı göster'."""
+    m = _SHOWN.search(clause)
+    return (m.group("after") or m.group("before")).strip() if m else None
+
+
 def _own_words(clause: str) -> Optional[str]:
     """The document's sentence as the message ("Kapasite 1 ile 500 arasında olmalıdır."), when it is one."""
+    clause = re.sub(r"^(?:Acceptance criteria|Rules?|Validation|Business rules?|Notes?|Kural(?:lar)?|Kabul kriterleri|Not)\s*:\s*", "", clause, flags=re.I)
+    clause = clause[:1].upper() + clause[1:] if re.match(r"(?:the|a|an) ", clause) else clause
     text = re.sub(r"^(?:[-\u2022*]\s*|[A-Z]{1,4}-?\d+\s*[:.)]?\s+|\d+(?:\.\d+)*[.)]?\s+)+", "", clause).strip()
     if not 12 <= len(text) <= 120 or not text.endswith(".") or not (text[0].isupper() or re.match(r"[a-z]+(?:[A-Z]|_[a-z])", text)) or re.search(r"[|(){}\"/`]", text):
         return None
@@ -573,7 +601,30 @@ def read_guards(text: str, contract: Optional[Dict[str, Any]], status: int = 409
             if remove and own and not any(g["kind"] == "in_use" and g["target"] == target for g in out):
                 out.append({"kind": "in_use", "table": table, "fk": fk, "target": target, "field": None, "amount": None,
                             "status": own["status"], "message": own["message"]})
-    return out
+    room = _room(model, clauses, lang, status) if not any(g["kind"] == "capacity" for g in out) else None
+    return out + ([room] if room else [])
+
+
+# 12 Dec: "The lot has 20 spots", "20 araçlık", "kapasitesi 20", "at most 20 cars can be inside"
+_ROOM = re.compile(r"\b(?:has|have|with|holds?|fits?|only|is|of|for)\s+(?:only |at most |up to |a (?:total |maximum )?(?:capacity )?(?:of )?|space for |room for )?"
+                   r"(\d{1,4})\s+(?:(?:parking|free|total|available)\s+)?(?:spots?|spaces?|places?|slots?|seats?|lots?)\b"
+                   r"|\bcapacity(?: of(?: the \w+(?: \w+)?)?)?(?: is|:)?\s+(\d{1,4})\b"
+                   r"|\b(\d{1,4})\s+(?:\w+l[iu]k\b|\w* ?yer(?:i)? (?:var|bulun|olan)|kisilik|aracl\w+)|\bkapasite\w*\s*:?\s*(\d{1,4})\b")
+
+
+def _room(model, clauses: List[str], lang: str, status: int) -> Optional[Dict[str, Any]]:
+    """The whole app has a fixed number of places: the main table never has more active rows."""
+    tables = [t for t, i in model.tables.items() if not i["is_link"]]
+    if len(tables) != 1 or not any(ep.get("role") == "create" and ep.get("table") == tables[0] for ep in model.endpoints) or (
+            set(ROOM_FIELDS) & set(model.tables[tables[0]]["fields"])):
+        return None
+    count = next((int(next(g for g in m.groups() if g)) for c in clauses for m in [_ROOM.search(fold(c))] if m), None)
+    full = next((c for c in clauses if _FULL.search(fold(c))), None)
+    if not count or full is None or count < 5:
+        return None
+    shown = _shown_text(full)
+    return {"kind": "room", "table": tables[0], "target": tables[0], "fk": None, "field": None, "amount": None, "max": count, "status": status,
+            "message": shown if shown else "It is full." if lang == "en" else "Yer kalmadı."}
 
 
 _PER_USER = re.compile(r"\b(?:users?|members?|customers?|students?|patients?|each|per|kullanici\w*|uye\w*|musteri\w*|ogrenci\w*|hasta\w*|kisi\w*)\b")
@@ -665,6 +716,9 @@ def describe(rules: List[Dict[str, Any]], limits: List[Dict[str, Any]],
         out.append(f'{limit["table"]}: at most {limit["max"]} active rows per user, else '
                    f'HTTPException({limit["status"]}, "{limit["message"]}")')
     for g in guards or []:
+        if g["kind"] == "room":
+            out.append(f'at most {g["max"]} active {g["table"]} rows in total, else HTTPException({g["status"]}, "{g["message"]}")')
+            continue
         if g["kind"] == "overlap":
             out.append(f'two active {g["table"]} rows of one {singular(g["target"])} never overlap ({g["from"]} < other.{g["to"]} and '
                        f'{g["to"]} > other.{g["from"]}), else HTTPException({g["status"]}, "{g["message"]}")')

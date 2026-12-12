@@ -912,6 +912,25 @@ try:
         add = next((e for e in endpoints if info(e).get("table") == g["target"] and info(e).get("role") == "create"), None)
         drop = next((e for e in endpoints if info(e).get("table") == g["target"] and info(e).get("role") == "delete"), None)
         links = (tables.get(g["table"]) or {}).get("links") or {}
+        if g["kind"] == "room":  # "the car park has 20 spots": one more than that is refused
+            if take is None or g["max"] > 60:
+                continue
+            try:
+                main_name, bad = (tables.get(g["table"]) or {}).get("main"), None
+                for n in range(g["max"] + 1):
+                    thing = fit(g["table"], {f: sample(f) for f in take.get("request") or []})
+                    for f in thing:
+                        if isinstance(thing[f], str) and (f == main_name or any(r["field"] == f and r["kind"] == "unique" for r in RULES.get(g["table"]) or [])):
+                            thing[f] = fit(g["table"], {f: "room " + str(n)})[f]
+                    bad = client.request(take["method"], take["path"], json=thing, headers=headers_for("A"))
+                    if bad.status_code >= 300:
+                        break
+                if bad.status_code < 300 or bad.status_code >= 500:
+                    record(take, bad.status_code, False, "yer dolunca kayıt alınmaya devam ediyor (beklenen: " + str(g["status"]) + " "
+                           + g["message"] + ")", kind="behavior", routes=[[str(take["method"]).upper(), str(take["path"])]])
+            except Exception:
+                pass
+            continue
         if g["kind"] == "overlap":
             if take is None or add is None or {g["from"], g["to"], g["fk"]} - set(take.get("request") or []) - (
                     {g["fk"]} if has_param(str(take["path"])) else set()):
