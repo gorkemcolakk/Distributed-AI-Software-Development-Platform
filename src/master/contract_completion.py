@@ -818,7 +818,8 @@ def _complete_from_spec(contract: Dict[str, Any], spec: Dict[str, Any], requirem
     for sep in spec["endpoints"]:
         match = _planner_match(sep, planner)
         is_list = sep["method"] == "GET" and not sep["path"].rstrip("/").endswith("}")
-        request = list(sep.get("request") or []) or [str(r) for r in match.get("request") or [] if isinstance(r, str)]
+        request = list(sep.get("request") or []) or [str(r) for r in match.get("request") or [] if isinstance(r, str)
+                                                  and (sep["method"] == "GET" or _named_in(ident(r), spec["scope_text"]))]
         if sep["method"] == "GET":
             request = list(sep.get("query") or []) or [r for r in request if ident(r) in QUERY_ONLY]
         description = str(match.get("description") or "").strip() or f"{sep['method']} {sep['path']}"

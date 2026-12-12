@@ -660,6 +660,16 @@ def auth_paths(endpoints: List[Tuple[str, str]]) -> Optional[Tuple[str, str]]:
     return (register, login) if register and login else None
 
 
+def _stated_answer(ep: Dict[str, Any]) -> str:
+    """"  -> 201" / "  -> status_code in (200, 201, 204), answer: a plain JSON list" for an endpoint of a document."""
+    status = ep.get("status")
+    out = f"  -> {status}" if isinstance(status, int) else "  -> status_code in (200, 201, 204)"
+    if str(ep.get("response") or "").lower().startswith("list of"):
+        key = (ep.get("envelope") or {}).get("list")
+        out += f", the list is r.json()[{key!r}]" if key else ", r.json() is a plain list"
+    return out
+
+
 def task_auth(task: Dict[str, Any], endpoints: List[Tuple[str, str]]) -> Dict[str, Any]:
     """
     12 Dec: sign-in as the contract describes it: {paths, identity, fields, status}. A written specification
@@ -1038,15 +1048,20 @@ class TestingAgent(BaseAgent):
         if not endpoints:
             return ""
         schemas = endpoint_body_schemas(task.get("context_artifacts"))
+        stated = {}
+        if is_spec(task):  # 12 Dec: the model guessed 204 for a delete and {"books": [...]} for a plain list
+            for ep in ((task.get("context_artifacts") or {}).get("shared_contract") or {}).get("endpoints") or []:
+                if isinstance(ep, dict):
+                    stated[(str(ep.get("method") or "").upper(), str(ep.get("path") or "").strip())] = _stated_answer(ep)
         lines = []
         for m, p in endpoints:
             schema = schemas.get((m, p))
             if schema:
                 example = {f: sample_value(f, schema["fields"].get(f, "any")) for f in schema["fields"]
                            if f in schema["required"] or f != "id"}
-                lines.append(f"  - {m} {p}  valid body: json={json.dumps(example, ensure_ascii=False)}")
+                lines.append(f"  - {m} {p}  valid body: json={json.dumps(example, ensure_ascii=False)}{stated.get((m, p), '')}")
             else:
-                lines.append(f"  - {m} {p}")
+                lines.append(f"  - {m} {p}{stated.get((m, p), '')}")
         rules = (
             "\nAPI CONTRACT — the tests may call ONLY these endpoints (plus GET /health), with exactly this\n"
             "method and path; replace {param} parts with an id created earlier in the same test:\n"
@@ -1059,7 +1074,8 @@ class TestingAgent(BaseAgent):
         if schemas and is_spec(task):
             rules += (
                 "STATUS CODES AND BODIES: follow the API SPECIFICATION in the task description exactly - the\n"
-                "success status it gives (e.g. 201 on create), each error case it lists with its status and\n"
+                "success status it gives (e.g. 201 on create; where it gives none, the status in (200, 201, 204)\n"
+                "written above: never guess one), each error case it lists with its status and\n"
                 "error body, and the response shape of lists (e.g. data['books'] and data['count']).\n"
                 "Use a unique value (uuid) in each created record so a duplicate check does not fail other tests.\n"
                 "Each test creates the records it checks itself (e.g. add 3 records before expecting a list of 3);\n"

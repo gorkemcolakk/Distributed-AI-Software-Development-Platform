@@ -26,7 +26,7 @@ _VERBS = (
     ("create", r"\b(?:add\w*|creat\w*|insert\w*|publish\w*|register new|ekle\w*|olustur\w*|yayinla\w*|tanimla\w*)\b"),
     ("update", r"\b(?:edit\w*|updat\w*|chang\w*|modif\w*|duzenle\w*|guncelle\w*|degistir\w*)\b"),
     ("delete", r"\b(?:delet\w*|remov\w*|sil(?:e\w*|sin\w*|me\w*|ip|mek|ebil\w*|inir|er|inmesi)?|kaldir\w*)\b"),
-    ("manage", r"\b(?:manag\w+ (?!system|panel)|maintain\w*|yonet(?:ir|sin|ebil\w*|mek|ebilir|ebilsin)\w*)"),
+    ("manage", r"\b(?:manag(?:e|es|ed|ing) (?!system|panel)|maintain\w*|yonet(?:ir|sin|ebil\w*|mek|ebilir|ebilsin)\w*)"),
     ("see_all", r"\b(?:see|view|list|access|gor\w*|listele\w*)\b(?=[^,;.]{0,25}\b(?:all|every|tum|butun|herkesin)\b)"
                 r"|\b(?:all|every|tum|butun|herkesin)\b(?=[^,;.]{0,40}\b(?:see|view|gor\w*|listele\w*)\b)"),
 )
@@ -36,6 +36,13 @@ _FIRST = re.compile(rf"\b(?:first|ilk)\b[^.;]{{0,40}}\b{_ADMIN}\b")
 _SEED = (re.compile(r"\b([\w.\-]*admin[\w.\-]*(?:@[\w.\-]+\w)?)\s*/\s*([^\s,;)\"'`]{4,})"),
          re.compile(r"(?:user ?name|e-?mail|kullan\w+ ad\w+|e-?posta)\W{1,6}([\w.\-]*admin[\w.\-]*(?:@[\w.\-]+\w)?)\W{1,6}(?:(?:and|ve|with|the)\s+)*(?:password|parola|\S?ifre)\W{1,6}([^\s,;)\"'`]{4,})", re.I))
 ROLE_FIELDS = ("role", "rol", "user_role", "user_type", "kullanici_tipi", "account_type")
+
+
+# 12 Dec (real model run): "Task Manager API" is the app's name; its users could not add a task (403, managers only)
+_APP_NAME = re.compile(r"(?i)\b(?:(?:tasks?|to-?dos?|passwords?|files?|contacts?|expenses?|inventory|notes?|recipes?|books?|budget|habits?|movies?|events?|stock|time"
+                       r"|documents?|bookmarks?|collection|playlist|schedule|finance|money|appointments?|reservations?|products?|orders?|courses?|grades?)"
+                       r"[ -](?:managers?|administrator|moderator)\b(?! (?:can|may|must|should|is|are|has|role|only|account)\b)"
+                       r"|\w+[ -](?:manager|administrator)(?= (?:api|apps?|application|system|tool|project|website|web|program|service|software|specification)\b))")
 
 
 def _named_tables(model, folded: str) -> List[str]:
@@ -85,7 +92,7 @@ def read_roles(requirement: str, contract: Optional[Dict[str, Any]]) -> Optional
     """The requirement's admin rule (see the module docstring), or None."""
     contract = contract if isinstance(contract, dict) else {}
     model = build_app_model(contract)
-    text = scope_text(requirement)
+    text = _APP_NAME.sub("app", scope_text(requirement))
     if not model.auth or not re.search(rf"\b{_ADMIN}\b", fold(text)):
         return None
     signing = {p.rstrip("/") for p in auth_paths(contract) or ()}
@@ -97,7 +104,7 @@ def read_roles(requirement: str, contract: Optional[Dict[str, Any]]) -> Optional
         refused = next((str(m.get("message")) for m in ep.get("messages") or [] if m.get("status") == 403
                         and re.search(rf"\b{_ADMIN}\b|\bpermission|\bforbidden|\byetki", fold(m.get("message")))), None)
         about_role = refused and re.search(rf"\b{_ADMIN}\b", fold(refused))
-        if about_role or _MARKED.search(fold(ep.get("spec") or "")):
+        if about_role or _MARKED.search(_APP_NAME.sub("app", fold(ep.get("spec") or ""))):
             only[(str(ep.get("method")).upper(), str(ep.get("path")))] = refused
         general = general or refused
 

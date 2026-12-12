@@ -867,5 +867,30 @@ POST /api/tasks {"title": "a", "dueDate": "2026-01-01"} -> 201 {"id": 1, "title"
         self.assertIn("Book title is required.", [r["message"] for r in contract["checks"]])
 
 
+
+
+class WhatTheTestAgentIsTold(SpecCase):
+    def test_the_expected_answer_of_every_endpoint(self):
+        """12 Dec (real model): the tests guessed 204 for a delete and {"books": [...]} for a plain list."""
+        def rules(text):
+            return TestingAgent._contract_rules({"description": text, "context_artifacts": {"shared_contract": fallback_contract(text)}})
+        told = rules(docs.PAGED_LIST)
+        self.assertIn("GET /api/products  -> 200, the list is r.json()['items']", told)
+        self.assertIn("DELETE /api/products/{id}  -> 204", told)
+        told = rules(docs.ACCESS_COLUMN)
+        self.assertIn("GET /api/books  -> status_code in (200, 201, 204), r.json() is a plain list", told)
+
+    def test_an_app_called_task_manager_has_no_manager_role(self):
+        """12 Dec (real model run): nobody but the first user could add a task (403, managers only)."""
+        self.assertNotIn("roles", fallback_contract(docs.CAMEL_SIGN_IN))
+        signing = " Users register and log in. "
+        self.assertNotIn("roles", fallback_contract("Create a task manager with add, edit and delete." + signing))
+        self.assertEqual(fallback_contract("Book app." + signing + "Only managers can add books.")["roles"]["name"], "manager")
+
+    def test_an_edit_takes_only_the_fields_of_the_document(self):
+        contract = fallback_contract(docs.ACCESS_COLUMN)  # the fallback plan's books also have a year
+        self.assertEqual([e["request"] for e in contract["endpoints"] if e["method"] == "PUT"], [["title", "author"]])
+
+
 if __name__ == "__main__":
     unittest.main()
