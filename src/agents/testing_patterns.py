@@ -214,10 +214,19 @@ def example_tests(contract: Optional[Dict[str, Any]], fields_of, sample, auth: O
     if paths:
         lines += ["", "def test_without_token():", f"    r = client.get('{listed['path']}')" if listed else f"    r = client.post('{path}', json={{}})",
                   "    assert r.status_code == 401"] if not (listed or ep).get("public") else []
-        lines += ["", "def test_login():", f"    {auth['identity']} = {login_name}",
-                  f"    client.post('{auth['paths'][0]}', json={{{sign_up}}})  # the same user signs up first",
-                  f"    r = client.post('{auth['paths'][1]}', json={{'{auth['identity']}': {auth['identity']}, '{auth['password']}': 'secret123'}})",
-                  "    assert r.status_code in (200, 201)", f"    assert {token.replace('data', 'r.json()')}"]
+        body_json = f"{{{sign_up}}}"
+        first = ["def test_login():", f"    {auth['identity']} = {login_name}",
+                 f"    client.post('{auth['paths'][0]}', json={body_json})  # the same user signs up first",
+                 f"    r = client.post('{auth['paths'][1]}', json={{'{auth['identity']}': {auth['identity']}, '{auth['password']}': 'secret123'}})",
+                 "    assert r.status_code in (200, 201)", f"    assert {token.replace('data', 'r.json()')}", ""]
+        taken = next((m for m in _endpoint(contract, "POST", auth["paths"][0]).get("messages") or [] if isinstance(m, dict)
+                      and m.get("kind") == "duplicate" and isinstance(m.get("status"), int)), None)
+        if taken:  # the model signed up one new user and expected "already in use"
+            first += ["def test_same_user_twice():", f"    {auth['identity']} = {login_name}",
+                      f"    body = {body_json}", f"    client.post('{auth['paths'][0]}', json=body)",
+                      f"    r = client.post('{auth['paths'][0]}', json=body)  # the second time with the same body",
+                      f"    assert r.status_code == {taken['status']}", ""]
+        lines = first + lines
     return ("\nCORRECT TESTS for this API. Copy them all as they are, then add tests in the same way for the endpoints\n"
             "they do not cover (one to three more):\n"
             + "\n".join("    " + x if x else "" for x in lines) + "\n")
@@ -263,4 +272,17 @@ def find_guesses(code: str, calls_of, login: Optional[Tuple[str, str]] = None) -
                                 "cevaptaki id'yi kullan")
             if login and good and info["method"] == "POST" and info["path"].rstrip("/") == login[1].rstrip("/") and login[0] not in source:
                 problems.append(f"{func.name}: kaydedilmemiş bir kullanıcıyla giriş yapıyor; önce POST {login[0]} ile aynı kullanıcıyı kaydet")
+        if login:
+            calls = [n for n in ast.walk(func) if isinstance(n, ast.Call) and n.args and isinstance(n.args[0], ast.Constant)]
+            signs_up = [n for n in calls if str(n.args[0].value).rstrip("/") == login[0].rstrip("/")]
+            for node in calls:  # the log-in body makes up its user on the spot: nobody signed up with that name
+                if str(node.args[0].value).rstrip("/") == login[1].rstrip("/") and any(
+                        k.arg == "json" and "uuid" in ast.unparse(k.value) for k in node.keywords):
+                    problems.append(f"{func.name}: giriş gövdesinde yeni bir kullanıcı uyduruyor; adı bir değişkene koy, önce onunla "
+                                    f"POST {login[0]}, sonra aynı adla giriş yap")
+            if len(signs_up) == 1 and any(codes == {409} and i["path"].rstrip("/") == login[0].rstrip("/") for i, codes in calls_of(func)):
+                problems.append(f"{func.name}: aynı kullanıcıyı iki kez kaydetmeden 409 bekliyor; aynı gövdeyi iki kez gönder")
+        asks = [i for i, _ in calls_of(func)]
+        if asks and "any(" in source and ".post(" not in source and all(i["method"] == "GET" for i in asks):
+            problems.append(f"{func.name}: listede bir kayıt bekliyor ama test hiç kayıt eklemiyor; önce POST ile ekle")
     return list(dict.fromkeys(problems))

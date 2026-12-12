@@ -928,11 +928,13 @@ class WhatTheTestAgentIsTold(SpecCase):
 
     def test_the_worked_tests_in_the_prompt_pass(self):
         """The correct tests the prompt shows are run against the Master's backend: a wrong one would be copied."""
-        for name in ("ACCESS_COLUMN", "PASSWORD_TWICE", "BLOG_OWNERS", "FIELD_TABLE", "POLLS", "TURKISH_TABLES", "PAGED_LIST", "ADMIN_FIRST_USER"):
+        for name in ("ACCESS_COLUMN", "CAMEL_SIGN_IN", "PASSWORD_TWICE", "BLOG_OWNERS", "FIELD_TABLE", "POLLS", "TURKISH_TABLES", "PAGED_LIST", "ADMIN_FIRST_USER"):
             with self.subTest(document=name):
                 text = getattr(docs, name)
                 contract = fallback_contract(text)
-                told = TestingAgent._contract_rules({"description": text, "context_artifacts": {"shared_contract": strip_spec_details(contract)}})
+                backend = scaffold.complete_backend(contract)  # as in a run: the test agent also sees the start of the backend
+                told = TestingAgent._contract_rules({"description": text, "context_artifacts": {
+                    "shared_contract": strip_spec_details(contract), "code_under_test": {"backend_task_be_1.py": backend[:1500]}}})
                 code = ["import uuid", "from fastapi.testclient import TestClient", "from backend_task_be_1 import app", "client = TestClient(app)"]
                 if "def auth_headers" in told:
                     code.append(textwrap.dedent(told[told.index("    def auth_headers"):told.index("- Send headers=headers")]))
@@ -940,7 +942,7 @@ class WhatTheTestAgentIsTold(SpecCase):
                 code.append(textwrap.dedent(told[told.index("more):\n") + 7:]))
                 folder = Path(tempfile.mkdtemp())
                 self.addCleanup(shutil.rmtree, folder, True)
-                (folder / "backend_task_be_1.py").write_text(scaffold.complete_backend(contract), encoding="utf-8")
+                (folder / "backend_task_be_1.py").write_text(backend, encoding="utf-8")
                 (folder / "test_task_qa_1.py").write_text("\n".join(code), encoding="utf-8")
                 result = run_generated_tests(folder)
                 self.assertEqual(result["status"], "PASSED", [c for c in result.get("cases") or [] if c["outcome"] != "passed"])
@@ -960,6 +962,32 @@ def test_missing():
 """
         found = find_guesses(code, _status_assertions, ("/register", "/login"))
         self.assertEqual(sorted(x.split(":")[0] for x in found), ["test_login", "test_toggle", "test_toggle"])
+
+    def test_sign_up_guesses_are_noticed(self):
+        code = """
+def test_login_made_up():
+    headers = auth_headers()
+    client.post('/register', json={'username': 'u' + uuid.uuid4().hex, 'password': 'x'})
+    r = client.post('/login', json={'username': 'u' + uuid.uuid4().hex, 'password': 'x'})
+    assert r.status_code == 200
+def test_duplicate():
+    r = client.post('/register', json={'username': 'u' + uuid.uuid4().hex, 'password': 'x'})
+    assert r.status_code == 409
+def test_list():
+    r = client.get('/tasks', headers=headers)
+    assert r.status_code == 200
+    assert any(x['title'] == 'a' for x in r.json())
+def test_right():
+    username = 'u' + uuid.uuid4().hex
+    body = {'username': username, 'password': 'x'}
+    client.post('/register', json=body)
+    r = client.post('/register', json=body)
+    assert r.status_code == 409
+    r = client.post('/login', json={'username': username, 'password': 'x'})
+    assert r.status_code == 200
+"""
+        found = find_guesses(code, _status_assertions, ("/register", "/login"))
+        self.assertEqual(sorted(x.split(":")[0] for x in found), ["test_duplicate", "test_list", "test_login_made_up"])
 
     def test_the_planner_cannot_drop_a_required_field(self):
         contract = fallback_contract(docs.FIELD_TABLE)  # the plan sent only title and author; price is required

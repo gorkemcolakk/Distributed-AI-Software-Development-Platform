@@ -475,7 +475,13 @@ def endpoint_body_schemas(context: Optional[Dict[str, Any]]) -> Dict[Tuple[str, 
             continue
         found = next((s for (m, p), s in from_code.items() if m == method and path_matches(p, path)), None)
         if found is not None:
-            schemas[(method, path)] = dict(found, source="code")
+            # 12 Dec (real model run): the code's "taskname" / task_name is what a client sends as "taskName"
+            own = {re.sub(r"[\W_]+", "", str(n)).lower(): str(n) for n in ep.get("request") or [] if isinstance(n, str)}
+
+            def spelled(name: str) -> str:
+                return own.get(re.sub(r"[\W_]+", "", name).lower(), name)
+            schemas[(method, path)] = dict(found, source="code", fields={spelled(n): k for n, k in found["fields"].items()},
+                                           required=[spelled(n) for n in found["required"]])
             continue
         names = [str(n) for n in ep.get("request") or [] if str(n) and str(n) != "id"]
         if names:
