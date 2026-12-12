@@ -43,6 +43,7 @@ from src.agents.api_contract import (  # noqa: F401 (re-exported for existing im
     ALWAYS_ALLOWED_ENDPOINTS, HTTP_METHODS, contract_endpoints, off_contract, path_matches,
 )
 from src.agents.base_agent import BaseAgent, AgentCapabilityProfile
+from src.agents.testing_patterns import LOGIN_RULE, RULES, example_body, example_tests, find_guesses, sign_up_fields
 
 
 class ModelOutputError(ValueError):
@@ -176,6 +177,8 @@ KNOWN_IMPORTS = {
     "TestClient": "from fastapi.testclient import TestClient",
     "date": "from datetime import date",
     "timedelta": "from datetime import timedelta",
+    **{n: f"from pydantic import {n}" for n in ("BaseModel", "Field")},  # 12 Dec: models copied from the document
+    **{n: f"from typing import {n}" for n in ("Optional", "List", "Dict", "Any")},
     "timezone": "from datetime import timezone",  # 11 Dec: datetime.now(timezone.utc) in the library run
 }
 # `datetime.now()` needs the class, `datetime.date.today()` the module
@@ -491,7 +494,7 @@ def sample_value(name: str, kind: str) -> Any:
     if "email" in lowered:
         return "user@example.com"
     if "date" in lowered:
-        return "2026-12-01"
+        return "2030-12-01"  # a day that has not passed
     if "password" in lowered:
         return "secret123"
     return f"test {lowered}"
@@ -946,6 +949,9 @@ class TestingAgent(BaseAgent):
                     if auth_problems:
                         raise ModelOutputError(
                             "Testler giriş akışına uymuyor (kayıt -> giriş -> Bearer token): " + "; ".join(auth_problems))
+                    guesses = find_guesses(code, _status_assertions, task_auth(task, endpoints)["paths"])
+                    if guesses and attempt == 1 < total_attempts:  # asked once more; its other tests still count
+                        raise ModelOutputError("Testler tahmine dayanıyor: " + "; ".join(guesses))
             except ModelOutputError as exc:
                 if attempt < total_attempts:
                     logs.append(f"[{self.name}] Test doğrulama hatası (deneme {attempt}/{total_attempts}): {exc} "
@@ -1048,6 +1054,8 @@ class TestingAgent(BaseAgent):
         if not endpoints:
             return ""
         schemas = endpoint_body_schemas(task.get("context_artifacts"))
+        contract = (task.get("context_artifacts") or {}).get("shared_contract")
+        contract = contract if isinstance(contract, dict) else {}
         stated = {}
         if is_spec(task):  # 12 Dec: the model guessed 204 for a delete and {"books": [...]} for a plain list
             for ep in ((task.get("context_artifacts") or {}).get("shared_contract") or {}).get("endpoints") or []:
@@ -1057,8 +1065,8 @@ class TestingAgent(BaseAgent):
         for m, p in endpoints:
             schema = schemas.get((m, p))
             if schema:
-                example = {f: sample_value(f, schema["fields"].get(f, "any")) for f in schema["fields"]
-                           if f in schema["required"] or f != "id"}
+                example = example_body(contract, m, p, {f: schema["fields"].get(f, "any") for f in schema["fields"]
+                                                       if f in schema["required"] or f != "id"}, sample_value)
                 lines.append(f"  - {m} {p}  valid body: json={json.dumps(example, ensure_ascii=False)}{stated.get((m, p), '')}")
             else:
                 lines.append(f"  - {m} {p}{stated.get((m, p), '')}")
@@ -1070,6 +1078,7 @@ class TestingAgent(BaseAgent):
         )
         auth = task_auth(task, endpoints)
         paths = auth["paths"]
+        unique = sign_up = token = ""
         domain = {k: s for k, s in schemas.items() if not (paths and _is_auth_or_public(k[1], paths))}
         if schemas and is_spec(task):
             rules += (
@@ -1106,15 +1115,13 @@ class TestingAgent(BaseAgent):
             register_path, login_path = paths
             identity, secret = auth["identity"], auth["password"]
             unique = "'user_' + uuid.uuid4().hex[:8]" + (" + '@example.com'" if "mail" in identity or "posta" in identity else "")
-            sign_up = ", ".join([f"'{identity}': {identity}", f"'{secret}': 'secret123'"]
-                                + [f"'{x}': 'Test User'" for x in auth["fields"] if x not in (identity, secret)])
+            sign_up = ", ".join(x for x in (f"'{identity}': {identity}", f"'{secret}': 'secret123'",
+                                            sign_up_fields(contract, auth, sample_value)) if x)
             # 12 Dec: the document's own answer ({"accessToken": ...}, {"data": {"token": ...}})
             token = "".join(f"[{x!r}]" for x in auth.get("token") or [])
             token = f"data{token}" if token else "(data.get('token') or data.get('access_token'))"
             shared = (task.get("context_artifacts") or {}).get("shared_contract")
             roles = (shared.get("roles") if isinstance(shared, dict) else None) or {}
-            if roles.get("assign") == "sent":
-                sign_up = sign_up.replace(f"'{roles['field']}': 'Test User'", f"'{roles['field']}': '{roles['name']}'")
             rules += (
                 "AUTH — this API needs a logged-in user. Every endpoint except "
                 f"{register_path}, {login_path} and /health answers 401 without a token.\n"
@@ -1137,7 +1144,9 @@ class TestingAgent(BaseAgent):
                           f"    {chief}\n"
                           "- Send headers=ADMIN (not auth_headers()) to: " + ", ".join(f"{x['method']} {x['path']}" for x in roles["only"])
                           + f". Any other user gets {roles['status']} there.\n")
-        return rules
+            rules += LOGIN_RULE.format(identity=identity, password=secret)
+        return rules + RULES + example_tests(contract, lambda m, p: (schemas.get((m, p)) or {}).get("fields"), sample_value, auth,
+                                             unique, sign_up, token)
 
     def build_retry_prompt(self, task: Dict[str, Any], previous_output: str, error: str) -> str:
         """Follow-up prompt asking the model to fix a rejected reply (e.g. calls outside the contract)."""
@@ -1171,11 +1180,15 @@ class TestingAgent(BaseAgent):
 
     def _call_ollama(self, prompt: str) -> str:
         """POSTs the prompt to Ollama /api/generate and returns the 'response' text."""
+        # 12 Dec: Ollama reads 4096 tokens unless told otherwise and drops the start of a longer prompt (the rules,
+        # the document); a test file for a document with many endpoints was cut at 1024 tokens
+        num_predict = 1800
+        num_ctx = 4096 if len(prompt) / 3 + num_predict <= 4096 else 8192
         body = json.dumps({
             "model": self.model_name,
             "prompt": prompt,
             "stream": False,
-            "options": {"temperature": 0.1, "seed": 42, "num_predict": 1024}
+            "options": {"temperature": 0.1, "seed": 42, "num_predict": num_predict, "num_ctx": num_ctx}
         }).encode("utf-8")
         req = urllib.request.Request(f"{self.ollama_host}/api/generate", data=body,
                                      headers={"Content-Type": "application/json"})

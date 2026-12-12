@@ -829,6 +829,7 @@ def _complete_from_spec(contract: Dict[str, Any], spec: Dict[str, Any], requirem
                 ep[key] = sep[key]
         ep["_fields"] = [f for f in sep.get("response_fields") or []]
         ep["_list"] = is_list
+        ep["_body"] = bool(sep.get("request"))
         ep["_types"] = {ident(k): v for k, v in (sep.get("value_types") or {}).items()}
         endpoints.append(ep)
     contract["endpoints"] = endpoints
@@ -897,10 +898,13 @@ def _complete_from_spec(contract: Dict[str, Any], spec: Dict[str, Any], requirem
         body = [ident(f.get("name")) for f in declared_or_own(entity, declared) if ident(f.get("name")) != "id"]
         for ep in endpoints:  # an add / edit endpoint whose body the document describes only as the record's fields
             found = model.endpoint(ep["method"], ep["path"]) or {}
-            if found.get("table") == table and found.get("role") in ("create", "update") and not ep.get("request") and body:
+            # 12 Dec: the document's list of fields counts more than the planner's guess (a required price was left out)
+            listed = len(declared) > 1 and not ep.get("_body") and any(
+                f["name"] not in [ident(x) for x in ep.get("request") or []] for f in declared if f["name"] != "id")
+            if found.get("table") == table and found.get("role") in ("create", "update") and (not ep.get("request") or listed) and body:
                 ep["request"] = [f for f in body if not re.search(r"(?:^|_)(?:created|updated)(?:_|$)|^status$|^user_id$", f)] or body
     for ep in endpoints:
-        for key in ("_fields", "_list", "_types"):
+        for key in ("_fields", "_list", "_types", "_body"):
             ep.pop(key, None)
     _declare(contract)
     return contract

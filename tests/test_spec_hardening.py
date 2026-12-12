@@ -5,9 +5,11 @@ document's addresses, statuses, messages and rules, and the smoke test must noti
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -15,7 +17,9 @@ from unittest import mock
 from fastapi.testclient import TestClient
 
 from src.agents.frontend_agent import FrontendAgent
-from src.agents.testing_agent import TestingAgent, find_auth_problems, task_auth
+from src.agents.testing_agent import TestingAgent, _status_assertions, find_auth_problems, task_auth
+from src.agents.testing_patterns import find_guesses
+from src.master.generated_tests import run_generated_tests
 from src.agents.api_contract import contract_endpoints
 from src.master.spec_reader import scope_text
 from src.master import browser_check, page_scaffold, scaffold, smoke_test, spec_reader
@@ -879,6 +883,62 @@ class WhatTheTestAgentIsTold(SpecCase):
         self.assertIn("DELETE /api/products/{id}  -> 204", told)
         told = rules(docs.ACCESS_COLUMN)
         self.assertIn("GET /api/books  -> status_code in (200, 201, 204), r.json() is a plain list", told)
+
+    def test_the_worked_tests_in_the_prompt_pass(self):
+        """The correct tests the prompt shows are run against the Master's backend: a wrong one would be copied."""
+        for name in ("ACCESS_COLUMN", "PASSWORD_TWICE", "BLOG_OWNERS", "FIELD_TABLE", "POLLS", "TURKISH_TABLES", "PAGED_LIST", "ADMIN_FIRST_USER"):
+            with self.subTest(document=name):
+                text = getattr(docs, name)
+                contract = fallback_contract(text)
+                told = TestingAgent._contract_rules({"description": text, "context_artifacts": {"shared_contract": strip_spec_details(contract)}})
+                code = ["import uuid", "from fastapi.testclient import TestClient", "from backend_task_be_1 import app", "client = TestClient(app)"]
+                if "def auth_headers" in told:
+                    code.append(textwrap.dedent(told[told.index("    def auth_headers"):told.index("- Send headers=headers")]))
+                    code += re.findall(r"^    (ADMIN = .*)$", told, re.M)
+                code.append(textwrap.dedent(told[told.index("more):\n") + 7:]))
+                folder = Path(tempfile.mkdtemp())
+                self.addCleanup(shutil.rmtree, folder, True)
+                (folder / "backend_task_be_1.py").write_text(scaffold.complete_backend(contract), encoding="utf-8")
+                (folder / "test_task_qa_1.py").write_text("\n".join(code), encoding="utf-8")
+                result = run_generated_tests(folder)
+                self.assertEqual(result["status"], "PASSED", [c for c in result.get("cases") or [] if c["outcome"] != "passed"])
+
+    def test_guesses_are_noticed(self):
+        code = """
+def test_login():
+    r = client.post('/login', json={'username': 'nobody', 'password': 'x'})
+    assert r.status_code == 200
+def test_toggle():
+    r = client.patch('/tasks/1/toggle', headers=headers)
+    assert r.status_code == 200
+    assert r.json() == {'id': 1, 'title': 'a'}
+def test_missing():
+    r = client.get('/tasks/999999', headers=headers)
+    assert r.status_code == 404
+"""
+        found = find_guesses(code, _status_assertions, ("/register", "/login"))
+        self.assertEqual(sorted(x.split(":")[0] for x in found), ["test_login", "test_toggle", "test_toggle"])
+
+    def test_the_planner_cannot_drop_a_required_field(self):
+        contract = fallback_contract(docs.FIELD_TABLE)  # the plan sent only title and author; price is required
+        add = next(e for e in contract["endpoints"] if e["method"] == "POST")
+        self.assertEqual(add["request"], ["title", "author", "price", "genre", "isbn"])
+
+    def test_a_long_document_fits_the_model(self):
+        sent = []
+
+        class Answer:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return b'{"response": "ok"}'
+
+        def opened(req, timeout=None):
+            sent.append(json.loads(req.data)["options"])
+            return Answer()
+        with mock.patch("urllib.request.urlopen", opened):
+            TestingAgent()._call_ollama("x" * 3000)
+            TestingAgent()._call_ollama("x" * 14000)
+        self.assertEqual([o["num_ctx"] for o in sent], [4096, 8192])
 
     def test_an_app_called_task_manager_has_no_manager_role(self):
         """12 Dec (real model run): nobody but the first user could add a task (403, managers only)."""
