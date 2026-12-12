@@ -46,7 +46,7 @@ In accordance with the **2020 Scrum Guide**, each Sprint operates as a container
    * **Topic 3 (How):** Developers decompose items into actionable tasks with checklists on Trello.
 2. **Daily Scrum (Every weekday at 10:00, 15 mins):**
    * Developers inspect progress toward the Sprint Goal, synchronize daily development plans, and highlight any technical or hardware impediments.
-3. **Sprint Review (Final Wednesday of each Sprint, 60 mins):**
+3. **Sprint Review (Final Thursday of each Sprint, 60 mins):**
    * The Scrum Team presents the working Increment (verified against the Definition of Done) to the Product Owner and stakeholders, discussing progress toward the Product Goal.
 4. **Sprint Retrospective (Immediately following Sprint Review, 45 mins):**
    * The team inspects individuals, interactions, processes, tools, and the Definition of Done to identify actionable improvements for the next Sprint.
