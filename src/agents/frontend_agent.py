@@ -360,7 +360,7 @@ def check_app_title(code: str, task: Dict[str, Any]) -> str:
             continue  # a page without <h1> is allowed; the title still names the app
         if norm in GENERIC_TITLES or (task_title and norm == task_title) or "frontend" in norm:
             raise ModelOutputError(f"Sayfa başlığı uygulamanın adı değil ({label}: '{text or '(boş)'}'). "
-                                   "Gereksinimden kısa bir Türkçe uygulama adı kullanılmalı.")
+                                   "Gereksinimden, gereksinimin dilinde kısa bir uygulama adı kullanılmalı.")
 
     context = task.get("context_artifacts") or {}
     source = " ".join(str(context.get(k) or "") for k in ("requirement", "project_title"))
@@ -451,9 +451,50 @@ def _literal_url(arg: str) -> Optional[Tuple[str, str]]:
     literal = _STRING.match(head)
     if not literal:
         return None
-    rest = head[literal.end():]
-    path = _normalize_fetch_path(literal.group(2), has_tail=rest.lstrip().startswith("+"))
+    url, rest = literal.group(2), head[literal.end():]
+    # Dec 7 (real model): '/reservations/' + id + '/cancel' was read as /reservations/{} and a page that
+    # called a contract endpoint was rejected as off-contract. Follow every '+' piece, not only the first.
+    while True:
+        plus = re.match(r"\s*\+\s*", rest)
+        if not plus:
+            break
+        rest = rest[plus.end():]
+        piece = _STRING.match(rest)
+        if piece:
+            url += re.sub(r"\$\{[^}]*\}", "{}", piece.group(2))
+            rest = rest[piece.end():]
+            continue
+        end = _expression_end(rest)
+        if end == 0:
+            break
+        url = url.rstrip("/") + "/{}"
+        rest = rest[end:]
+    path = _normalize_fetch_path(url, has_tail=False)
     return (path, rest) if path is not None else None
+
+
+def _expression_end(text: str) -> int:
+    """Length of one JS operand (id, row.id, encodeURIComponent(x), a[0]) up to a top-level + , or )."""
+    depth, quote, i = 0, None, 0
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == "\\":
+                i += 1
+            elif ch == quote:
+                quote = None
+        elif ch in "'\"`":
+            quote = ch
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            if depth == 0:
+                break
+            depth -= 1
+        elif depth == 0 and ch in "+,":
+            break
+        i += 1
+    return len(text[:i].rstrip())
 
 
 def _split_args(args: str) -> List[str]:
@@ -770,37 +811,16 @@ class FrontendAgent(BaseAgent):
                 # case a later correction comes back broken (Dec 3: the third library page was truncated
                 # and the whole task failed although the first two pages were usable).
                 last_usable = (code, element_count, components, app_title, attempt)
-                # S5-03 (Dec 1, real model): book club pages never called GET /books, so no book ever
-                # appeared. Missing list loads are asked for once more; if still missing, the page is
-                # kept with a warning (check_fetch_against_contract) instead of failing the task.
-                # S5-03 (Dec 2, library): the page listed books but never called POST /loans, so there
-                # was no way to borrow. Missing actions are asked for the same way as missing lists,
-                # in one message so a single correction can fix both.
-                missing = missing_list_loads(code, endpoints) if endpoints else []
-                actions = missing_actions(code, endpoints) if endpoints else []
-                if (missing or actions) and find_fetch_calls(code) and attempt < total_attempts:
-                    problems = []
-                    if missing:
-                        problems.append(
-                            "Sayfa şu listeleri hiç yüklemiyor, bu yüzden uygulamanın asıl verisi ekranda "
-                            "görünmüyor: " + ", ".join(missing) + ". Her birini sayfa açılınca (giriş "
-                            "gerekiyorsa girişten hemen sonra) fetch ile yükleyip div.grid içinde div.card "
-                            "olarak gösterin.")
-                    if actions:
-                        problems.append(
-                            "Sayfa şu işlemleri hiç kullanmıyor, kullanıcı uygulamanın asıl işini yapamıyor: "
-                            + self._describe_actions(task, actions) + ". Her biri için bir buton ya da form "
-                            "ekleyin (ör. listedeki her kartta bir işlem butonu) ve tıklanınca bu uç noktayı "
-                            "fetch ile, gövdede sözleşmedeki alanlarla çağırın.")
-                    raise ModelOutputError(" ".join(problems))
-                # S5-03 (Nov 27 app test): the 3b model left "// JavaScript code will be added here".
-                # A page that calls no endpoint is asked for once more; if it is still empty it is
-                # kept with a warning (check_fetch_against_contract) instead of failing the task.
-                if endpoints and not find_fetch_calls(code) and attempt < total_attempts:
-                    raise ModelOutputError(
-                        "Sayfanın JavaScript'i hiçbir API uç noktasını fetch ile çağırmıyor (boş ya da yer tutucu "
-                        "yorum). Formları, ürün listesini, sepeti ve siparişleri sözleşmedeki uç noktalara bağlayan "
-                        "çalışan kodu yazın.")
+                # S5-03 (Dec 9): the page must pass the same check the Master runs after delivery
+                # (page_scaffold.check_page). On Dec 8 both tests used the Master's page instead of ours:
+                # the library page had no 'Ödünç al' on the book rows, the meeting room page had no sign-up /
+                # log-in. Any problem it finds (sign-up / log-in with {username, password}, the Bearer token,
+                # lists, actions - per-row ones included, no fetch at all) is a rejection and the model is
+                # asked again. After the last correction the page is kept with these as warnings: the Master
+                # then serves its own page, and a failed frontend task would block the tasks after it.
+                problems = self.master_page_problems(task, code)
+                if problems and attempt < total_attempts:
+                    raise ModelOutputError(self._page_fix_message(task, problems))
             except ModelOutputError as exc:
                 if attempt < total_attempts:
                     logs.append(f"[{self.name}] Sayfa doğrulama hatası (deneme {attempt}/{total_attempts}): {exc} "
@@ -819,12 +839,17 @@ class FrontendAgent(BaseAgent):
 
         # Warnings only (no fetch at all after the retry, unused endpoints, English labels); off-contract
         # calls never get here because they are rejected above.
-        english = find_english_labels(code)
+        english = [] if self.spec_language(task) == "en" else find_english_labels(code)  # 11 Dec: English is asked for
         if english:
             logs.append(f"[{self.name}] [UYARI] İngilizce etiketler: {', '.join(english)}")
         contract = check_fetch_against_contract(code, endpoints) if endpoints else {
             "fetch_calls": sorted({f"{m} {p}" for m, p in find_fetch_calls(code)}),
             "contract_warnings": [], "unused_endpoints": []}
+        # What the Master's check would still find (lists / actions are already in contract_warnings)
+        master_problems = self.master_page_problems(task, code)
+        for problem in master_problems:
+            if not problem.startswith(("liste yüklenmiyor", "işlem kullanılmıyor", "sayfa hiçbir")):
+                contract["contract_warnings"].append(f"Master kontrolü: {problem}")
         for warning in contract["contract_warnings"]:
             logs.append(f"[{self.name}] [UYARI] {warning}")
         if contract["unused_endpoints"]:
@@ -845,11 +870,71 @@ class FrontendAgent(BaseAgent):
             "fetch_calls": contract["fetch_calls"],
             "contract_warnings": contract["contract_warnings"],
             "unused_endpoints": contract["unused_endpoints"],
+            "master_check_problems": master_problems,
             "english_labels": english,
             "model_used": self.model_name,
             "generation_mode": "ollama",
             "status": "FRONTEND_UI_GENERATED"
         }
+
+    @classmethod
+    def master_page_problems(cls, task: Dict[str, Any], code: str) -> List[str]:
+        """
+        S5-03 (Dec 9): the problems the Master's own page check would find in this page, so the agent can fix
+        them before delivery instead of the Master silently replacing the page. A record app uses
+        page_scaffold.check_page (sign-up / log-in, Bearer token, lists, actions); a game / tool uses
+        tool_page_problems plus the lists and actions it must call, as the orchestrator does.
+        """
+        from src.master import page_scaffold  # imported here: page_scaffold imports this module too
+        context = task.get("context_artifacts") or {}
+        contract = context.get("shared_contract") if isinstance(context.get("shared_contract"), dict) else {}
+        if cls.is_tool(task):
+            endpoints = contract_endpoints(context)
+            return (page_scaffold.tool_page_problems(code)
+                    + [f"liste yüklenmiyor: {x}" for x in missing_list_loads(code, endpoints)]
+                    + [f"işlem kullanılmıyor: {x}" for x in missing_actions(code, endpoints)])
+        return page_scaffold.check_page(code, contract)
+
+    @classmethod
+    def _page_fix_message(cls, task: Dict[str, Any], problems: List[str]) -> str:
+        """Turkish rejection reason for the retry prompt: what is missing and exactly how to fix it."""
+        auth = [p for p in problems if "/register" in p or "/login" in p or "Authorization" in p]
+        lists = [p.split(": ", 1)[1] for p in problems if p.startswith("liste yüklenmiyor")]
+        actions = [p.split(": ", 1)[1] for p in problems if p.startswith("işlem kullanılmıyor")]
+        no_fetch = any(p.startswith("sayfa hiçbir") for p in problems)
+        other = [p for p in problems if p not in auth
+                 and not p.startswith(("liste yüklenmiyor", "işlem kullanılmıyor", "sayfa hiçbir"))]
+        parts = []
+        if no_fetch:  # Nov 27: the 3b model left "// JavaScript code will be added here"
+            parts.append(
+                "Sayfanın JavaScript'i hiçbir API uç noktasını fetch ile çağırmıyor (boş ya da yer tutucu yorum). "
+                "Formları ve listeleri sözleşmedeki uç noktalara bağlayan, eksiksiz çalışan kodu yazın.")
+        if auth:
+            parts.append(
+                "Sözleşmede kayıt ve giriş var ama sayfa bunları kullanmıyor (" + "; ".join(auth) + "). "
+                "Giriş Yap / Kayıt Ol formları gönderilince fetch('/register', ...) ve fetch('/login', ...) "
+                "method 'POST', headers {'Content-Type': 'application/json'} ve body "
+                "JSON.stringify({username, password}) ile çağrılmalı (alan adları tam olarak username ve "
+                "password). /login'in döndürdüğü token localStorage'a yazılmalı ve diğer her fetch'te "
+                "headers içinde Authorization: 'Bearer ' + token gönderilmeli.")
+        if lists:
+            parts.append(
+                "Sayfa şu listeleri hiç yüklemiyor, bu yüzden uygulamanın asıl verisi ekranda görünmüyor: "
+                + ", ".join(lists) + ". Her birini sayfa açılınca (giriş gerekiyorsa girişten hemen sonra) "
+                "fetch ile yükleyip div.grid içinde div.card olarak gösterin.")
+        if actions:
+            row = [a for a in actions if "{" in a]
+            parts.append(
+                "Sayfa şu işlemleri hiç kullanmıyor, kullanıcı uygulamanın asıl işini yapamıyor: "
+                + cls._describe_actions(task, actions) + ". Her biri için bir buton ya da form ekleyin ve "
+                "tıklanınca bu uç noktayı fetch ile, gövdede sözleşmedeki alanlarla çağırın."
+                + (" Yolunda {...} olan işlemler (" + ", ".join(row) + ") tek bir kayıt üzerinde çalışır: "
+                   "o listedeki HER kartta bir buton olsun (ör. her kitabın kartında 'Ödünç al') ve "
+                   "{...} yerine o kartın id'si yazılsın." if row else ""))
+        if other:
+            parts.append("Ayrıca: " + "; ".join(other) + ". Formları ve listeleri sözleşmedeki uç noktalara "
+                         "bağlayan, eksiksiz çalışan JavaScript yazın.")
+        return " ".join(parts)
 
     @staticmethod
     def is_tool(task: Dict[str, Any]) -> bool:
@@ -857,8 +942,70 @@ class FrontendAgent(BaseAgent):
         contract = (task.get("context_artifacts") or {}).get("shared_contract") or {}
         return isinstance(contract, dict) and str(contract.get("kind") or "").lower() == "tool"
 
+    @staticmethod
+    def spec_language(task: Dict[str, Any]) -> Optional[str]:
+        """11 Dec: 'en' / 'tr' when the Master read the contract from a written specification, else None."""
+        contract = (task.get("context_artifacts") or {}).get("shared_contract") or {}
+        if not isinstance(contract, dict):
+            return None
+        if contract.get("spec"):
+            return "en" if contract.get("lang") == "en" else "tr"
+        # an app asked for in English is built in English (games / tools keep the Turkish tool prompt)
+        return "en" if contract.get("lang") == "en" and contract.get("kind") != "tool" else None
+
+    @staticmethod
+    def is_spec_task(task: Dict[str, Any]) -> bool:
+        contract = (task.get("context_artifacts") or {}).get("shared_contract") or {}
+        return isinstance(contract, dict) and bool(contract.get("spec"))
+
+    def build_spec_prompt(self, task: Dict[str, Any], lang: str) -> str:
+        """
+        11 Dec: the instructor's sample brief describes its own screens ("Add Book" and "Search Books" pages, a
+        navigation bar with the current page highlighted), labels and messages ("Book saved.", "No books found.")
+        in English, without login. The usual rules (Turkish, a card per record, sign-up first) would contradict
+        it, so the page follows the SPECIFICATION the Master puts into the task description.
+        """
+        context = task.get("context_artifacts") or {}
+        context_text = json.dumps(context, ensure_ascii=False, indent=2)[:3000] if context else "(none)"
+        language = "English" if lang == "en" else "Turkish"
+        return (
+            "You are a senior frontend engineer. Build ONE complete web page that implements the SPECIFICATION "
+            "in the task description exactly"
+            + ("" if self.is_spec_task(task) else
+               " (here the SPECIFICATION is the user's requirement in the context: build what it asks for, "
+               "with a page per main task, e.g. add and list)")
+            + ".\n"
+            "Rules:\n"
+            "- Reply with exactly one ```html code block and nothing else.\n"
+            f"- Full HTML document: <!DOCTYPE html>, <html lang=\"{lang}\">, <head> with <meta charset=\"utf-8\">, "
+            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"> and <title> (the application "
+            "name the specification gives), then <body>, ending with </body></html>. Close every tag you open.\n"
+            f"- LANGUAGE: every visible text is {language}. Copy the specification's own headings, field labels, "
+            "button texts and messages word for word (e.g. its success, error, count and empty-result messages).\n"
+            "- PAGES: every page the specification lists is one <section class=\"section\"> of this file. A <nav> "
+            "in <header class=\"app-header\"> has one link per page; clicking a link shows that section and hides the "
+            "others with .hidden; the link of the visible page gets class \"active\"; the first page is visible "
+            "when the app opens. Build ONLY the pages and features the specification lists (no login unless it "
+            "has one).\n"
+            "- STYLE: the page already gets a ready stylesheet. Do NOT write a <style> block, style=\"...\" "
+            f"attributes, CDN links or CSS frameworks. Use ONLY these classes: {CSS_CLASS_GUIDE}.\n"
+            "- JS: one <script> at the end of <body>. Use fetch ONLY on the API CONTRACT paths below, relative "
+            "(e.g. fetch('/api/books')), with JSON bodies; read list answers in the shape the specification shows "
+            "(e.g. data.books, data.count); show the error text the server returns in its error body. Put user "
+            "data on the page ONLY with textContent (never innerHTML), so typed HTML stays text. Forms submit "
+            "with the button and with Enter. Write the complete working code, never a placeholder comment.\n"
+            "- Keep it compact (about 200 lines), no comments.\n\n"
+            f"{self._contract_rules(task)}"
+            f"Task title: {task.get('title', '')}\n"
+            f"Task description: {task.get('description', '')}\n"
+            f"Context from upstream agents:\n{context_text}\n"
+        )
+
     def build_prompt(self, task: Dict[str, Any]) -> str:
         context = task.get("context_artifacts") or {}
+        spec_lang = self.spec_language(task)
+        if spec_lang:
+            return self.build_spec_prompt(task, spec_lang)
         context_text = json.dumps(context, ensure_ascii=False, indent=2)[:4000] if context else "(none)"
         requirement = str(context.get("requirement") or "").strip()[:1500]
         tool = self.is_tool(task)
@@ -940,8 +1087,10 @@ class FrontendAgent(BaseAgent):
             f"{listed}\n"
             "Do not invent other paths (/cart, /checkout, /api/v1/...) or methods. A page that calls any "
             "other endpoint is rejected.\n"
-            + ("MUST LOAD - fetch each of these lists when the page opens (or right after login) and show "
-               "them as cards; this is the app's main data: "
+            + (("MUST CALL - the page uses each of these lists where the specification shows it (e.g. a recent "
+                "list under the add form, the results of a search): " if FrontendAgent.is_spec_task(task) else
+                "MUST LOAD - fetch each of these lists when the page opens (or right after login) and show "
+                "them as cards; this is the app's main data: ")
                + ", ".join(f"GET {p}" for p in list_endpoints(endpoints)) + "\n"
                if list_endpoints(endpoints) else "")
             + (("MUST USE - call each of these with fetch automatically when a game / calculation finishes "
@@ -950,8 +1099,22 @@ class FrontendAgent(BaseAgent):
                 "(e.g. an action button on each card); this is what the app is for: ")
                + FrontendAgent._describe_actions(task, [f"{m} {p}" for m, p in action_endpoints(endpoints)])
                + "\n" if action_endpoints(endpoints) else "")
-            + "\n"
+            + ("ROW ACTIONS - an action whose path has {...} works on ONE record: put its button on EVERY card of "
+               "that list (e.g. 'Ödünç al' on each book card) and call it with that card's id: "
+               + ", ".join(f"{m} {p}" for m, p in action_endpoints(endpoints) if "{" in p) + "\n"
+               if any("{" in p for _, p in action_endpoints(endpoints)) else "")
+            + ("MUST SIGN UP / LOG IN - the contract has POST /register and POST /login: the page must call both "
+               "with JSON.stringify({username, password}) (exactly these keys), keep the token /login returns in "
+               "localStorage and send Authorization: 'Bearer ' + token on every other request.\n"
+               if FrontendAgent._has_auth(endpoints) else "")
+            + "A page that misses any MUST line is rejected.\n\n"
         )
+
+    @staticmethod
+    def _has_auth(endpoints: List[Tuple[str, str]]) -> bool:
+        """Same rule as page_scaffold.has_auth: both POST /register and POST /login are in the contract."""
+        posts = {p.rstrip("/") for m, p in endpoints if m == "POST"}
+        return {"/register", "/login"} <= posts
 
     @staticmethod
     def _describe_actions(task: Dict[str, Any], actions: List[str]) -> str:

@@ -528,8 +528,11 @@ class AppModel:
         return None
 
     def _finish_tables(self):
+        # 11 Dec: a written specification without login gets exactly its columns (no owner column)
+        owners = self.auth or not self.contract.get("spec")
         for table, info in self.tables.items():
-            info["fields"].setdefault("user_id", "INTEGER")
+            if owners:
+                info["fields"].setdefault("user_id", "INTEGER")
             info["is_link"] = bool(info["links"])
             words = " ".join([table, info["name"].lower()] + [ep.get("verb") or "" for ep in self.endpoints
                                                                 if table in (ep.get("table"), ep.get("link"))])
@@ -791,8 +794,14 @@ class AppModel:
                     f" = '{ACTIVE_STATE}'){extra}; any user may do this on any {singular(table or '')}")
         if role == "close":
             state = info.get("state_field") or STATE_FIELD
+            verb = _verb_stem(ep.get("verb") or "")
+            stems = VERB_FIELD_STEMS.get(verb) or (verb[:5],)
+            dated = [f for f in info.get("fields") or {} if f != state and any(s in f for s in stems)
+                     and (any(d in f for d in ("date", "tarih", "time", "zaman")) or f.endswith("_at"))]
+            dates = (f", {dated[0]} = today" if dated else "")
             return (f"UPDATE this {singular(table or '')} (do not insert a new row): {state} = "
-                    f"'{close_label(ep.get('verb') or '') or 'kapandı'}' and its date field = today; only its owner")
+                    f"'{close_label(ep.get('verb') or '') or 'kapandı'}'{dates}; do not change any other field "
+                    f"(keep its own date/time as it is); only its owner")
         if role == "close_via":
             return (f"find the logged-in user's active row in {ep.get('link')} for this id and UPDATE it "
                     f"({self.tables.get(ep.get('link'), {}).get('state_field') or STATE_FIELD} = "

@@ -54,6 +54,22 @@ from src.contracts import (
 )
 
 
+FALLBACK_MODES = frozenset({"fallback", "safe_fallback", "template"})
+
+
+def _is_fallback_result(artifacts: Optional[Dict[str, Any]]) -> bool:
+    """Returns True when the agent fell back to a canned template instead of real model output."""
+    if not isinstance(artifacts, dict):
+        return False
+    mode = str(
+        artifacts.get("generation_mode")
+        or artifacts.get("synthesis_mode")
+        or artifacts.get("review_mode")
+        or ""
+    ).strip().lower()
+    return mode in FALLBACK_MODES or bool(artifacts.get("fallback_reason"))
+
+
 def _read_local_env() -> Dict[str, str]:
     """Reads key-value pairs from the project root .env file without mutating os.environ."""
     if dotenv_values is None:
@@ -297,7 +313,7 @@ def create_worker_app(
         except ImportError:
             pass
 
-        if result.status in ("SUCCESS", "COMPLETED"):
+        if result.status in ("SUCCESS", "COMPLETED") and not _is_fallback_result(result.output_artifacts):
             tracker.complete(run_id, task_id, response_payload, envelope_id)
         else:
             tracker.release(run_id, task_id, envelope_id)

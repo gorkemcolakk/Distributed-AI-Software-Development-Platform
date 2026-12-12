@@ -171,7 +171,9 @@ class TestBackendContractRules(unittest.TestCase):
         self.assertIn("current_user(authorization)", rule)  # no fixed fake user on protected endpoints
         self.assertIn("No SQLAlchemy, no OAuth2 classes", rule)
         from src.master.scaffold import backend_skeleton
-        code = backend_skeleton({"endpoints": []})
+        # 11 Dec: the sign-in plumbing is only there when the contract has sign-in
+        code = backend_skeleton({"endpoints": [{"method": "POST", "path": "/register", "request": ["username", "password"]},
+                                               {"method": "POST", "path": "/login", "request": ["username", "password"]}]})
         self.assertIn("from fastapi.middleware.cors import CORSMiddleware", code)
         self.assertIn("from fastapi.responses import FileResponse", code)
         self.assertIn('return {"token": token', code)

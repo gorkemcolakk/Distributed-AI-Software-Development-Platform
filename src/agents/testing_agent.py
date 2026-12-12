@@ -29,6 +29,7 @@ S5-06 (Berat İnan):
 """
 
 import ast
+import builtins
 import json
 import os
 import re
@@ -36,7 +37,7 @@ import socket
 import urllib.error
 import urllib.request
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Dict, Any, List, Optional, Callable, Tuple
+from typing import Dict, Any, List, Optional, Callable, Set, Tuple
 
 from src.agents.api_contract import (  # noqa: F401 (re-exported for existing imports)
     ALWAYS_ALLOWED_ENDPOINTS, HTTP_METHODS, contract_endpoints, off_contract, path_matches,
@@ -107,10 +108,19 @@ def extract_python_code(raw_response: str) -> str:
     return raw_response.strip()
 
 
-def validate_test_code(code: str) -> Tuple[int, int]:
+def validate_test_code(code: str,
+                       backend_names: Optional[Dict[str, Optional[Set[str]]]] = None) -> Tuple[int, int]:
     """
     Checks that the code parses and defines at least one test function.
     Returns (test_function_count, assertion_count).
+
+    S5-06 (event run, 7 Dec):
+    - Two test_ functions with the same name in one scope are rejected: Python keeps only the last
+      definition, so the first never runs (test_cancel_attendance was defined twice).
+    - With backend_names ({module stem: names defined in that backend file}, see backend_defined_names)
+      every name imported from a backend module must be defined there; otherwise pytest stops at an
+      ImportError and no test runs ('from backend_task_be_1 import app, auth_headers': 8 tests never ran).
+      A module whose names are unknown (None) is not judged.
     """
     try:
         tree = ast.parse(code)
@@ -130,7 +140,202 @@ def validate_test_code(code: str) -> Tuple[int, int]:
 
     if test_functions == 0:
         raise ModelOutputError("Model çıktısında hiçbir test_ fonksiyonu bulunamadı.")
+
+    duplicates = find_duplicate_tests(tree)
+    if duplicates:
+        raise ModelOutputError(
+            "Aynı adlı test fonksiyonları var: " + ", ".join(duplicates)
+            + ". Python yalnızca son tanımı tutar, öncekiler hiç koşmaz; her teste farklı bir ad ver.")
+
+    missing = find_missing_backend_imports(tree, backend_names or {})
+    if missing:
+        raise ModelOutputError(
+            "Backend'de tanımlı olmayan adlar içe aktarılıyor: " + "; ".join(missing)
+            + ". ImportError yüzünden hiçbir test koşmaz; backend'den yalnızca app'i al, "
+              "auth_headers gibi yardımcıları test dosyasının içinde tanımla.")
+
+    undefined = find_undefined_names(tree)
+    if undefined:
+        raise ModelOutputError(
+            "Test dosyasında tanımlanmamış ya da içe aktarılmamış adlar kullanılıyor: " + ", ".join(undefined)
+            + ". Bu satırlar NameError verir ve testler kalır; her adı içe aktar ya da dosyada tanımla.")
     return test_functions, assertions
+
+
+# --------------------------------------------------------------------------------------------------
+# S5-06 (meeting room run-670c8f37): the tests used uuid.uuid4() without `import uuid`, so 0/3 passed with
+# NameError. A name that is used but never bound in the file is either a missing standard import, which
+# add_missing_imports puts in without another model call, or is rejected by validate_test_code.
+# --------------------------------------------------------------------------------------------------
+# name used in the test -> the import line that defines it
+KNOWN_IMPORTS = {
+    **{m: f"import {m}" for m in ("uuid", "json", "time", "random", "string", "os", "re", "math", "secrets",
+                                  "hashlib", "sqlite3", "itertools", "collections", "tempfile", "base64",
+                                  "pytest")},
+    "Path": "from pathlib import Path",
+    "TestClient": "from fastapi.testclient import TestClient",
+    "date": "from datetime import date",
+    "timedelta": "from datetime import timedelta",
+    "timezone": "from datetime import timezone",  # 11 Dec: datetime.now(timezone.utc) in the library run
+}
+# `datetime.now()` needs the class, `datetime.date.today()` the module
+_DATETIME_CLASS_ATTRS = {"now", "utcnow", "today", "fromisoformat", "strptime", "fromtimestamp", "combine", "min", "max"}
+_ALWAYS_BOUND = set(dir(builtins)) | {"__name__", "__file__", "__doc__", "__builtins__", "__spec__"}
+
+
+def find_undefined_names(tree: ast.AST) -> List[str]:
+    """
+    Names the file reads but never binds (import, def, class, assignment, parameter, loop/with/except
+    target, comprehension, global) and that are not builtins, in order of first use. Scopes are not
+    told apart, so a name bound anywhere counts as bound: this finds the sure NameErrors only.
+    A star import makes every name possible, so nothing is reported then.
+    """
+    bound = set(_ALWAYS_BOUND)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                if alias.name == "*":
+                    return []
+                bound.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound.add(node.name)
+        elif isinstance(node, ast.arguments):
+            for arg in node.posonlyargs + node.args + node.kwonlyargs + [node.vararg, node.kwarg]:
+                if arg is not None:
+                    bound.add(arg.arg)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            bound.add(node.id)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            bound.add(node.name)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            bound.update(node.names)
+        elif hasattr(ast, "MatchAs") and isinstance(node, getattr(ast, "MatchAs")) and node.name:
+            bound.add(node.name)
+    undefined: List[str] = []
+    for node in sorted((n for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)),
+                       key=lambda n: (n.lineno, n.col_offset)):
+        if node.id not in bound and node.id not in undefined:
+            undefined.append(node.id)
+    return undefined
+
+
+def _import_line_for(name: str, tree: ast.AST) -> Optional[str]:
+    if name == "datetime":
+        attrs = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)
+                 and isinstance(n.value, ast.Name) and n.value.id == "datetime"}
+        return "from datetime import datetime" if attrs & _DATETIME_CLASS_ATTRS else "import datetime"
+    return KNOWN_IMPORTS.get(name)
+
+
+def add_missing_imports(code: str) -> Tuple[str, List[str]]:
+    """
+    Puts in the import lines for used-but-unbound names that are standard modules or fixed imports
+    (uuid, json, datetime, pytest, TestClient...), after the module docstring and __future__ imports.
+    Returns (code, added import lines); code that does not parse is returned unchanged.
+    """
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return code, []
+    added: List[str] = []
+    for name in find_undefined_names(tree):
+        line = _import_line_for(name, tree)
+        if line and line not in added:
+            added.append(line)
+    if not added:
+        return code, []
+    insert_after = 0
+    for stmt in tree.body:
+        is_docstring = (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant)
+                        and isinstance(stmt.value.value, str))
+        is_future = isinstance(stmt, ast.ImportFrom) and stmt.module == "__future__"
+        if not (is_docstring or is_future):
+            break
+        insert_after = stmt.end_lineno or insert_after
+    lines = code.splitlines()
+    new_code = "\n".join(lines[:insert_after] + added + lines[insert_after:])
+    return new_code, added
+
+
+def find_duplicate_tests(tree: ast.AST) -> List[str]:
+    """'test_x (2 kez)' for every test function defined more than once at module level or in one class."""
+    scopes = [tree] + [n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)]
+    found: List[str] = []
+    for scope in scopes:
+        counts: Dict[str, int] = {}
+        for node in getattr(scope, "body", []):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
+                counts[node.name] = counts.get(node.name, 0) + 1
+        prefix = f"{scope.name}." if isinstance(scope, ast.ClassDef) else ""
+        found += [f"{prefix}{name} ({count} kez)" for name, count in counts.items() if count > 1]
+    return found
+
+
+def find_missing_backend_imports(tree: ast.AST, backend_names: Dict[str, Optional[Set[str]]]) -> List[str]:
+    """`from <backend> import a, b` lines that name something the backend file does not define."""
+    known = {module.lower(): names for module, names in backend_names.items()}
+    missing: List[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ImportFrom) or node.level or not node.module:
+            continue
+        module = node.module.split(".")[-1].lower()
+        names = known.get(module)
+        if names is None:
+            continue
+        absent = [a.name for a in node.names if a.name != "*" and a.name not in names]
+        if absent:
+            missing.append(f"'from {node.module} import {', '.join(a.name for a in node.names)}': "
+                           f"{', '.join(absent)} '{node.module}' içinde yok")
+    return missing
+
+
+_TOP_DEF_RE = re.compile(r"^(?:async[ \t]+def|def|class)[ \t]+(\w+)", re.M)
+_TOP_ASSIGN_RE = re.compile(r"^([A-Za-z_]\w*)[ \t]*(?::[^=\n]*)?=(?!=)", re.M)
+_TOP_FROM_RE = re.compile(r"^from[ \t]+\S+[ \t]+import[ \t]+\(?([^)\n]+)\)?", re.M)
+_TOP_IMPORT_RE = re.compile(r"^import[ \t]+([^\n]+)", re.M)
+
+
+def top_level_names(code: str) -> Set[str]:
+    """Names a module defines at top level (functions, classes, assignments, imports); works on excerpts."""
+    names = set(_TOP_DEF_RE.findall(code or "")) | set(_TOP_ASSIGN_RE.findall(code or ""))
+    for group in _TOP_FROM_RE.findall(code or ""):
+        for part in group.split(","):
+            words = part.strip().split()
+            if words:
+                names.add(words[-1])  # 'x as y' -> y
+    for group in _TOP_IMPORT_RE.findall(code or ""):
+        for part in group.split(","):
+            words = part.strip().split()
+            if words:
+                names.add(words[-1].split(".")[0] if len(words) == 1 else words[-1])
+    return names
+
+
+def backend_defined_names(context: Optional[Dict[str, Any]]) -> Dict[str, Optional[Set[str]]]:
+    """
+    {module stem: names defined in it} for the backend modules in code_under_test. The orchestrator sends
+    only the first 1500 characters: a backend built on the Master's skeleton is completed from the same
+    contract (its names come after the plumbing); for any other cut file the names are unknown (None).
+    """
+    context = context or {}
+    code_under_test = context.get("code_under_test")
+    if not isinstance(code_under_test, dict):
+        return {}
+    result: Dict[str, Optional[Set[str]]] = {}
+    for path, code in code_under_test.items():
+        name = PurePosixPath(str(path).replace("\\", "/")).name
+        if not name.endswith(".py") or name.startswith("test_") or name.endswith("_test.py"):
+            continue
+        code = str(code or "")
+        names = top_level_names(code)
+        if SKELETON_MARKER in code and context.get("shared_contract"):
+            from src.master import scaffold
+            names |= top_level_names(scaffold.backend_skeleton(context["shared_contract"]))
+        elif "(truncated)" in code[-60:]:
+            result[PurePosixPath(name).stem] = None
+            continue
+        result[PurePosixPath(name).stem] = names
+    return result
 
 
 def _literal_path(node: ast.AST) -> Optional[str]:
@@ -386,6 +591,12 @@ def _expected_codes(compare: ast.Compare) -> Optional[set]:
         codes = {e.value for e in right.elts if isinstance(e, ast.Constant) and isinstance(e.value, int)}
         return codes if codes and len(codes) == len(right.elts) else None
     return None
+
+
+def is_spec(task: Dict[str, Any]) -> bool:
+    """11 Dec: the Master marks a contract read from a written specification with "spec": true."""
+    contract = (task.get("context_artifacts") or {}).get("shared_contract")
+    return isinstance(contract, dict) and bool(contract.get("spec"))
 
 
 def find_wrong_status_expectations(code: str, schemas: Dict[Tuple[str, str], Dict[str, Any]],
@@ -678,7 +889,11 @@ class TestingAgent(BaseAgent):
             code = None
             try:
                 code = extract_python_code(raw)
-                test_count, assertion_count = validate_test_code(code)
+                code, imports_added = add_missing_imports(code)
+                if imports_added:
+                    logs.append(f"[{self.name}] Eksik içe aktarmalar eklendi: {', '.join(imports_added)}")
+                test_count, assertion_count = validate_test_code(
+                    code, backend_defined_names(task.get("context_artifacts")))
                 client_problems = find_testclient_problems(code, task.get("context_artifacts"))
                 if client_problems:
                     raise ModelOutputError(
@@ -688,7 +903,10 @@ class TestingAgent(BaseAgent):
                     if off_contract:
                         raise ModelOutputError(
                             "Testler sözleşmede olmayan uç noktaları çağırıyor: " + ", ".join(off_contract))
-                    wrong_expectations = find_wrong_status_expectations(code, schemas, auth=bool(auth_paths(endpoints)))
+                    # 11 Dec: a written specification defines its own error cases (400 for an empty title,
+                    # 409 for a duplicate) that a valid-typed body can trigger; only the contract's own rules apply
+                    wrong_expectations = [] if is_spec(task) else find_wrong_status_expectations(
+                        code, schemas, auth=bool(auth_paths(endpoints)))
                     if wrong_expectations:
                         raise ModelOutputError(
                             "Testlerin durum kodu beklentisi sözleşmeye uymuyor: " + "; ".join(wrong_expectations))
@@ -723,6 +941,7 @@ class TestingAgent(BaseAgent):
             "model_used": self.model_name,
             "generation_mode": "ollama",
             "validation_retries": attempt - 1,
+            "imports_added": imports_added,
             "contract_checked": bool(endpoints),
             "endpoints_called": sorted({f"{m} {p}" for m, p in find_endpoint_calls(code)}),
             "written_path": written_path,
@@ -767,6 +986,8 @@ class TestingAgent(BaseAgent):
                 f"    from fastapi.testclient import TestClient\n"
                 f"    from {module} import app\n"
                 f"    client = TestClient(app)\n"
+                f"- Import ONLY `app` from `{module}`. Helpers such as auth_headers do not exist there: define them\n"
+                f"  in this test file (an import of a missing name stops the whole file with ImportError).\n"
             )
         else:
             import_rule = (
@@ -777,7 +998,9 @@ class TestingAgent(BaseAgent):
             "You are a senior QA engineer. Write a single self-contained Python pytest test file.\n"
             "Rules:\n"
             "- Reply with exactly one ```python code block and nothing else.\n"
-            "- Define at least three test functions whose names start with test_.\n"
+            "- Define at least three test functions whose names start with test_; give each a different name\n"
+            "  (a second def with the same name replaces the first, which then never runs).\n"
+            "- Import every module you use at the top of the file (e.g. `import uuid` before uuid.uuid4()).\n"
             f"{import_rule}"
             "- Use plain assert statements; mock any network, database or file system access.\n"
             "- Cover the normal case, an invalid input case and an edge case.\n\n"
@@ -810,7 +1033,16 @@ class TestingAgent(BaseAgent):
         )
         paths = auth_paths(endpoints)
         domain = {k: s for k, s in schemas.items() if not (paths and _is_auth_or_public(k[1], paths))}
-        if schemas:
+        if schemas and is_spec(task):
+            rules += (
+                "STATUS CODES AND BODIES: follow the API SPECIFICATION in the task description exactly - the\n"
+                "success status it gives (e.g. 201 on create), each error case it lists with its status and\n"
+                "error body, and the response shape of lists (e.g. data['books'] and data['count']).\n"
+                "Use a unique value (uuid) in each created record so a duplicate check does not fail other tests.\n"
+                "Each test creates the records it checks itself (e.g. add 3 records before expecting a list of 3);\n"
+                "never rely on records another test made, and compare error messages exactly as the document writes them.\n"
+            )
+        elif schemas:
             rules += (
                 "STATUS CODES:\n"
                 "- A valid request sends EVERY field of the valid body above with the same value types;\n"

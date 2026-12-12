@@ -378,6 +378,9 @@ def compose_requirement(note: str, documents: Sequence[DocumentText], limit: int
 _APP_NOUN = r"(?:uygulamas[ıi]|sistemi|sitesi|platformu|portal[ıi])"
 _TITLE_LINE = re.compile(rf"\b{_APP_NOUN}\b", re.IGNORECASE)
 _APP_PHRASE = re.compile(rf"((?:[a-zçğıöşüâîû]+\s+){{1,3}}){_APP_NOUN}\b")
+# 11 Dec: the instructor's English brief is headed "Simple Library Management System (SLMS)"
+_TITLE_LINE_EN = re.compile(r"\b(?:system|application|app|portal|platform|website|web site|tracker|manager"
+                            r"|planner|store|shop)\b", re.IGNORECASE)
 _FILLER = {"ve", "bir", "için", "ile", "bu", "da", "de", "olan", "yeni", "basit", "küçük"}
 
 
@@ -391,11 +394,13 @@ def document_app_name(text: str, limit: int = 60) -> Optional[str]:
     the text ("... ders rezervasyon sistemi" -> "Ders Rezervasyon Sistemi"). None when it names none."""
     lines = [line.strip(" #*-•\t") for line in text.splitlines() if line.strip()][:25]
     for line in lines:
+        if "  " in line and not re.search(r"\S \S", line):
+            line = re.sub(r"\s+", " ", line)  # PDF text puts two spaces between all words of a line
         for part in re.split(r"\s+[-–—:|]\s+|:\s+|\s{2,}", line):
-            part = part.strip()
+            part = re.sub(r"\s*\([A-Z0-9]{2,8}\)$", "", part.strip())  # "... System (SLMS)"
             # a heading, not a sentence: short and not ending like one
-            if (_TITLE_LINE.search(part) and 2 <= len(part.split()) <= 6 and len(part) <= limit
-                    and not part.endswith((".", "!", "?", ","))):
+            if ((_TITLE_LINE.search(part) or _TITLE_LINE_EN.search(part)) and 2 <= len(part.split()) <= 6
+                    and len(part) <= limit and not part.endswith((".", "!", "?", ","))):
                 return part
     lowered = text[:3000].replace("I", "ı").replace("İ", "i").lower()
     for match in _APP_PHRASE.finditer(lowered):
@@ -413,6 +418,11 @@ def requirement_title(note: str, documents: Sequence[DocumentText], limit: int =
     readable = [doc for doc in documents if doc.ok]
     for doc in readable:
         name = document_app_name(doc.text, limit)
+        if name:
+            return name
+    if len(str(note or "").strip().splitlines()) >= 3:
+        # 11 Dec: a brief pasted into the box (not attached) names the app the same way a document does
+        name = document_app_name(note, limit)
         if name:
             return name
     words = " ".join(clean_text(note).split())

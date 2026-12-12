@@ -30,7 +30,7 @@ from src.agents.backend_agent import (
     resolve_safe_output_path,
 )
 from src.api.worker_server import create_worker_app, WorkerHttpClient
-from src.contracts import TaskPayloadContract_v1
+from src.contracts import DuplicateTaskTracker, TaskPayloadContract_v1
 
 
 class TestWorkerServerEndpoints(unittest.TestCase):
@@ -144,6 +144,60 @@ class TestWorkerServerEndpoints(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         data = resp.json()
         self.assertTrue(data["acknowledged"])
+
+    def test_fallback_result_releases_tracker_instead_of_caching(self):
+        """Fallback/template outputs must call tracker.release so a retry re-runs the model instead of returning cached fallback."""
+        valid_reply = (
+            "```python\n"
+            "from fastapi import FastAPI\n"
+            "app = FastAPI()\n"
+            "@app.get('/health')\n"
+            "def health():\n"
+            "    return {'status': 'HEALTHY'}\n"
+            "```\n"
+        )
+        tracker = DuplicateTaskTracker()
+        agent = BackendAgent(use_ollama=True, fallback_enabled=True)
+        client = TestClient(create_worker_app(agent=agent, auth_token=self.test_token, duplicate_tracker=tracker))
+        headers = {"Authorization": f"Bearer {self.test_token}"}
+        payload = {
+            "run_id": "run-fb-retry-1",
+            "task_id": "task-be-fb-1",
+            "title": "Catalog API",
+            "category": "BACKEND",
+            "description": "CRUD endpoints for catalog",
+        }
+
+        with patch.object(
+            agent,
+            "_call_ollama",
+            side_effect=[
+                OllamaCallError("Ollama timeout", error_type="TIMEOUT"),
+                valid_reply,
+            ],
+        ) as mock_call:
+            # 1. First call fails over to safe_fallback -> must NOT be cached in tracker
+            resp1 = client.post("/task", json=payload, headers=headers)
+            self.assertEqual(resp1.status_code, 200)
+            data1 = resp1.json()
+            self.assertEqual(data1["output_artifacts"]["synthesis_mode"], "safe_fallback")
+            self.assertFalse(data1.get("duplicate_cached", False))
+
+            # 2. Retry with same (run_id, task_id) must invoke Ollama again rather than returning cached fallback
+            resp2 = client.post("/task", json=payload, headers=headers)
+            self.assertEqual(resp2.status_code, 200)
+            data2 = resp2.json()
+            self.assertEqual(data2["output_artifacts"]["synthesis_mode"], "ollama_inference")
+            self.assertFalse(data2.get("duplicate_cached", False))
+            self.assertEqual(mock_call.call_count, 2)
+
+            # 3. Real model output IS cached -> subsequent duplicate returns cached response without calling Ollama
+            resp3 = client.post("/task", json=payload, headers=headers)
+            self.assertEqual(resp3.status_code, 200)
+            data3 = resp3.json()
+            self.assertTrue(data3.get("duplicate_cached"))
+            self.assertEqual(data3["output_artifacts"]["synthesis_mode"], "ollama_inference")
+            self.assertEqual(mock_call.call_count, 2)
 
 
 class TestBackendAgentOllamaAndFallback(unittest.TestCase):

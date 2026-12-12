@@ -34,9 +34,15 @@ from src.contracts import (
 from src.agents.integration_checks import (
     CONTRACT_FILE,
     check_contract_conformance,
+    check_created_status_expectations,
+    check_duplicate_test_names,
     check_fallback_artifacts,
+    check_import_time_network,
+    check_test_routes_exist,
+    check_tests_without_test_functions,
     check_cross_file_consistency,
     check_stub_endpoints,
+    check_tests_target_backend,
     check_undefined_names,
     contract_spec,
     count_html_angle_brackets,
@@ -575,12 +581,27 @@ class IntegrationAgent(BaseAgent if isinstance(BaseAgent, type) else object):
         # 3c. 5 Ara: Master'ın ortak sözleşmesine ve üretim biçimine karşı kural tabanlı denetimler.
         # 4 Aralık: /books-/loans sözleşmesine /api/v1/items yazan backend (BackendAgent'ın yedek şablonu) ve hiç
         # fetch etmeyen sayfa "APPROVED, 0 bulgu" almıştı. Bir denetim çökerse paket doğrulanmamış sayılır.
+        fallback_files: set = set()  # yedek şablon bulgusu olan dosyalar: test denetimi onları tekrar raporlamaz
+
+        def run_fallback_check() -> List[IntegrationFinding]:
+            found = check_fallback_artifacts(valid_files_for_llm, upstream_artifacts, shared_contract)
+            fallback_files.update(f.file_path for f in found)
+            return found
+
         rule_checks = (
             ("Sözleşme uyum", lambda: check_contract_conformance(valid_files_for_llm, shared_contract)),
-            ("Yedek şablon", lambda: check_fallback_artifacts(valid_files_for_llm, upstream_artifacts,
-                                                              shared_contract)),
+            ("Yedek şablon", run_fallback_check),
             ("Doldurulmamış uç (stub)", lambda: check_stub_endpoints(valid_files_for_llm, shared_contract)),
             ("Tanımsız ad / eksik import", lambda: check_undefined_names(valid_files_for_llm)),
+            # 7 Ara: 6 Aralık kurs run'ında backend'i import etmeyen / TestClient'a URL veren test dosyası APPROVED aldı
+            ("Test dosyası ↔ backend", lambda: check_tests_target_backend(valid_files_for_llm, skip=fallback_files)),
+            # 7 Ara kör nokta ölçümü: bulgu yok -> APPROVED geçen test dosyası hataları
+            ("Test fonksiyonu yok", lambda: check_tests_without_test_functions(valid_files_for_llm, skip=fallback_files)),
+            ("Çift test adı", lambda: check_duplicate_test_names(valid_files_for_llm, skip=fallback_files)),
+            ("Import anında ağ isteği", lambda: check_import_time_network(valid_files_for_llm, skip=fallback_files)),
+            ("Testteki rota ↔ backend", lambda: check_test_routes_exist(valid_files_for_llm, skip=fallback_files)),
+            ("201 rotasında 200 beklentisi",
+             lambda: check_created_status_expectations(valid_files_for_llm, skip=fallback_files)),
         )
         for label, run_check in rule_checks:
             try:

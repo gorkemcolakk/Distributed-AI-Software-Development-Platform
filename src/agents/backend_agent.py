@@ -220,6 +220,10 @@ def validate_cross_category_output(category: str, code: str) -> Tuple[int, List[
     return validate_backend_code(code)
 
 
+DEFAULT_NUM_PREDICT = 2048
+PAGE_TASK_NUM_PREDICT = 4096
+
+
 class BackendAgent(BaseAgent):
     """Specialized Agent for Backend API & Business Logic development (with cross-category failover support)."""
 
@@ -247,12 +251,19 @@ class BackendAgent(BaseAgent):
         self.ollama_host = (ollama_host or os.getenv("OLLAMA_HOST", "http://localhost:11434")).rstrip("/")
         self.timeout = int(timeout or os.getenv("BACKEND_OLLAMA_TIMEOUT") or os.getenv("OLLAMA_TIMEOUT", "45"))
         self.num_ctx = int(num_ctx if num_ctx is not None else (os.getenv("BACKEND_NUM_CTX") or os.getenv("OLLAMA_NUM_CTX", "8192")))
-        self.num_predict = int(num_predict if num_predict is not None else (os.getenv("BACKEND_NUM_PREDICT") or os.getenv("OLLAMA_NUM_PREDICT", "2048")))
+        self.num_predict = int(num_predict if num_predict is not None else (os.getenv("BACKEND_NUM_PREDICT") or os.getenv("OLLAMA_NUM_PREDICT", str(DEFAULT_NUM_PREDICT))))
         self.use_ollama = _env_flag("BACKEND_AGENT_USE_OLLAMA", True) if use_ollama is None else use_ollama
         self.fallback_enabled = _env_flag("FALLBACK_ENABLED", True) if fallback_enabled is None else fallback_enabled
         self.output_dir = output_dir if output_dir is not None else os.getenv("BACKEND_AGENT_OUTPUT_DIR", "")
         self._injected_llm_client = llm_client
-        self.llm_client = llm_client or self._call_ollama
+        self._default_llm_client = self._call_ollama
+        self.llm_client = llm_client or self._default_llm_client
+
+    def _num_predict_for_category(self, category: str) -> int:
+        """Page (FRONTEND) tasks require 4096 output tokens so HTML is not truncated before </body></html>."""
+        if (category or "").strip().upper() == "FRONTEND":
+            return max(self.num_predict, PAGE_TASK_NUM_PREDICT)
+        return self.num_predict
 
     def _testing_specialist(self):
         # Imported here to avoid circular import between BackendAgent and TestingAgent
@@ -277,20 +288,33 @@ class BackendAgent(BaseAgent):
         category = str(task.get("category", "BACKEND")).strip().upper()
         context_text = json.dumps(context, ensure_ascii=False, indent=2)[:5000] if context else "(none)"
 
+        contract = context.get("shared_contract") if isinstance(context.get("shared_contract"), dict) else {}
+        # 11 Dec: a written specification (contract "spec") or an app without login has no users / tokens tables
+        has_login = not contract or any(str(ep.get("path") or "").rstrip("/") == "/login"
+                                        for ep in contract.get("endpoints") or [] if isinstance(ep, dict))
+        from src.agents.frontend_agent import FrontendAgent  # the page language rule lives there
+        spec_lang = FrontendAgent.spec_language(task)
         if category == "DATABASE":
+            users_rule = (
+                "- Always include `users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE, password TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'user')` and `tokens (token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), created_at REAL)` alongside all domain tables in the contract/requirements.\n"
+                if has_login else
+                "- Create exactly the tables and columns of the shared contract (this app has no login: no users or tokens tables).\n")
             return (
                 "You are a senior database engineer. Design a relational SQLite 3 database schema.\n"
                 "Rules:\n"
                 "- Reply with exactly one ```sql code block and nothing else.\n"
                 "- The SQL must run unchanged on SQLite 3 (no SERIAL, no AUTO_INCREMENT, no ENUM, no schema names).\n"
                 "- Use ONLY CREATE TABLE IF NOT EXISTS and CREATE INDEX IF NOT EXISTS statements, with INTEGER PRIMARY KEY, NOT NULL, UNIQUE, and FOREIGN KEY ... REFERENCES constraints.\n"
-                "- Always include `users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE, password TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'user')` and `tokens (token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), created_at REAL)` alongside all domain tables in the contract/requirements.\n"
+                + users_rule +
                 "- Do NOT use CHECK(...) constraints, triggers, subqueries, PRAGMA, ATTACH, DETACH, or VACUUM.\n"
                 "- Do NOT output Python or prose.\n\n"
                 f"Task title: {title}\n"
                 f"Task description: {description}\n"
                 f"Project context:\n{context_text}\n"
             )
+
+        if category == "FRONTEND" and spec_lang:
+            return FrontendAgent.build_spec_prompt(FrontendAgent.__new__(FrontendAgent), task, spec_lang)
 
         if category == "FRONTEND":
             return (
@@ -321,17 +345,35 @@ class BackendAgent(BaseAgent):
             )
 
         if "BACKEND SKELETON" in description:
+            keep = ("the existing imports, `CORSMiddleware`, `sqlite3` database setup, tables, error handlers, "
+                    "`insert`, `query`, or `GET /` plumbing. This app has NO login: do not add users, tokens, "
+                    "/register, /login or current_user.") if not has_login else (
+                    "the existing imports, `CORSMiddleware`, `sqlite3` database setup, tables (`users` and domain "
+                    "tables), `/register`, `/login`, `current_user`, `insert`, `query`, or `GET /` plumbing. Do NOT "
+                    "add a separate tokens table; keep token authentication on the `users.token` column as "
+                    "implemented in the skeleton.")
+            # 11 Dec: the instructor's brief gives statuses, bodies and messages per endpoint
+            spec_rule = (
+                "6. FOLLOW THE SPECIFICATION in the description for every endpoint: the exact path, the success "
+                "status (already in the decorator), the response body shape, input clean-up (strip text first: "   " counts as empty) and "
+                "every validation / error case with its status and the document's exact message: "
+                "`raise HTTPException(<status>, \"<message>\")` (the skeleton turns it into the document's error "
+                "body). Add nothing the specification does not ask for.\n") if contract.get("spec") else ""
             return (
                 "You are an expert Backend Software Architect and Senior Python Engineer.\n"
                 f"Complete the FastAPI backend skeleton provided below for task '{task_id}': {title}.\n\n"
                 f"Requirements & Skeleton:\n{description}\n\n"
                 f"Architecture Context:\n{context_text}\n\n"
                 "STRICT SKELETON RULES (MUST FOLLOW EVERY RULE):\n"
-                "1. KEEP THE MASTER'S SKELETON INTACT: Do NOT remove, rewrite, or alter the existing imports, `CORSMiddleware`, `sqlite3` database setup, tables (`users` and domain tables), `/register`, `/login`, `current_user`, `insert`, `query`, or `GET /` plumbing. Do NOT add a separate tokens table; keep token authentication on the `users.token` column as implemented in the skeleton.\n"
-                "2. FILL ONLY THE STUBS: Replace ONLY the `raise HTTPException(501, ...)` endpoint stubs using the skeleton's `insert`, `query` and `current_user` helpers with working `sqlite3` business logic matching the requirements and `shared_contract`.\n"
+                + (f"1. KEEP THE MASTER'S SKELETON INTACT: Do NOT remove, rewrite, or alter {keep}\n"
+                   "2. FILL ONLY THE STUBS: Replace ONLY the `raise HTTPException(501, ...)` endpoint stubs using the skeleton's "
+                   + ("`insert` and `query`" if not has_login else "`insert`, `query` and `current_user`")
+                   + " helpers with working `sqlite3` business logic matching the requirements and `shared_contract`.\n")
+                +
                 "3. NO FORBIDDEN LIBRARIES: NEVER import SQLAlchemy, `OAuth2PasswordRequestForm`, or `OAuth2PasswordBearer`.\n"
                 "4. DYNAMIC DATES (NO HARDCODED DATES): NEVER hardcode literal date/timestamp strings (such as `'2023-12-31'`, `'2024-01-01'`, etc.) in SQL queries, default values, or business logic. The skeleton adds no new imports, so compute dates inside SQL with SQLite `CURRENT_TIMESTAMP` / `date('now', '+14 days')` (e.g. `query(\"SELECT date('now', '+14 days') AS d\")[0]['d']`); never use `datetime`, `date` or `timedelta` unless the skeleton already imports them.\n"
                 "5. Output the COMPLETE runnable Python file enclosed in ```python ``` markdown fences.\n"
+                + spec_rule
             )
 
         return (
@@ -350,7 +392,7 @@ class BackendAgent(BaseAgent):
             "8. Output ONLY executable Python code enclosed in ```python ``` markdown fences.\n"
         )
 
-    def _call_ollama(self, prompt: str) -> str:
+    def _call_ollama(self, prompt: str, num_predict: Optional[int] = None) -> str:
         """Sends request to local Ollama model instance."""
         if not _is_ollama_reachable(self.ollama_host, timeout=1.0):
             raise OllamaCallError(
@@ -358,6 +400,7 @@ class BackendAgent(BaseAgent):
                 error_type="CONNECTION_REFUSED"
             )
 
+        effective_num_predict = self.num_predict if num_predict is None else int(num_predict)
         body = json.dumps({
             "model": self.model_name,
             "prompt": prompt,
@@ -366,7 +409,7 @@ class BackendAgent(BaseAgent):
                 "temperature": 0.2,
                 "seed": 42,
                 "num_ctx": self.num_ctx,
-                "num_predict": self.num_predict,
+                "num_predict": effective_num_predict,
             }
         }).encode("utf-8")
 
@@ -818,17 +861,22 @@ def delete_item(item_id: str, current_user: Optional[Dict[str, Any]] = Depends(g
         synthesis_mode = "ollama_inference"
         fallback_reason: Optional[str] = None
 
+        effective_num_predict = self._num_predict_for_category(category)
+
         if self.use_ollama:
             prompt = self._build_prompt(task)
             limits_info = (
                 f"model={self.model_name}, num_ctx={self.num_ctx}, "
-                f"num_predict={self.num_predict}, timeout={self.timeout}s, prompt_chars={len(prompt)}"
+                f"num_predict={effective_num_predict}, timeout={self.timeout}s, prompt_chars={len(prompt)}"
             )
             start_msg = f"[{self.name}] Sending prompt to local Ollama ({limits_info}) at {self.ollama_host}..."
             logs.append(start_msg)
             print(start_msg, flush=True)
             try:
-                raw_response = self.llm_client(prompt)
+                if self.llm_client == self._default_llm_client:
+                    raw_response = self._call_ollama(prompt, num_predict=effective_num_predict)
+                else:
+                    raw_response = self.llm_client(prompt)
                 extracted_code = extract_fenced_code(raw_response)
                 validate_cross_category_output(category, extracted_code)
                 code = extracted_code
@@ -854,10 +902,10 @@ def delete_item(item_id: str, current_user: Optional[Dict[str, Any]] = Depends(g
         else:
             fb_msg = (
                 f"[{self.name}] [FALLBACK] BACKEND_AGENT_USE_OLLAMA is false "
-                f"(model={self.model_name}, num_ctx={self.num_ctx}, num_predict={self.num_predict}). "
+                f"(model={self.model_name}, num_ctx={self.num_ctx}, num_predict={effective_num_predict}). "
                 "Generating deterministic code template."
             )
-            fallback_reason = f"BACKEND_AGENT_USE_OLLAMA is false (model={self.model_name}, num_ctx={self.num_ctx}, num_predict={self.num_predict})"
+            fallback_reason = f"BACKEND_AGENT_USE_OLLAMA is false (model={self.model_name}, num_ctx={self.num_ctx}, num_predict={effective_num_predict})"
             logs.append(fb_msg)
             print(fb_msg, flush=True)
             code = self._generate_fallback_for_category(task)

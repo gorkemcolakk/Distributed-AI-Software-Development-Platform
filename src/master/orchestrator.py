@@ -38,7 +38,8 @@ from src.contracts import (
     normalize_worker_status,
     validate_master_tasks,
 )
-from src.master import browser_check, db_manager, generated_tests, page_scaffold, scaffold, smoke_test
+from src.master import (browser_check, contract_completion, db_manager, generated_tests, page_scaffold, scaffold,
+                        smoke_test, spec_reader)
 from src.security.error_classification import classify_task_result, ErrorKind
 from src.security.input_validation import validate_requirement_text
 from src.security.output_sanitizer import redact_secrets, safe_log_message
@@ -94,7 +95,8 @@ def check_remote_backend_output(category: str, agent: Any, raw_files: List[Any])
     return f"[{WorkerErrorCode.CONTRACT_VIOLATION.value}] {agent.name} arka uç görevinde FastAPI uygulaması (.py) üretmedi"
 
 
-def check_testing_output(category: str, agent: Any, raw_files: List[Any]) -> Optional[str]:
+def check_testing_output(category: str, agent: Any, raw_files: List[Any],
+                         context: Optional[Dict[str, Any]] = None) -> Optional[str]:
     """
     S5 (4 Dec): the last of the category guards. When the TESTING task fails over to an agent that answers
     with something else (the Frontend agent writes ui_task_qa_1.html), there are no tests to run but the task
@@ -102,22 +104,63 @@ def check_testing_output(category: str, agent: Any, raw_files: List[Any]) -> Opt
     required, from a remote worker or a local agent alike (a page is never a test); otherwise
     CONTRACT_VIOLATION and the next agent is tried. No files at all (the Testing agent's labelled template)
     is left to the other checks.
+
+    S5 (6 Dec): in the course registration run the test file came from a failover agent and called
+    TestClient("http://localhost:8000") without importing the backend, so 0/4 tests could run. When the task's
+    context names the backend (code_under_test), a test file must import that module and pass the app to
+    TestClient (testing_agent.find_testclient_problems, the rule the agents check themselves since #93).
+    A test file that does not parse is left to pytest.
     """
     if category != "TESTING" or not raw_files:
         return None
-    for f in raw_files:
-        if isinstance(f, dict) and generated_tests.is_test_file(f.get("filename") or f.get("path") or ""):
+    tests = [f for f in raw_files
+             if isinstance(f, dict) and generated_tests.is_test_file(f.get("filename") or f.get("path") or "")]
+    if not tests:
+        return f"[{WorkerErrorCode.CONTRACT_VIOLATION.value}] {agent.name} test görevinde test dosyası (test_*.py) üretmedi"
+    from src.agents.testing_agent import find_testclient_problems
+    problems: List[str] = []
+    for f in tests:
+        try:
+            found = find_testclient_problems(str(f.get("content") or ""), context or {})
+        except SyntaxError:
             return None
-    return f"[{WorkerErrorCode.CONTRACT_VIOLATION.value}] {agent.name} test görevinde test dosyası (test_*.py) üretmedi"
+        if not found:
+            return None
+        problems.extend(found)
+    return (f"[{WorkerErrorCode.CONTRACT_VIOLATION.value}] {agent.name} test görevinde backend'i çalıştırmayan "
+            f"test yazdı: {problems[0]}")
 
 
 SKELETON_HEADER = "BACKEND SKELETON (complete it, keep the plumbing):"
+RULES_HEADER = {
+    TaskCategory.BACKEND: "BUSINESS RULES of the requirement (enforce each one in the endpoint logic, raise HTTPException with the given code when it is broken):",
+}
 # S5 (3 Dec): an attached document can make the requirement tens of thousands of characters long. The
 # planner reads all of it; the agents get its beginning only, because they cut their whole context to
 # 4000-6000 characters and the shared contract comes after the requirement there.
 AGENT_REQUIREMENT_CHARS = 1500
 AGENT_REQUIREMENT_CUT = ("[...] (long requirement shortened: the Master planner read all of it, "
                          "follow the shared_contract)")
+
+
+# 11 Dec: for a written specification (contract["spec"]) the agents that build the app get the document itself
+# in their task description (their context JSON is cut at 4000-6000 characters, the contract is not enough to
+# know the screens, labels and messages). TESTING gets only the endpoint sections (its model has a small window).
+SPEC_HEADER = "SPECIFICATION (the requirement document; build exactly what it says, nothing it puts out of scope):"
+API_SPEC_HEADER = "API SPECIFICATION (from the requirement document):"
+SPEC_DOCUMENT_CHARS = 9000
+
+
+def spec_block(category: Any, contract: Optional[Dict[str, Any]], requirement_text: str) -> str:
+    """The part of the requirement document the agent of this category gets, or "" (no specification)."""
+    if not contract or not contract.get("spec"):
+        return ""
+    if category in (TaskCategory.BACKEND, TaskCategory.FRONTEND):
+        return f"{SPEC_HEADER}\n{spec_reader.condensed(requirement_text, SPEC_DOCUMENT_CHARS)}"
+    if category == TaskCategory.TESTING:
+        parts = [str(ep.get("spec")) for ep in contract.get("endpoints") or [] if isinstance(ep, dict) and ep.get("spec")]
+        return (f"{API_SPEC_HEADER}\n" + "\n".join(f"- {p}" for p in parts)) if parts else ""
+    return ""
 
 
 def requirement_for_agents(requirement_text: str) -> str:
@@ -556,7 +599,8 @@ class MasterOrchestrator:
                             is_successful = False
                             error_message = be_output_err
                     if is_successful:
-                        qa_output_err = check_testing_output(category, agent, raw_files)
+                        qa_output_err = check_testing_output(category, agent, raw_files,
+                                                             dispatch_task.get("context_artifacts") or {})
                         if qa_output_err is not None:
                             is_successful = False
                             error_message = qa_output_err
@@ -688,6 +732,7 @@ class MasterOrchestrator:
         self.duplicate_tracker.clear()
         self.dispatched_envelopes = []
         self._attempt_logs_by_task: Dict[str, List[Dict[str, Any]]] = {}
+        self._run_requirement = requirement_text  # the smoke repair of a specification's backend needs it again
 
         # S5-01 telemetry: planning, task execution and the checks after it are timed separately
         run_t0 = time.perf_counter()
@@ -710,7 +755,9 @@ class MasterOrchestrator:
         project_context = {"project_title": project_title, "requirement": requirement_for_agents(requirement_text)}
         # S4-07: every agent gets the same entity / field / endpoint names from the Master model
         if decomposition.get("shared_contract"):
-            project_context["shared_contract"] = decomposition["shared_contract"]
+            # 11 Dec: without the document excerpts (they go into the task descriptions, see spec_block)
+            project_context["shared_contract"] = contract_completion.strip_spec_details(decomposition["shared_contract"])
+        full_contract = decomposition.get("shared_contract")
 
         # Track upstream task outputs & generated file contents across the DAG (S3-01 / S3-05 / S4-04)
         completed_task_artifacts: Dict[str, Dict[str, Any]] = {}
@@ -847,11 +894,20 @@ class MasterOrchestrator:
                     # S5 (30 Nov): the Master writes the plumbing, the model writes the endpoint logic
                     dispatch_task["description"] = (
                         f"{dispatch_task.get('description', '')}\n\n{SKELETON_HEADER}\n"
-                        f"```python\n{scaffold.model_skeleton(project_context['shared_contract'])}\n```")
+                        f"```python\n{scaffold.model_skeleton(full_contract)}\n```")
+                rules = (project_context.get("shared_contract") or {}).get("rules") or []
+                if rules and category == TaskCategory.BACKEND:
+                    # 9 Dec: the requirement's business rules, which the agents' 1500 characters may not reach
+                    dispatch_task["description"] = (
+                        f"{dispatch_task.get('description', '')}\n\n{RULES_HEADER[category]}\n"
+                        + "\n".join(f"- {r}" for r in rules))
                 if category == TaskCategory.FRONTEND and project_context.get("shared_contract"):
                     brief = page_scaffold.ui_brief(project_context["shared_contract"])
                     if brief:
                         dispatch_task["description"] = f"{dispatch_task.get('description', '')}\n\n{brief}"
+                document = spec_block(category, full_contract, requirement_text)
+                if document:
+                    dispatch_task["description"] = f"{dispatch_task.get('description', '')}\n\n{document}"
                 # Preserve any extra custom keys from task dict
                 for k, v in task.items():
                     if k not in dispatch_task:
@@ -1265,15 +1321,22 @@ class MasterOrchestrator:
         for round_no in range(1, smoke_repair_rounds() + 1):
             failures = _smoke_failures(best)
             fix_task = dict(original)
+            auth = page_scaffold.has_auth(contract)
+            # 11 Dec: the repair of a specification's backend gets the document again (exact statuses / messages)
+            document = spec_block(TaskCategory.BACKEND, contract, getattr(self, "_run_requirement", ""))
             fix_task.update({
                 # a new task id per round: workers cache finished (run_id, task_id) pairs and replay them
                 "task_id": f"{original['task_id']}-fix{round_no}",
                 "run_id": run_id,
                 "description": (
                     f"{original.get('description', '')}\n\n"
-                    "YOUR FILE FAILED THE AUTOMATIC SMOKE TEST (a real client registered, logged in and called "
-                    "every endpoint). Return the COMPLETE corrected file. Keep the Master's plumbing (imports, "
-                    "CORS, database setup, /register, /login, current_user, GET /) exactly as it is and fix:\n- "
+                    + (f"{document}\n\n" if document else "")
+                    + "YOUR FILE FAILED THE AUTOMATIC SMOKE TEST (a real client "
+                    + ("registered, logged in and called" if auth else "called")
+                    + " every endpoint). Return the COMPLETE corrected file. Keep the Master's plumbing (imports, "
+                    + ("CORS, database setup, /register, /login, current_user, GET /" if auth
+                       else "CORS, database setup, error format, GET /")
+                    + ") exactly as it is and fix:\n- "
                     + "\n- ".join(failures)
                     + f"\n\nCurrent file ({relative}, Master plumbing shortened):\n```python\n"
                     f"{scaffold.compact_plumbing(best_code)[:7000]}\n```"),
