@@ -573,7 +573,7 @@ _IN_USE = re.compile(r"\b(?:borrowed|on loan|rented|booked|in use|with (?:an? )?
 _ABOUT_OWNER = re.compile(r"\b(?:owner|own|admin|other user\w*|baska\w*|kendi\w*|yonetici\w*)\b")
 ROOM_FIELDS = ("capacity", "kontenjan", "kapasite", "quota", "max_participants", "max_attendees", "seats", "total_seats", "max_students",
          "max_capacity", "participant_limit", "places", "slots")
-_STOCKS = ("stock", "stok", "stock_quantity", "in_stock", "stock_count", "stok_adedi", "stok_miktari", "quantity", "adet", "miktar")
+_STOCKS = ("copies", "available_copies", "total_copies", "copy_count", "kopya_sayisi", "stock", "stok", "stock_quantity", "in_stock", "stock_count", "stok_adedi", "stok_miktari", "quantity", "adet", "miktar")
 _AMOUNTS = ("quantity", "qty", "adet", "miktar", "amount", "count", "seats", "tickets", "ticket_count", "bilet_sayisi", "number_of_tickets")
 
 
@@ -615,6 +615,8 @@ def read_guards(text: str, contract: Optional[Dict[str, Any]], status: int = 409
                 field = next((n for n in names if fields.get(n) in NUMERIC), None)
                 clause = next((c for c in clauses if words.search(fold(c))), None)
                 own = said(lambda m: bool(words.search(m)), makers)
+                if kind == "stock" and not clause and not own and info["exclusive"] and field and not said(lambda m: "already" in m or "zaten" in m, makers):
+                    clause = "copies"  # 12 Dec: a book with 3 copies can be borrowed three times
                 if not makers or field is None or (clause is None and own is None):
                     continue
                 amount = next((n for n in _AMOUNTS if info["fields"].get(n) in NUMERIC), None)

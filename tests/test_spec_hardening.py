@@ -527,6 +527,48 @@ class RulesBetweenRecords(SpecCase):
         self.say(client, "POST", "/orders", 409, {"product_id": 1, "quantity": 2}, answer={"error": "Not enough stock."})
         self.assertEqual(self.say(client, "GET", "/products/1", 200)["stock"], 1)
 
+    def test_a_cancelled_or_changed_order_moves_the_stock(self):
+        client = self.client(self.contract(docs.SHOP_STOCK + """
+PUT /orders/{id} { "quantity": 3 } -> 200 { "id": 1, "product_id": 1, "quantity": 3, "total": 30.0 }
+DELETE /orders/{id} -> 204
+POST /orders/{id}/cancel -> 200 { "id": 1, "product_id": 1, "quantity": 2, "total": 20.0, "status": "cancelled" }"""))
+        self.say(client, "POST", "/products", 201, {"name": "Pen", "price": 10, "stock": 5})
+
+        def stock():
+            return self.say(client, "GET", "/products/1", 200)["stock"]
+        self.say(client, "POST", "/orders", 201, {"product_id": 1, "quantity": 2})
+        self.say(client, "PUT", "/orders/1", 200, {"quantity": 5})
+        self.assertEqual(stock(), 0)
+        self.say(client, "PUT", "/orders/1", 409, {"quantity": 6}, answer={"error": "Not enough stock."})
+        self.say(client, "PUT", "/orders/1", 200, {"quantity": 1})
+        self.assertEqual(stock(), 4)
+        self.say(client, "POST", "/orders/1/cancel", 200)
+        self.assertEqual(stock(), 5)
+        self.say(client, "DELETE", "/orders/1", 204)  # already cancelled: not twice
+        self.assertEqual(stock(), 5)
+        self.say(client, "POST", "/orders", 201, {"product_id": 1, "quantity": 3})
+        self.say(client, "DELETE", "/orders/2", 204)
+        self.assertEqual(stock(), 5)
+
+    def test_a_book_with_two_copies(self):
+        """12 Dec: one loan locked the book although there was a second copy."""
+        fields = [{"name": "title", "type": "text"}, {"name": "copies", "type": "integer"}]
+        contract = complete_contract({
+            "entities": [{"name": "Book", "table": "books", "fields": fields},
+                         {"name": "Loan", "table": "loans", "fields": [{"name": "book_id", "type": "integer"}, {"name": "due_date", "type": "text"}]}],
+            "endpoints": [{"method": "POST", "path": "/books", "request": ["title", "copies"]}, {"method": "GET", "path": "/books"},
+                          {"method": "POST", "path": "/books/{id}/borrow"}, {"method": "POST", "path": "/loans/{id}/return"},
+                          {"method": "GET", "path": "/loans"}]}, "Kütüphane. Kullanıcılar kitap ödünç alır ve iade eder.")
+        client = self.client(contract)
+        users = [self.signed_in(client, "/register", "/login", {"username": n, "password": "gizli123"}) for n in ("ali", "ayse", "can")]
+        self.say(client, "POST", "/books", 201, {"title": "S", "copies": 2}, users[0])
+        loan = self.say(client, "POST", "/books/1/borrow", 201, {}, users[0])
+        self.assertTrue(loan["due_date"])
+        self.say(client, "POST", "/books/1/borrow", 201, {}, users[1])
+        self.say(client, "POST", "/books/1/borrow", 409, {}, users[2])
+        self.say(client, "POST", "/loans/1/return", 200, {}, users[0])
+        self.say(client, "POST", "/books/1/borrow", 201, {}, users[2])
+
     def test_a_borrowed_book_stays(self):
         client = self.client(self.contract(docs.TURKISH_LIBRARY))
         ali = self.signed_in(client, "/api/kayit", "/api/giris", {"kullanici_adi": "ali", "sifre": "gizli123"})
