@@ -207,7 +207,7 @@ RUN_NOTE = "NASIL_CALISTIRILIR.md"
 
 
 def run_note(project_title: str, backend: Optional[str], tests: List[str], auth: bool = True,
-             tool: bool = False) -> str:
+             tool: bool = False, roles: Optional[Dict[str, Any]] = None) -> str:
     """3 Dec: how to start the delivered app (the team opened the HTML file directly and saw errors).
     4 Dec: a game / tool has no sign-up unless it asked for one; the note says what the user does first."""
     if tool:
@@ -218,6 +218,11 @@ def run_note(project_title: str, backend: Optional[str], tests: List[str], auth:
         first = "Kayıt olun, giriş yapın ve uygulamayı kullanın."
     else:
         first = "Uygulamayı kullanın."
+    if auth and roles:  # 12 Dec: "only admins can add books"
+        seed = roles.get("seed") or {}
+        first += {"first": f" İlk kayıt olan kullanıcı {roles['name']} olur, sonrakiler normal kullanıcıdır.",
+                  "sent": f" Kayıt formunda rol seçilir ({roles['name']} / {roles['other']}).",
+                  "seed": f" Hazır {roles['name']} hesabı: {seed.get('identity')} / {seed.get('password')}."}[roles["assign"]]
     from src.master.app_model import short_title
     lines = [f"# {short_title(project_title) or project_title}", "",
              "Bu klasör Distributed AI Software Development Platform tarafından üretildi.", "",
@@ -1441,7 +1446,7 @@ class MasterOrchestrator:
                                     "content": run_note(project_title,
                                                         backend.relative_to(root).as_posix() if backend else None,
                                                         tests, auth=page_scaffold.has_auth(contract),
-                                                        tool=is_tool)}], owner="master-note")
+                                                        tool=is_tool, roles=(contract or {}).get("roles"))}], owner="master-note")
             return result
         except Exception as exc:  # the page check must never break the run report
             logger.warning("Page check failed: %s", exc)

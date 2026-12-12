@@ -676,7 +676,8 @@ def task_auth(task: Dict[str, Any], endpoints: List[Tuple[str, str]]) -> Dict[st
     status = next((ep.get("status") for ep in contract.get("endpoints") or [] if isinstance(ep, dict) and paths
                    and str(ep.get("method") or "").upper() == "POST"
                    and str(ep.get("path") or "").rstrip("/") == paths[0]), None)
-    return {"paths": paths, "identity": identity, "password": secret, "fields": fields, "status": status if isinstance(status, int) else 201}
+    return {"paths": paths, "identity": identity, "password": secret, "fields": fields, "status": status if isinstance(status, int) else 201,
+            "token": [str(x) for x in stated.get("token") or []]}
 
 
 def _is_auth_or_public(path: str, paths: Tuple[str, str]) -> bool:
@@ -1091,6 +1092,13 @@ class TestingAgent(BaseAgent):
             unique = "'user_' + uuid.uuid4().hex[:8]" + (" + '@example.com'" if "mail" in identity or "posta" in identity else "")
             sign_up = ", ".join([f"'{identity}': {identity}", f"'{secret}': 'secret123'"]
                                 + [f"'{x}': 'Test User'" for x in auth["fields"] if x not in (identity, secret)])
+            # 12 Dec: the document's own answer ({"accessToken": ...}, {"data": {"token": ...}})
+            token = "".join(f"[{x!r}]" for x in auth.get("token") or [])
+            token = f"data{token}" if token else "(data.get('token') or data.get('access_token'))"
+            shared = (task.get("context_artifacts") or {}).get("shared_contract")
+            roles = (shared.get("roles") if isinstance(shared, dict) else None) or {}
+            if roles.get("assign") == "sent":
+                sign_up = sign_up.replace(f"'{roles['field']}': 'Test User'", f"'{roles['field']}': '{roles['name']}'")
             rules += (
                 "AUTH — this API needs a logged-in user. Every endpoint except "
                 f"{register_path}, {login_path} and /health answers 401 without a token.\n"
@@ -1101,10 +1109,18 @@ class TestingAgent(BaseAgent):
                 f"        r = client.post('{register_path}', json={{{sign_up}}})\n"
                 f"        assert r.status_code in (200, 201)  # sign-up answers {auth['status']}\n"
                 f"        data = client.post('{login_path}', json={{'{identity}': {identity}, '{secret}': 'secret123'}}).json()\n"
-                "        return {'Authorization': 'Bearer ' + (data.get('token') or data.get('access_token'))}\n"
+                f"        return {{'Authorization': 'Bearer ' + {token}}}\n"
                 "- Send headers=headers (headers = auth_headers()) on EVERY other request.\n"
                 "- The only auth error test: the same request without headers answers 401.\n"
             )
+            if roles.get("only") and roles.get("assign") != "sent":  # 12 Dec: "only admins can add books"
+                chief = ("ADMIN = auth_headers()  # the first user who signs up is the " + roles["name"] if roles["assign"] == "first" else
+                         f"ADMIN = {{'Authorization': 'Bearer ' + client.post('{login_path}', json={{'{identity}': '{roles['seed']['identity']}', "
+                         f"'{secret}': '{roles['seed']['password']}'}}).json(){token[4:] if token.startswith('data[') else '[' + repr('token') + ']'}}}")
+                rules += ("ROLES — right after the helper, outside every test, write:\n"
+                          f"    {chief}\n"
+                          "- Send headers=ADMIN (not auth_headers()) to: " + ", ".join(f"{x['method']} {x['path']}" for x in roles["only"])
+                          + f". Any other user gets {roles['status']} there.\n")
         return rules
 
     def build_retry_prompt(self, task: Dict[str, Any], previous_output: str, error: str) -> str:

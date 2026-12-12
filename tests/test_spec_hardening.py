@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 from src.agents.frontend_agent import FrontendAgent
 from src.agents.testing_agent import TestingAgent, find_auth_problems, task_auth
 from src.agents.api_contract import contract_endpoints
+from src.master.spec_reader import scope_text
 from src.master import browser_check, page_scaffold, scaffold, smoke_test, spec_reader
 from src.master.contract_completion import complete_contract, fallback_contract, strip_spec_details
 from tests import spec_documents as docs
@@ -593,6 +594,33 @@ class RulesBetweenRecords(SpecCase):
         self.say(client, "POST", "/api/employees", 201, who)
         self.say(client, "DELETE", "/api/departments/1", 409, answer={"error": "Department has employees."})
 
+    def test_a_long_document_with_rules_after_the_out_of_scope_part(self):
+        contract = self.contract(docs.SCHOOL_LONG)
+        self.assertEqual(len(contract["endpoints"]), 24)
+        client = self.client(contract)
+        self.say(client, "POST", "/api/v1/teachers", 201, {"name": "A", "branch": "M"})
+        course = {"name": "Al", "credit": 4, "teacher_id": 1}
+        self.say(client, "POST", "/api/v1/courses", 201, course)
+        self.say(client, "POST", "/api/v1/courses", 400, dict(course, credit=9), answer={"error": "Credit must be between 1 and 8."})
+        who = {"name": "S", "number": "1", "class_level": 9}
+        self.say(client, "POST", "/api/v1/students", 201, who)
+        self.say(client, "POST", "/api/v1/students", 409, dict(who, name="T"))
+        got = self.say(client, "POST", "/api/v1/enrollments", 201, {"student_id": 1, "course_id": 1})
+        self.assertEqual(set(got), {"id", "student_id", "course_id", "created_at"})  # no column of our own
+        self.say(client, "DELETE", "/api/v1/teachers/1", 204)
+        self.say(client, "GET", "/api/v1/courses/1", 200)  # the courses stay
+        self.say(client, "DELETE", "/api/v1/courses/1", 204)
+        self.say(client, "GET", "/api/v1/students/1/enrollments", 200, answer=[])  # the enrolments go with their course
+
+    def test_where_the_out_of_scope_part_ends(self):
+        for text in ("A\n## 4. Out of scope\n- Pay\n1. Mail\n## 5. Acceptance\n- X rule", "A\nOut of Scope\n1. Pay\n2. Mail\nAcceptance Criteria\nX rule",
+                     "A\n8. Out of Scope\n1. Pay\n2. Mail\n9. Suggested\nX rule", "A\nKapsam dışı:\n- Pay, Mail\nKurallar:\nX rule",
+                     "A\n**Out of scope**\nPay\nMail\n**Rules**\nX rule"):
+            kept = scope_text(text)
+            self.assertIn("X rule", kept, text)
+            self.assertNotIn("Pay", kept, text)
+            self.assertNotIn("Mail", kept, text)
+
     def test_the_smoke_test_notices_each_missing_rule(self):
         off = [('for g in MASTER_APP.get("guards") or []:', "for g in []:")]
         for text, said in ((docs.EVENT_CAPACITY, "kontenjan"), (docs.SHOP_STOCK, "yetersiz stok"), (docs.TURKISH_LIBRARY, "silinebiliyor"),
@@ -637,6 +665,116 @@ class BrowserFallback(unittest.TestCase):
             others = browser_check.other_browsers("/usr/bin/msedge")
         self.assertTrue(any("chrome" in o.lower() for o in others))
         self.assertNotIn("/usr/bin/msedge", others)
+
+
+class OtherWaysToWriteADocument(SpecCase):
+    def test_curl_examples(self):
+        contract = self.contract(docs.CURL_EXAMPLES)
+        self.assertEqual([(e["method"], e["path"]) for e in contract["endpoints"]],
+                         [("POST", "/api/contacts"), ("GET", "/api/contacts"), ("DELETE", "/api/contacts/{id}")])
+        client = self.client(contract)
+        good = {"name": "A", "phone": "5551112233", "email": "a@x.com"}
+        self.say(client, "POST", "/api/contacts", 201, good, answer=dict(good, id=1))
+        for phone in ("55", "55511122334", "555111223x"):
+            self.say(client, "POST", "/api/contacts", 400, dict(good, phone=phone), answer={"error": "Phone must be 10 digits."})
+        self.say(client, "DELETE", "/api/contacts/1", 200, answer={"message": "Contact deleted."})
+        self.say(client, "DELETE", "/api/contacts/1", 404, answer={"error": "Contact not found."})
+
+    def test_scenarios_with_sample_ids_and_a_default_value(self):
+        contract = self.contract(docs.SCENARIOS)
+        self.assertEqual(len(contract["endpoints"]), 5)  # /api/tickets/99 is /api/tickets/{id}
+        self.assertEqual(contract["defaults"]["tickets"]["priority"], "medium")
+        client = self.client(contract)
+        self.assertEqual(self.say(client, "POST", "/api/tickets", 201, {"title": "Q"})["priority"], "medium")
+        self.say(client, "POST", "/api/tickets", 400, {"priority": "high"}, answer={"error": "Title is required."})
+        self.say(client, "PATCH", "/api/tickets/1", 400, {"status": "done"}, answer={"error": "Invalid status."})
+        self.assertEqual(self.say(client, "PATCH", "/api/tickets/1", 200, {"status": "closed"})["status"], "closed")
+        self.say(client, "GET", "/api/tickets/99", 404, answer={"error": "Ticket not found."})
+        self.say(client, "GET", "/api/tickets?status=open", 200, answer=[])
+
+    def test_the_agents_get_the_documents_own_sign_in_names(self):
+        contract = self.contract(docs.CAMEL_SIGN_IN)
+        shared = strip_spec_details(contract)
+        self.assertEqual(shared["auth"]["identity"], "emailAddress")
+        self.assertIn("fullName", shared["auth"]["fields"])
+        self.assertEqual(shared["auth"]["token"], ["accessToken"])
+        task = {"task_id": "qa", "category": "TESTING", "description": "t", "context_artifacts": {"shared_contract": shared}}
+        rules = TestingAgent._contract_rules(task)
+        self.assertIn("'emailAddress': emailAddress", rules)
+        self.assertIn("data['accessToken']", rules)
+        page = ("<html><button>x</button><script>fetch('/api/auth/register', {method:'POST', body: JSON.stringify({fullName:a, emailAddress:b, password:c})});"
+                "fetch('/api/auth/login', {method:'POST', body: JSON.stringify({emailAddress:b, password:c})});</script></html>")
+        self.assertFalse([p for p in page_scaffold.check_page(page, contract) if "yerine" in p])
+
+
+class Roles(SpecCase):
+    def user(self, client, where, body):
+        self.say(client, "POST", where + "register", 201, body)
+        got = client.post(where + "login", json=body).json()
+        return got.get("token") or got.get("accessToken")
+
+    def test_the_first_user_is_the_admin(self):
+        client = self.client(self.contract(docs.ADMIN_FIRST_USER))
+        boss, other = (self.user(client, "/", {"username": n, "password": "secret12"}) for n in ("ali", "veli"))
+        movie = {"title": "D", "duration": 5}
+        self.say(client, "POST", "/movies", 403, movie, other, {"error": "Admin only."})
+        self.say(client, "POST", "/movies", 401, movie)
+        self.say(client, "POST", "/movies", 201, movie, boss)
+        self.say(client, "POST", "/tickets", 201, {"movie_id": 1, "seat": "A1"}, other)
+
+    def test_sign_up_sends_the_role(self):
+        contract = self.contract(docs.ACCESS_COLUMN)
+        self.assertEqual({(x["method"], x["path"]) for x in contract["roles"]["only"]},
+                         {("POST", "/api/books"), ("PUT", "/api/books/{id}"), ("DELETE", "/api/books/{id}")})
+        client = self.client(contract)
+        member = self.user(client, "/api/", {"username": "veli", "password": "secret12", "role": "member"})
+        boss = self.user(client, "/api/", {"username": "ali", "password": "secret12", "role": "librarian"})
+        book = {"title": "D", "author": "H"}
+        self.say(client, "POST", "/api/books", 403, book, member, {"error": "You do not have permission."})
+        self.say(client, "POST", "/api/books", 201, book, boss)
+        self.say(client, "DELETE", "/api/books/1", 403, None, member)
+        self.say(client, "POST", "/api/books/1/borrow", 201, {}, member)
+
+    def test_the_documents_admin_account(self):
+        client = self.client(self.contract(docs.ADMIN_ACCOUNT))
+        other = self.user(client, "/auth/", {"email": "b@x.com", "password": "secret12"})
+        boss = client.post("/auth/login", json={"email": "admin@site.com", "password": "admin1234"}).json()["accessToken"]
+        event = {"title": "D", "date": "2030-12-20"}
+        self.say(client, "POST", "/events", 403, event, other, {"message": "Forbidden."})
+        self.say(client, "POST", "/events", 201, event, boss)
+        self.say(client, "POST", "/events/1/join", 201, {}, other)
+        self.say(client, "DELETE", "/events/1", 200, None, boss)
+
+    def test_plain_sentences(self):
+        for text, only in (
+                ("Kütüphane sistemi: kullanıcılar kayıt olup giriş yapsın. Sadece yönetici kitap ekleyebilsin ve silebilsin, üyeler kitap ödünç alabilsin.",
+                 {"POST /books", "DELETE /books/{id}"}),
+                ("A cinema app with login. Admins can add, edit and delete movies, users can write reviews.",
+                 {"POST /movies", "PUT /movies/{id}", "DELETE /movies/{id}"}),
+                ("Products app with sign in. Products can be deleted only by admins.", {"DELETE /products/{id}"}),
+                ("Course system: students can enroll in courses. Regular users cannot create courses.  There is an admin.", {"POST /courses"}),
+                ("Employee list with login: add an employee with name, phone and manager. Users can edit employees.", set()),
+                ("Yapılacaklar listesi uygulaması, kullanıcı görev ekler ve siler.", set())):
+            contract = fallback_contract(text)
+            got = {f"{x['method']} {x['path']}" for x in (contract.get("roles") or {}).get("only") or []}
+            self.assertEqual(got, only, text)
+            result = smoke_test.run_smoke_test(self.folder(contract), contract)
+            self.assertEqual(result["status"], "PASSED", f"{text} {result['reason']} {[c for c in result['checks'] if not c['ok']]}")
+
+    def test_the_admin_sees_every_order(self):
+        contract = fallback_contract("Online mağaza: admin ürün ekler. Müşteriler sipariş verir. Admin tüm siparişleri görür.")
+        client = self.client(contract)
+        boss, other = (self.user(client, "/", {"username": n, "password": "secret12"}) for n in ("ali", "veli"))
+        self.say(client, "POST", "/products", 201, {"name": "A", "price": 5, "stock": 9}, boss)
+        self.say(client, "POST", "/products/1/order", 201, {"quantity": 1}, other)
+        self.assertEqual(len(self.say(client, "GET", "/orders", 200, None, boss)), 1)
+
+    def test_the_smoke_test_notices_a_missing_admin_check(self):
+        contract = self.contract(docs.ADMIN_FIRST_USER)
+        folder = self.folder(contract, [("if request.method == method and", "if False and")])
+        result = smoke_test.run_smoke_test(folder, contract)
+        self.assertEqual(result["status"], "FAILED")
+        self.assertIn("yalnızca admin", json.dumps(result["checks"], ensure_ascii=False))
 
 
 if __name__ == "__main__":

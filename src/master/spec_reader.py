@@ -72,24 +72,39 @@ _AUTH_WORDS = re.compile(r"\b(?:login|log in|logins|sign ?in|sign ?up|register\w
 # ------------------------------------------------------------------ out of scope
 _SCOPE_HEADING = re.compile(r"(?im)^[ \t#*]*(?:\d{1,2}(?:\.\d{1,2})*\.?\s+)?(?:out of scope|not in scope|non-?goals?"
                             r"|exclusions?|kapsam d[iı][sş][iı]|kapsam d[iı][sş][iı]nda(?:ki)?(?: [^\n]{0,30})?"
-                            r"|kapsamda olmayan(?:lar)?)\s*:?[ \t]*$")
+                            r"|kapsamda olmayan(?:lar)?)\s*[:*_ \t]*$")
 _SCOPE_SENTENCE = re.compile(r"[^.!?\n]*(?:out of scope|not part of (?:this|the)|not included|are excluded|is excluded"
                              r"|kapsam[iı]nda de[gğ]il|kapsam d[iı][sş][iı]|dahil de[gğ]il)[^.!?\n]*[.!?]?",
                              re.IGNORECASE)
+
+
+# a heading without a number or "#" that can follow the out-of-scope list
+_NEXT_HEADING = re.compile(r"(?i)^\W*(?:acceptance criteria|api(?: \w+)?|endpoints?|(?:functional |non-?functional |business )?(?:requirements|rules)"
+                           r"|validation(?: rules)?|data model|database|examples?|test(?:s|ing| cases| scenarios)|deliverables|notes|errors?"
+                           r"|user interface|kabul kriterleri|kabul [\u00f6o]l[\u00e7c][\u00fcu]tleri|(?:i[\u015fs] )?kurallar[\u0131i]?|gereksinimler|veri modeli|veritaban[\u0131i]"
+                           r"|u[\u00e7c] noktalar[\u0131i]?|do[\u011fg]rulama(?: kurallar[\u0131i])?|hatalar|aray[\u00fcu]z|notlar|testler|teslim(?: edilecekler)?)\W*$")
 
 
 def _split_scope(text: str) -> Tuple[str, str]:
     """(kept, dropped): the requirement without its out-of-scope section and sentences, and those parts."""
     text = str(text or "")
     kept, dropped, skipping = [], [], False
+    number, listed = None, 0  # the section's own number; how many points of a "1. 2. 3." list were read
     for line in text.split("\n"):
         squeezed = re.sub(r"\s+", " ", line).strip()
         if _SCOPE_HEADING.match(squeezed):
-            skipping = True
+            skipping, listed = True, 0
+            own = re.match(r"^\W*(\d{1,2})", squeezed)
+            number = int(own.group(1)) if own else None
             continue
         if skipping:
-            # the section ends at the next numbered heading ('9. Suggested ...') or the document's end marker
-            if re.match(r"^(?:\d{1,2}\.\s+\S|---)", squeezed):
+            # the section ends at the next heading ('9. Suggested ...', '## Acceptance criteria') or the end marker;
+            # "1. Payments  2. E-mails" below it is its own list (12 Dec)
+            point = re.match(r"^(\d{1,2})[.)]\s+\S", squeezed)
+            in_list = bool(point) and int(point.group(1)) == listed + 1 and int(point.group(1)) != (number or -1) + 1
+            if in_list:
+                listed += 1
+            if (point and not in_list) or re.match(r"^(?:---|#{1,6}\s*\S|\*\*[^*]+\*\*:?$)", squeezed) or _NEXT_HEADING.match(squeezed):
                 skipping = False
             else:
                 dropped.append(line)
@@ -132,6 +147,8 @@ _WANTS_AUTH = re.compile(
     r"|login\w*|log in|logs in|sign ?up\w*|sign ?in\w*|signs (?:up|in)|register\w*|registration|accounts?|password\w*"
     r"|members?|membership\w*|authenticat\w*"
     r"|kendi\w*|benim\w*|kisisel\w*|kisiye ozel|her kullanici\w*|kullaniciya ozel|kullanicinin"
+    r"|(?:only|sadece|yalniz\w*) (?:the |an? )?(?:admin\w*|yonetici\w*|librarians?|kutuphaneci\w*)|admin\w* (?:can|may|only|kullanici\w*|rol\w*|yetki\w*)"
+    r"|user roles?|kullanici rol\w*"
     r"|my|mine|own|personal\w*|each user\w*|per user|every user\w*"
     r"|\w+l[ae]rim(?!iz)\w*"  # gorevlerim, notlarim: the user's own records (not urunlerimiz: "our")
     r"|odunc\w*|borrow\w*|lend\w*|loan\w*|kirala\w*|rent\w*"
@@ -209,6 +226,45 @@ def from_openapi(text: str) -> str:
             continue
         out.append(re.sub(r"\b(example|value)\s*:\s*(?=\{)", "Request body: ", line) if path else line)
     return "\n".join(out)
+
+
+_CURL = re.compile(r"\bcurl\b((?:[^\n\\`]|\\\r?\n|\\.|`(?!``))*)")
+
+
+def from_curl(text: str) -> str:
+    """12 Dec: "curl -X POST http://localhost:8000/api/contacts -d '{...}'" as "POST /api/contacts Request body: {...}"."""
+    def plain(match):
+        command = re.sub(r"\\\r?\n", " ", match.group(1))
+        data = re.search(r"(?:-d|--data(?:-raw|-binary)?|--json)[ =]*(?:'([^']*)'|\"((?:[^\"\\]|\\.)*)\")", command)
+        body = (data.group(1) if data.group(1) is not None else data.group(2).replace('\\"', '"')) if data else ""
+        rest = command.replace(data.group(0), " ") if data else command
+        url = re.search(r"(?:https?://[^/\s'\"]+|(?<=[\s'\"])(?:localhost|127\.0\.0\.1)(?::\d+)?)(/[^\s'\"]*)", rest)
+        if not url:
+            return match.group(0)
+        verb = re.search(r"(?:-X|--request)[ =]*['\"]?(GET|POST|PUT|PATCH|DELETE)\b", rest)
+        return (f"\n{verb.group(1) if verb else 'POST' if data else 'GET'} {url.group(1)}"
+                + (f" Request body: {body}" if body else "") + "\n")
+
+    return _CURL.sub(plain, text) if re.search(r"\bcurl\b", str(text or "")) else str(text or "")
+
+
+def _sample_ids(paths: List[str]) -> Dict[str, str]:
+    """12 Dec: {"/api/tickets/99": "/api/tickets/{id}"}: an example address with a real id in it. The name comes from
+    the same address elsewhere in the document, else it is {id}."""
+    known = [p.split("/") for p in paths if "{" in p]
+    out = {}
+    for path in paths:
+        segs = path.split("/")
+        at = [i for i, s in enumerate(segs) if i > 1 and re.fullmatch(r"\d{1,9}", s) and not segs[i - 1].startswith("{")]
+        if not at:
+            continue
+        same = next((k for k in known if len(k) == len(segs) and all(
+            (i in at and k[i].startswith("{")) or k[i].lower() == segs[i].lower() for i in range(len(segs)))), None)
+        for i in at:
+            stem = segs[i - 1].lower()
+            segs[i] = same[i] if same else "{id}" if i == at[0] else "{%s_id}" % (stem[:-1] if stem.endswith("s") else stem)
+        out[path] = "/".join(segs)
+    return out
 
 
 def same_writing(flat: str) -> str:
@@ -436,9 +492,13 @@ def _plain_dict(block: Optional[str]) -> Optional[Dict[str, Any]]:
     return data if isinstance(data, dict) and all(isinstance(v, (str, int, float, bool)) for v in data.values()) else None
 
 
+# 12 Dec: 'Returns {"token": "..."}': the words that announce an answer
+_RETURNS = r"\b(?:returns?|returning|responds?(?: with)?|answers?(?: with)?|replies(?: with)?|gives(?: back)?|d[\u00f6o]ner|d[\u00f6o]nd[\u00fcu]r\w*)\b"
+
+
 def _response_block(snippet: str) -> Optional[str]:
     """The response example: the first {...} after 'Response' / 'Saved 201' / '200 OK', else None."""
-    for marker in re.finditer(r"(?i)response|yan[\u0131i]t|\b20[0-4]\b", snippet):
+    for marker in re.finditer(rf"(?i)response|yan[\u0131i]t|\b20[0-4]\b|{_RETURNS}(?=[^{{}}.]{{0,40}}\{{)", snippet):
         brace = snippet.find("{", marker.end())
         if brace >= 0:
             block = _balanced(snippet, brace)
@@ -455,7 +515,7 @@ def _request_block(snippet: str) -> Optional[str]:
     m = re.search(r"(?i)(?<!bad )\b(?:request(?: body)?|istek(?: g[\u00f6o]vdesi)?|g[\u00f6o]vde(?:si)?)\s*:?\s*(?:json\s*)?\{", snippet)
     if m:
         return _balanced(snippet, m.end() - 1)
-    stop = re.search(r"(?i)\bcase\b|\bstatus\b|response|\bdurum\b|yan[\u0131i]t|\b[245]\d\d\b", snippet)
+    stop = re.search(rf"(?i)\bcase\b|\bstatus\b|response|\bdurum\b|yan[\u0131i]t|\b[245]\d\d\b|{_RETURNS}(?=[^{{}}.]{{0,40}}\{{)", snippet)
     brace = snippet.find("{")
     if brace >= 0 and (stop is None or brace < stop.start()):
         return _balanced(snippet, brace)
@@ -528,13 +588,16 @@ _LIST_ANSWER = re.compile(r"(?i)(?:\bresponse\b|yan[\u0131i]t|\b200\b)[^{}\[\]]{
 def read_endpoints(text: str) -> List[Dict[str, Any]]:
     """The endpoints the requirement names, in document order, each once, with what the text around its
     richest mention says about it."""
-    flat = same_writing(flatten(from_openapi(text)).replace("\u201c", '"').replace("\u201d", '"'))
+    flat = same_writing(flatten(from_curl(from_openapi(text))).replace("\u201c", '"').replace("\u201d", '"'))
     base = base_path(flat)
     found = [(m.start(), m.group(1), _norm_path(m.group(2)), m.group(3)) for m in _ENDPOINT.finditer(flat)]
     found = [f for f in found if f[2] != "/" and not _is_noise(f[2])]
     if base and not any(f[2].lower().startswith(base.lower() + "/") for f in found):
         found = [(pos, method, base + path, query) for pos, method, path, query in found]
+    samples = _sample_ids([f[2] for f in found])
+    found = [(pos, method, samples.get(path, path), query) for pos, method, path, query in found]
     mentions = [f[0] for f in found]
+    others: Dict[Tuple[str, str], List[str]] = {}  # what the other mentions of the same endpoint say
     by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
     order: List[Tuple[str, str]] = []
     for pos, method, path, query in found:
@@ -546,9 +609,14 @@ def read_endpoints(text: str) -> List[Dict[str, Any]]:
         prev = by_key.get(key)
         if prev is None:
             order.append(key)
+        score = (score, int(bool(_SUCCESS.search(snippet))))
         if prev is None or score > prev["_score"]:
+            if prev is not None:
+                others.setdefault(key, []).append(prev["snippet"])
             by_key[key] = {"method": method, "path": path, "query": _query_names(query) or (prev or {}).get("query", []),
                            "snippet": snippet, "_score": score}
+        else:
+            others.setdefault(key, []).append(snippet)
         if prev is not None and query and method == "GET":  # ?page=1&limit=10 here, ?category=office further down
             by_key[key]["query"] = list(dict.fromkeys([*prev["query"], *_query_names(query)]))
     endpoints = []
@@ -631,6 +699,17 @@ def read_endpoints(text: str) -> List[Dict[str, Any]]:
             if _PUBLIC.search(fold(body_text)):
                 ep["public"] = True
         messages = error_messages(body_text)
+        for more in others.get(key) or []:  # "Scenario: wrong status ... PATCH /tickets/1 ... 400 {...}", one per case
+            more = more[max(0, more.find(ep["method"] + " ")):]
+            extra = [m for m in error_messages(more) if all(m["message"] != x["message"] for x in messages)]
+            if extra:
+                messages.extend(extra)
+                ep["errors"] = sorted({*ep["errors"], *(m["status"] for m in extra)})
+            if ep["status"] is None and _SUCCESS.search(more):
+                ep["status"] = int(_SUCCESS.search(more).group(1))
+            if ep["method"] in ("POST", "PUT", "PATCH") and _SUCCESS.search(more):
+                block = _request_block(re.sub(rf"^{ep['method']}\s+\S+", "", more))
+                ep["request"] = list(dict.fromkeys([*ep["request"], *(_json_keys(block) if block else [])]))
         if messages:
             for item in messages:  # "DELETE /books/{id}: 409 This book is on loan."
                 if ep["method"] == "DELETE" and item["status"] == 409 and re.search(

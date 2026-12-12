@@ -164,6 +164,10 @@ try:
                 body[name] = str(value)[:rule["max"]]
             elif kind == "min_length":
                 body[name] = str(value).ljust(rule["min"], "x")
+            elif kind == "digits":
+                body[name] = str(5321000000 + len(result["checks"]))[-rule["count"]:].rjust(rule["count"], "5")
+            elif kind == "length":
+                body[name] = str(value)[:rule["count"]].ljust(rule["count"], "x")
             elif kind in ("date", "not_past"):
                 body[name] = (date.today() + timedelta(days=7)).isoformat()
             elif kind == "email" and "@" not in str(value):
@@ -188,6 +192,8 @@ try:
             return "x" * (rule["max"] + 1)
         if kind == "min_length":
             return "x" * (rule["min"] - 1) if rule["min"] > 1 else None
+        if kind in ("digits", "length"):
+            return "1" * (rule["count"] + 1)
         return {"required": "   ", "unique": body.get(rule["field"]), "one_of": "smoke-wrong-value", "email": "smoke-not-an-email", "date": "smoke-not-a-date",
                 "not_past": "2001-01-01", "after": "09:00" if "time" in rule["field"] or "saat" in rule["field"]
                 else date.today().isoformat()}.get(kind)
@@ -292,7 +298,12 @@ try:
             return 7 if method != "GET" else 8
         return 2 if method in ("POST", "PUT", "PATCH") else 3
 
-    plan = [{"method": "GET", "path": "/health"}] + sorted(endpoints, key=order)
+    def depth(table, seen=()):  # the enrollment is deleted before its course, the course before its teacher
+        targets = [t for t in ((tables.get(table) or {}).get("links") or {}).values() if t != table and t not in seen]
+        return 1 + max([depth(t, (*seen, table)) for t in targets], default=0) if table in tables else 0
+
+    plan = [{"method": "GET", "path": "/health"}] + sorted(
+        endpoints, key=lambda e: (order(e), -depth(info(e).get("table")) if order(e) == 9 else 0))
     if has_page:
         plan.append({"method": "GET", "path": "/", "page": True})
 
@@ -364,6 +375,13 @@ try:
         except Exception:
             return None
 
+    ROLES = contract.get("roles") or {}
+    ADMIN_PATHS = {(str(x["method"]).upper(), str(x["path"])): x for x in ROLES.get("only") or []}
+
+    def with_role(body, name):
+        return dict(body, **{ROLES["field"]: ROLES[name]}) if ROLES.get("assign") == "sent" and ROLES["field"] in {
+            str(k).lower() for k in body} else body
+
     def fill(path, first_id):
         out, used = [], False
         for part in path.split("/"):
@@ -407,6 +425,8 @@ try:
             actor = (created.get(link_table) or {}).get("actor") or "A"
         elif kind in ("list", "mine", "search") and target_rec:
             actor = target_rec["actor"]  # the user who added the record lists it first
+        if (method, path) in ADMIN_PATHS:
+            actor = "A"  # the admin
         url = fill(path, row_id) if param else path
         body = {f: sample(f) for f in ep.get("request") or []}
         target_table = link_table if kind == "link" else table
@@ -421,6 +441,7 @@ try:
                 body = dict(fit("users", body), **secrets_of(ep.get("request"), USER["password"]))
             else:
                 body = dict(body, username=USER["username"], password=USER["password"])
+            body = with_role(body, "name")
         if kind == "create" and table and is_link_table(table):
             # POST /loans {book_id}: the record of the thing that was added before, by the other user
             for fk, target in (tables[table].get("links") or {}).items():
@@ -488,8 +509,8 @@ try:
                         if SPEC:  # the document's fields: another email / username, the rest as for the first user
                             def second_user(e):
                                 asked = (e or {}).get("request") or []
-                                return dict({f: "b" + str(v) for f, v in fit("users", {
-                                    f: sample(f) for f in asked}).items()}, **secrets_of(asked, USER["password"]))
+                                return with_role(dict({f: "b" + str(v) for f, v in fit("users", {
+                                    f: sample(f) for f in asked}).items()}, **secrets_of(asked, USER["password"])), "other")
                             client.post(SIGN_UP, json=second_user(sign_up))
                             second = client.post(path, json=second_user(ep))
                         else:
@@ -501,6 +522,18 @@ try:
                         tokens["B"] = None
                     two_users = bool(tokens["B"]) and tokens["B"] != tokens["A"]
                     result["second_user"] = two_users
+                    if ROLES.get("assign") == "seed":  # the document's admin account does what only the admin may do
+                        own = dict(body, **secrets_of(ep.get("request"), ROLES["seed"]["password"]))
+                        for f in own:
+                            if str(own[f]) == str(body.get(f)) and own[f] != ROLES["seed"]["password"]:
+                                own[f] = ROLES["seed"]["identity"]
+                        if not SPEC:
+                            own = {"username": ROLES["seed"]["identity"], "password": ROLES["seed"]["password"]}
+                        chief = client.post(path, json=own)
+                        if find_token(body_json(chief)):
+                            tokens["A"] = find_token(body_json(chief))
+                        else:
+                            ok, error = False, "belgedeki yönetici hesabıyla giriş yapılamadı: " + chief.text[:100]
             else:
                 ok, error = False, "giriş yapılamadı: " + detail
         elif code in (401, 403) and tokens.get(actor):
@@ -642,6 +675,14 @@ try:
                            routes=[[method, path]])
             except Exception:
                 pass
+        if ok and code < 300 and (method, path) in ADMIN_PATHS and tokens.get("B") and method != "DELETE":
+            try:  # "only admins can add books": another user's call is refused
+                bad = client.request(method, url, json=body if method != "GET" else None, headers=headers_for("B"))
+                if bad.status_code != ROLES["status"]:
+                    record(ep, bad.status_code, False, "yalnızca " + ROLES["name"] + " yapabilmeli, başka kullanıcıya "
+                           + str(bad.status_code) + " döndü (403 bekleniyordu)", kind="behavior", routes=[[method, path]])
+            except Exception:
+                pass
         # 12 Dec: every value rule is tried once: the broken value must be refused, with the document's message
         if SPEC and ok and code < 300 and kind == "link" and method == "POST":
             flow.setdefault("under", []).append([link_table, str(row_id)])
@@ -748,6 +789,11 @@ try:
                 if kind == "list" and visibility == "shared" and seen is False:
                     record(ep, code, False, "ikinci kullanıcı bu listedeki kayıtları göremiyor (herkese açık "
                            "kayıtlar kullanıcıya göre süzülmemeli)", kind="behavior", routes=[[method, path]])
+                elif table in (ROLES.get("sees_all") or []):  # "the admin sees all orders"
+                    if other == "A" and seen is False:
+                        record(ep, code, False, ROLES["name"] + " bütün kayıtları göremiyor", kind="behavior", routes=[[method, path]])
+                    elif other == "B" and seen is True:
+                        record(ep, code, False, "kişiye özel kayıtlar başka kullanıcıya da görünüyor", kind="behavior", routes=routes)
                 elif (kind == "mine" or visibility == "private") and seen is True:
                     record(ep, code, False, "kişiye özel kayıtlar başka kullanıcıya da görünüyor",
                            kind="behavior", routes=[[method, path]])

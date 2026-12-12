@@ -73,8 +73,9 @@ def check_page(html: Optional[str], contract: Optional[Dict[str, Any]]) -> List[
     from src.master.app_model import auth_paths
     signing = auth_paths(contract)
     if signing:
-        identity = str(((contract or {}).get("auth") or {}).get("identity") or "username")
-        secret = str(((contract or {}).get("auth") or {}).get("password") or "password")
+        from src.master.contract_completion import own_spelling
+        stated = own_spelling(contract)
+        identity, secret = str(stated.get("identity") or "username"), str(stated.get("password") or "password")
         for path in signing:
             if path not in html:
                 problems.append(f"sayfa {path} çağırmıyor (kullanıcı {'kayıt olamaz' if path == signing[0] else 'giriş yapamaz'})")

@@ -27,7 +27,7 @@ import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from src.master.app_model import (ACTIVE_STATE, CLOSE_VERBS, INACTIVE_STATES, IRREGULAR_SINGULARS, password_field, repeats_password, VERB_FIELD_STEMS, AppModel,
-                                  auth_paths, build_app_model, close_label, route_key, singular, state_label)
+                                  auth_paths, build_app_model, close_label, route_key, singular, state_label, PUBLIC_LINK_TABLES)
 from src.master.spec_rules import _field_pattern, check_source, describe
 
 AUTH_PATHS = ("/register", "/login")
@@ -188,6 +188,12 @@ def backend_skeleton(contract: Optional[Dict[str, Any]]) -> str:
             f"{' -> ' + str(ep['response']) if ep.get('response') else ''}\n"
             f"    raise HTTPException(501, \"not implemented\")\n")
     rules = describe(contract.get("checks") or [], contract.get("limits") or [], contract.get("guards") or [])
+    rules += [f"{table}.{field}: {value!r} when the request leaves it out"
+              for table, values in (contract.get("defaults") or {}).items() for field, value in values.items()]
+    if contract.get("roles"):
+        rules.append("Only the " + contract["roles"]["name"] + " may call " + ", ".join(
+            f"{x['method']} {x['path']}" for x in contract["roles"]["only"])
+            + ": the plumbing already answers 403 to everybody else, do not check it again")
     if rules and stubs:
         stubs.insert(0, "# VALUE RULES of the requirement (check them in every add / edit endpoint):\n"
                      + "\n".join(f"# - {line}" for line in rules) + "\n")
@@ -197,7 +203,9 @@ def backend_skeleton(contract: Optional[Dict[str, Any]]) -> str:
     if contract.get("spec"):
         code = _with_list_fields(code, contract)
         code = _with_own_names(code, contract.get("names") or {})
-    return _for_spec(code, contract, model) if contract.get("spec") or not model.auth else code
+    code = _for_spec(code, contract, model) if contract.get("spec") or not model.auth else code
+    from src.master.roles import with_roles
+    return with_roles(code, contract)  # 12 Dec: "only admins can add books"
 
 
 # ---------------------------------------------------------------- written specifications (11 Dec)
@@ -896,8 +904,15 @@ def _m_active(table: str, row: Dict[str, Any]) -> bool:
     return not state or row.get(state) not in MASTER_INACTIVE
 
 
+def _m_admin(user: Optional[Dict[str, Any]], table: str = "") -> bool:
+    """The admin changes records others added, and sees the private ones the requirement says."""
+    roles = MASTER_APP.get("roles") or {}
+    return bool(roles) and user is not None and str(user.get("role") or "").lower() == roles["name"].lower() and (
+        not table or table in roles["sees_all"])
+
+
 def _m_visible(table: str, row: Dict[str, Any], user: Optional[Dict[str, Any]]) -> bool:
-    if user is None or _m_info(table)["visibility"] != "private":
+    if user is None or _m_info(table)["visibility"] != "private" or _m_admin(user, table):
         return True
     return row.get("user_id") in (None, user["id"])
 
@@ -923,7 +938,7 @@ def _m_get(table: str, row_id: Any, user: Optional[Dict[str, Any]], act: str = "
 
 
 def _m_own(row: Dict[str, Any], user: Optional[Dict[str, Any]], table: str = "", act: str = ""):
-    if user is not None and row.get("user_id") not in (None, user["id"]):
+    if user is not None and row.get("user_id") not in (None, user["id"]) and not _m_admin(user):
         _m_refuse(table, act)
         raise HTTPException(403, _m_t("Bu kayıt size ait değil", "This record is not yours"))
 
@@ -983,7 +998,8 @@ def _m_present(table: str, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             if view.get(field) is not None:
                 view[field] = bool(view[field])
         if MASTER_APP.get("spec") is not None:  # the document's answer shape: nothing it does not show
-            out.append({k: v for k, v in view.items() if k in row and (k != "user_id" or "user_id" in info["shown"])})
+            out.append({k: v for k, v in view.items() if k in row and (k != "user_id" or "user_id" in info["shown"])
+                        and k != info.get("quiet")})
             continue
         if holders and not info.get("state"):
             held = None
@@ -1011,7 +1027,7 @@ def m_list(table: str, authorization: Optional[str], filters: Optional[Dict[str,
     info = _m_info(table)
     cols = _columns(table)
     sql, args = [], []
-    if user is not None and not all_users and (mine or info["visibility"] == "private"):
+    if user is not None and not all_users and (mine or info["visibility"] == "private") and not _m_admin(user, table):
         sql.append("user_id = ?")
         args.append(user["id"])
     for key, value in (where or {}).items():
@@ -1297,7 +1313,8 @@ def m_create(table: str, data: Dict[str, Any], authorization: Optional[str]) -> 
             if isinstance(data.get(choices), list) and data.get(field) is None:
                 data[field] = [0] * len(data[choices])
         for field, value in (said.get("defaults") or {}).items():
-            data.setdefault(field, value)
+            if data.get(field) is None:
+                data[field] = value
         for field, kind in info["fields"].items():
             if field in data or not _m_is_date(field, kind):
                 continue
@@ -1405,7 +1422,8 @@ def m_delete(table: str, row_id: Any, authorization: Optional[str]) -> Dict[str,
     with DB_LOCK:
         if MASTER_APP.get("spec") is not None:  # a post's comments go with the post
             for child, info in MASTER_APP["tables"].items():
-                for fk in [k for k, target in info["links"].items() if target == table and child != table]:
+                for fk in [k for k, target in info["links"].items() if target == table and child != table
+                           and k in info.get("owned", info["links"])]:
                     db.execute(f"DELETE FROM {child} WHERE {fk} = ?", (row_id,))
         db.execute(f"DELETE FROM {table} WHERE id = ?", (row_id,))
         db.commit()
@@ -1655,6 +1673,9 @@ def _spec_messages(model: AppModel) -> Dict[str, Dict[str, Any]]:
                         and not _ident(k).endswith("id") and (isinstance(v, bool) or v == 0)}
             if defaults:
                 said["defaults"] = defaults
+            stated = (model.contract.get("defaults") or {}).get(ep["table"])
+            if stated:  # 12 Dec: "priority (default medium)"
+                said["defaults"] = dict(said.get("defaults") or {}, **{k: v for k, v in stated.items() if k in info["fields"]})
         for item in raw.get("messages") or []:
             if not isinstance(item, dict):
                 continue
@@ -1707,6 +1728,8 @@ def _helpers(model: AppModel) -> str:
         checks.setdefault(rule["table"], []).append({k: v for k, v in rule.items() if k != "table"})
     runtime["checks"] = checks
     runtime["limits"] = {x["table"]: x for x in model.contract.get("limits") or []}
+    if model.contract.get("roles"):
+        runtime["roles"] = {k: model.contract["roles"][k] for k in ("name", "sees_all")}
     runtime["guards"] = list(model.contract.get("guards") or [])
     shown = sorted({_ident(k) for ep in model.contract.get("endpoints") or [] if isinstance(ep, dict)
                     for k in (ep.get("example") or {})})
@@ -1715,8 +1738,20 @@ def _helpers(model: AppModel) -> str:
         if table is not None and model.contract.get("spec"):
             table["bools"] = [_ident(x["name"]) for x in entity.get("fields") or [] if isinstance(x, dict)
                               and str(x.get("type") or "").lower() in ("boolean", "bool")]
-    for table in runtime["tables"].values():
+    said = " ".join(str(ep.get("spec") or "") for ep in model.contract.get("endpoints") or [] if isinstance(ep, dict))
+    for name, table in runtime["tables"].items():
         table["shown"] = [x for x in shown if x in table["fields"]]
+        state = table.get("state")
+        if model.contract.get("spec") and state and table["shown"] and not re.search(rf"\b{re.escape(state)}\b", said) and not any(
+                ep.get("role") in ("state", "close", "close_via") and name in (ep.get("table"), ep.get("link")) for ep in model.endpoints):
+            table["quiet"] = state  # 12 Dec: the Master's own column: the document's answers do not have it
+        # whose rows go with this record: a post's comments, a book's loans; not a teacher's courses
+        table["owned"] = sorted({fk for ep in model.endpoints if ep.get("role") == "link" and ep.get("link") == name
+                                 for fk in [ep.get("fk")] if fk} | {fk for fk, target in table["links"].items() if name in PUBLIC_LINK_TABLES
+                                 or table["exclusive"] or table["membership"] or any(
+                                     t == name for ep in model.endpoints for _k, t, _f in ep.get("children") or [])
+                                 or not [x for x, kind in table["fields"].items() if x not in table["links"] and x not in (
+                                     "user_id", state) and not re.search(r"_at$|date|tarih|quantity|adet", x)]})
     if model.contract.get("spec"):  # 11 Dec: the safety net answers bad input like the document does
         runtime["spec"] = {"invalid": _invalid_status(model.contract), "lang": model.contract.get("lang") or "tr",
                            # tables whose add endpoint refuses a repeated record in the document, and by what

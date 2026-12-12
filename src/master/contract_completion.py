@@ -651,8 +651,20 @@ def _spec_auth(spec: Dict[str, Any], requirement: str) -> Optional[Dict[str, Any
             login = item
     signs_in_with = next((ident(f) for f in login["request"] if ident(f) != secret), identity)
     fields = list(dict.fromkeys([ident(f) for f in register["request"]] + [signs_in_with, secret]))
+    def token_at(value, way=()):  # {"data": {"accessToken": "..."}}: where the answer has the token
+        for k, v in (value.items() if isinstance(value, dict) else ()):
+            if "token" in ident(k) and "type" not in ident(k) or ident(k) == "jwt":
+                return [*way, k]
+            found = token_at(v, (*way, k))
+            if found:
+                return found
+        return None
+
+    token = token_at(login.get("example"))
+    if token and login.get("wrap"):
+        token = [login["wrap"]["key"], *token]
     return {"register": register["path"].rstrip("/"), "login": login["path"].rstrip("/"), "identity": signs_in_with,
-            "password": secret, "fields": fields}
+            "password": secret, "fields": fields, "token": token or ["token"]}
 
 
 def declared_or_own(entity: Dict[str, Any], declared: List[Dict[str, str]]) -> List[Dict[str, Any]]:
@@ -858,6 +870,13 @@ def _complete_from_spec(contract: Dict[str, Any], spec: Dict[str, Any], requirem
     return contract
 
 
+def own_spelling(contract: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """contract["auth"] with the field names as the document writes them ("emailAddress")."""
+    auth, names = (contract or {}).get("auth") or {}, (contract or {}).get("names") or {}
+    return dict(auth, **{k: names.get(auth[k], auth[k]) for k in ("identity", "password") if auth.get(k)},
+                **{k: [names.get(x, x) for x in auth[k]] for k in ("fields", "token") if auth.get(k)})
+
+
 def strip_spec_details(contract: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """The contract the agents get in their context: without the document excerpts (they get the whole
     document in the task description instead, and their context JSON is cut at 4000-6000 characters)."""
@@ -865,6 +884,8 @@ def strip_spec_details(contract: Optional[Dict[str, Any]]) -> Optional[Dict[str,
         return contract
     out = copy.deepcopy(contract)
     names = out.get("names") or {}
+    if names and isinstance(out.get("auth"), dict):  # 12 Dec: "emailAddress", not our own email_address
+        out["auth"] = own_spelling(out)
     for ep in out.get("endpoints") or []:
         if isinstance(ep, dict):
             ep.pop("spec", None)
@@ -922,11 +943,22 @@ def complete_contract(contract: Optional[Dict[str, Any]], requirement: str = "",
         codes = {e for ep in out["endpoints"] for e in ep.get("errors") or []}
         status = 422 if (not spec["is_spec"] or (422 in codes and 400 not in codes)) else 400
         checks = spec_rules.read_rules(requirement, out, status)
+        stated = {m.get("message") for ep in out["endpoints"] for m in ep.get("messages") or []}
+        for rule in checks:  # "Student number must be unique." without its own status, in a document that uses 409
+            if rule["kind"] == "unique" and 409 in codes and rule["message"] not in stated:
+                rule["status"] = 409
         limits = spec_rules.read_limits(requirement, out)
         if checks:
             out["checks"] = checks
         if limits:
             out["limits"] = limits
+        defaults = spec_rules.read_defaults(requirement, out)
+        if defaults:
+            out["defaults"] = defaults
+        from src.master.roles import read_roles
+        roles = read_roles(requirement, out)
+        if roles:
+            out["roles"] = roles
         guards = spec_rules.read_guards(requirement, out)
         if guards:
             out["guards"] = guards

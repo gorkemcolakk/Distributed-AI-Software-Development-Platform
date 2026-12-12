@@ -167,6 +167,8 @@ def spec_views(contract: Dict[str, Any]) -> Dict[str, Any]:
             if source and model.tables[target]["main"]:
                 links[field] = {"path": source, "main": model.tables[target]["main"]}
     options = {r["field"]: r["values"] for r in contract.get("checks") or [] if r.get("kind") == "one_of"}
+    if (contract.get("roles") or {}).get("assign") == "sent":
+        options.setdefault(contract["roles"]["field"], [contract["roles"]["other"], contract["roles"]["name"]])
     envelopes = {str(ep.get("path")): ep.get("envelope") for ep in contract.get("endpoints") or []
                  if isinstance(ep, dict) and ep.get("envelope")}
     # "Günlük ücret" for gunluk_ucret, also for what only the form asks for

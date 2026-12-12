@@ -36,6 +36,8 @@ _MIN = r"(?:min(?:imum)?(?: length)?(?: of| is)?|at least|no (?:less|shorter) th
 # (kind, pattern) on folded text; the order matters: a longer reading wins over a shorter one it contains
 _PATTERNS: Tuple[Tuple[str, "re.Pattern[str]"], ...] = tuple((k, re.compile(p)) for k, p in (
     ("len_between", rf"\b(?:between )?(\d+)\s*(?:and|to|-|–|ile)\s*(\d+){_CHARS}"),
+    ("digits", r"(?<!at least )(?<!at most )(?<!en az )(?<!en fazla )\b(?:exactly |tam )?(\d{1,2})[ -]*(?:digits?|digit number|hane\w*|rakam\w*)\b"),
+    ("length", rf"\b(?:exactly|tam(?: olarak)?)\s*(\d+){_CHARS}"),
     ("max_length", rf"\b{_MAX}\s*:?\s*(\d+){_CHARS}"),
     ("max_length", rf"\b(\d+){_CHARS}\s*(?:max\w*\b|or (?:less|fewer)|at most|limit\w*|asamaz|gecemez|uzun olamaz|veya daha az)"),
     ("longer", rf"\b(?:must|should|has to|have to|shall) be (?:longer|more) than (\d+){_CHARS}"),
@@ -184,6 +186,8 @@ def _clause_rules(clause: str, fields) -> List[Dict[str, Any]]:
             rule: Dict[str, Any] = {}
             if kind == "len_between":
                 rule = {"kind": "max_length", "max": int(nums[1]), "min": int(nums[0])}
+            elif kind in ("digits", "length"):
+                rule = {"kind": kind, "count": int(nums[0])}
             elif kind == "longer":
                 rule = {"kind": "min_length", "min": int(nums[0]) + 1}
             elif kind in ("max_length", "min_length"):
@@ -211,6 +215,9 @@ def _clause_rules(clause: str, fields) -> List[Dict[str, Any]]:
                 if rule["kind"] == "range" and (not numeric or name.endswith("_id")):
                     continue
                 if rule["kind"] in ("max_length", "min_length", "email", "date", "one_of") and numeric:
+                    continue
+                if rule["kind"] == "length" and numeric or rule["kind"] == "digits" and (
+                        sql == "REAL" or name.endswith("_id") or _DATE_NAME.search(name)):
                     continue
                 if rule["kind"] in ("date", "not_past") and not _DATE_NAME.search(name):
                     continue
@@ -412,6 +419,38 @@ def _own_words(clause: str) -> Optional[str]:
     return text
 
 
+_DEFAULT = re.compile(r"(?:\b(?:default(?:s)?(?: value)?(?: is| to)?|by default|varsayilan(?: deger\w*| olarak)?)\s*[:=]?\s*[\"'`]?)([\w.\-]+(?: [\w\-]+)??)"
+                      r"(?=[\"'`]?\s*(?:$|[,;)|.\]]|\s-))")
+
+
+def read_defaults(text: str, contract: Optional[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """12 Dec: "priority (low, medium or high; default medium)": {table: {"priority": "medium"}} for new records."""
+    if not isinstance(contract, dict):
+        return {}
+    fields = {t: f for t, f in _fields(contract).items() if t != "users"}
+    out: Dict[str, Dict[str, Any]] = {}
+    for clause in re.split(r"\n+|(?<=[.!?])\s+(?=\S)", scope_text(text)):
+        folded = fold(clause)
+        for m in _DEFAULT.finditer(folded):
+            for table in _tables_for(contract, fields, clause, None):
+                names = _named_fields(folded, m.start(), m.end(), fields[table])
+                if len(names) != 1 or names[0] in out.get(table, {}):
+                    continue
+                sql, value = fields[table][names[0]][0], m.group(1).strip(" .")
+                if sql in NUMERIC:
+                    value = {"true": 1, "yes": 1, "evet": 1, "false": 0, "no": 0, "hayir": 0}.get(value, value)
+                    if isinstance(value, str) and not re.fullmatch(_N, value):
+                        continue
+                    value = _number(value)
+                elif value in ("null", "none", "empty", "now", "current", "today", "bos", "bugun") or _DATE_NAME.search(names[0]):
+                    continue
+                else:
+                    at = folded.find(value, m.start(1))
+                    value = clause[at:at + len(value)] if len(folded) == len(clause) and at >= 0 else value
+                out.setdefault(table, {})[names[0]] = value
+    return out
+
+
 def read_limits(text: str, contract: Optional[Dict[str, Any]], status: int = 409) -> List[Dict[str, Any]]:
     """"A member can borrow at most 3 books at a time": how many active rows of a link table a user may have."""
     if not isinstance(contract, dict):
@@ -582,6 +621,10 @@ CHECK_SOURCE = '''def {name}(rule, data):
         return len(text) > rule["max"]
     if kind == "min_length":
         return len(text) < rule["min"]
+    if kind == "digits":
+        return not text.isdigit() or len(text) != rule["count"]
+    if kind == "length":
+        return len(text) != rule["count"]
     if kind == "one_of":
         return text.casefold() not in [str(v).casefold() for v in rule["values"]]
     if kind == "email":
@@ -611,7 +654,8 @@ def describe(rules: List[Dict[str, Any]], limits: List[Dict[str, Any]],
     for r in rules:
         low, high = r.get("min"), r.get("max")
         what = {"required": "required (not empty)", "max_length": f"at most {high} characters",
-                "min_length": f"at least {low} characters", "email": "a valid email", "date": "a valid date (YYYY-MM-DD)",
+                "min_length": f"at least {low} characters", "digits": f"exactly {r.get('count')} digits",
+                "length": f"exactly {r.get('count')} characters", "email": "a valid email", "date": "a valid date (YYYY-MM-DD)",
                 "unique": "unique", "not_past": "not in the past", "one_of": f"one of {r.get('values')}", "after": f"after {r.get('than')}",
                 "range": (f"between {low} and {high}" if low is not None and high is not None else
                           f"at most {high}" if low is None else

@@ -693,3 +693,252 @@ GET /api/rezervasyonlar
 DELETE /api/rezervasyonlar/{id}
 204
 '''
+
+SCHOOL_LONG = '''# School Management System — Technical Specification
+Version 1.2
+## 1. Purpose
+The system manages teachers, courses, students, classrooms and enrollments of a small school.
+Authentication is out of scope for this version.
+## 2. Technology
+Any backend technology, a single page, SQLite or in-memory storage.
+## 3. API
+
+### teachers — create
+`POST /api/v1/teachers`
+Request:
+```json
+{ "name": "Ayse Kaya", "branch": "Math" }
+```
+Response `201 Created`:
+```json
+{ "id": 1,  "name": "Ayse Kaya", "branch": "Math" }
+```
+Errors:
+| Status | Case | Body |
+|---|---|---|
+| 400 | Missing name | { "error": "Teacher name is required." } |
+
+`GET /api/v1/teachers` — list all teachers
+Response `200 OK`: [ { "id": 1,  "name": "Ayse Kaya", "branch": "Math" } ]
+
+`GET /api/v1/teachers/{id}` — one teacher
+Response `200 OK`: { "id": 1,  "name": "Ayse Kaya", "branch": "Math" }
+`404` { "error": "Teacher not found." }
+
+`PUT /api/v1/teachers/{id}` — update
+Request: { "name": "Ayse Kaya", "branch": "Math" }
+Response `200 OK`: { "id": 1,  "name": "Ayse Kaya", "branch": "Math" }
+
+`DELETE /api/v1/teachers/{id}`
+Response `204 No Content`
+
+### courses — create
+`POST /api/v1/courses`
+Request:
+```json
+{ "name": "Algebra", "credit": 4, "teacher_id": 1 }
+```
+Response `201 Created`:
+```json
+{ "id": 1,  "name": "Algebra", "credit": 4, "teacher_id": 1 }
+```
+Errors:
+| Status | Case | Body |
+|---|---|---|
+| 400 | Missing name | { "error": "Course name is required." } |
+
+`GET /api/v1/courses` — list all courses
+Response `200 OK`: [ { "id": 1,  "name": "Algebra", "credit": 4, "teacher_id": 1 } ]
+
+`GET /api/v1/courses/{id}` — one course
+Response `200 OK`: { "id": 1,  "name": "Algebra", "credit": 4, "teacher_id": 1 }
+`404` { "error": "Course not found." }
+
+`PUT /api/v1/courses/{id}` — update
+Request: { "name": "Algebra", "credit": 4, "teacher_id": 1 }
+Response `200 OK`: { "id": 1,  "name": "Algebra", "credit": 4, "teacher_id": 1 }
+
+`DELETE /api/v1/courses/{id}`
+Response `204 No Content`
+
+### students — create
+`POST /api/v1/students`
+Request:
+```json
+{ "name": "Ali Can", "number": "2026001", "class_level": 9 }
+```
+Response `201 Created`:
+```json
+{ "id": 1,  "name": "Ali Can", "number": "2026001", "class_level": 9 }
+```
+Errors:
+| Status | Case | Body |
+|---|---|---|
+| 400 | Missing name | { "error": "Student name is required." } |
+
+`GET /api/v1/students` — list all students
+Response `200 OK`: [ { "id": 1,  "name": "Ali Can", "number": "2026001", "class_level": 9 } ]
+
+`GET /api/v1/students/{id}` — one student
+Response `200 OK`: { "id": 1,  "name": "Ali Can", "number": "2026001", "class_level": 9 }
+`404` { "error": "Student not found." }
+
+`PUT /api/v1/students/{id}` — update
+Request: { "name": "Ali Can", "number": "2026001", "class_level": 9 }
+Response `200 OK`: { "id": 1,  "name": "Ali Can", "number": "2026001", "class_level": 9 }
+
+`DELETE /api/v1/students/{id}`
+Response `204 No Content`
+
+### classrooms — create
+`POST /api/v1/classrooms`
+Request:
+```json
+{ "name": "B-12", "capacity": 30 }
+```
+Response `201 Created`:
+```json
+{ "id": 1,  "name": "B-12", "capacity": 30 }
+```
+Errors:
+| Status | Case | Body |
+|---|---|---|
+| 400 | Missing name | { "error": "Classroom name is required." } |
+
+`GET /api/v1/classrooms` — list all classrooms
+Response `200 OK`: [ { "id": 1,  "name": "B-12", "capacity": 30 } ]
+
+`GET /api/v1/classrooms/{id}` — one classroom
+Response `200 OK`: { "id": 1,  "name": "B-12", "capacity": 30 }
+`404` { "error": "Classroom not found." }
+
+`PUT /api/v1/classrooms/{id}` — update
+Request: { "name": "B-12", "capacity": 30 }
+Response `200 OK`: { "id": 1,  "name": "B-12", "capacity": 30 }
+
+`DELETE /api/v1/classrooms/{id}`
+Response `204 No Content`
+
+### enrollments
+`POST /api/v1/enrollments`
+Request: { "student_id": 1, "course_id": 1 }
+Response `201 Created`: { "id": 1, "student_id": 1, "course_id": 1, "created_at": "2026-12-12T10:00:00" }
+`409` { "error": "Student is already enrolled in this course." }
+`404` { "error": "Student not found." }
+`GET /api/v1/students/{id}/enrollments`
+Response `200 OK`: [ { "id": 1, "student_id": 1, "course_id": 1, "created_at": "2026-12-12T10:00:00" } ]
+`DELETE /api/v1/enrollments/{id}`
+Response `204 No Content`
+### dashboard
+`GET /api/v1/dashboard`
+Response `200 OK`: { "total_teachers": 1, "total_courses": 1, "total_students": 1 }
+## 4. Out of scope
+Authentication, payments, e-mail notifications, file upload.
+## 5. Acceptance criteria
+- Credit must be between 1 and 8.
+- Student number must be unique.
+'''
+
+CURL_EXAMPLES = r'''# Contact Book
+Simple contact list, no login.
+
+Create a contact:
+```bash
+curl -X POST http://localhost:8000/api/contacts -H "Content-Type: application/json" -d '{"name": "Ali", "phone": "5551112233", "email": "ali@x.com"}'
+```
+Response (201):
+```json
+{"id": 1, "name": "Ali", "phone": "5551112233", "email": "ali@x.com"}
+```
+List contacts:
+```bash
+curl http://localhost:8000/api/contacts
+```
+Response (200):
+```json
+[{"id": 1, "name": "Ali", "phone": "5551112233", "email": "ali@x.com"}]
+```
+Delete a contact:
+```bash
+curl -X DELETE http://localhost:8000/api/contacts/1
+```
+Response (200): {"message": "Contact deleted."}
+If the contact does not exist: 404 {"error": "Contact not found."}
+Name is required: 400 {"error": "Name is required."}
+Phone must be 10 digits: 400 {"error": "Phone must be 10 digits."}
+'''
+
+SCENARIOS = r'''# Ticket Tracker Specification
+Endpoints: POST /api/tickets, GET /api/tickets, GET /api/tickets/{id}, PATCH /api/tickets/{id}, DELETE /api/tickets/{id}
+No authentication is needed.
+Ticket fields
+- id (integer)
+- title (string, required, max 80 characters)
+- priority (one of low, medium, high; default medium)
+- status (one of open, in_progress, closed; default open)
+- created_at (datetime)
+
+Scenario: Create a ticket
+Given the tracker is empty
+When the client sends POST /api/tickets with {"title": "Printer broken", "priority": "high"}
+Then the response status is 201
+And the body is {"id": 1, "title": "Printer broken", "priority": "high", "status": "open", "created_at": "2026-12-12T10:00:00"}
+
+Scenario: Missing title
+When the client sends POST /api/tickets with {"priority": "high"}
+Then the response status is 400
+And the body is {"error": "Title is required."}
+
+Scenario: Change status
+When the client sends PATCH /api/tickets/1 with {"status": "closed"}
+Then the response status is 200
+
+Scenario: Wrong status
+When the client sends PATCH /api/tickets/1 with {"status": "done"}
+Then the response status is 400
+And the body is {"error": "Invalid status."}
+
+Scenario: Unknown ticket
+When the client sends GET /api/tickets/99
+Then the response status is 404
+And the body is {"error": "Ticket not found."}
+
+Scenario: Filter by status
+When the client sends GET /api/tickets?status=open
+Then the response status is 200
+And the body is a list of the open tickets
+'''
+
+ADMIN_FIRST_USER = r'''# Cinema API
+Users: username, password. Roles: admin and user. The first registered user is admin... all others are user.
+POST /register {"username": "ali", "password": "secret12"} -> 201 {"id": 1, "username": "ali", "role": "user"}
+POST /login {"username": "ali", "password": "secret12"} -> 200 {"token": "abc"}
+GET /movies -> 200 [{"id": 1, "title": "Dune", "duration": 155}] (public)
+POST /movies {"title": "Dune", "duration": 155} -> 201 {"id": 1, "title": "Dune", "duration": 155} (admin only)
+403 {"error": "Admin only."}
+POST /tickets {"movie_id": 1, "seat": "A1"} -> 201 {"id": 1, "movie_id": 1, "seat": "A1", "user_id": 1}
+409 {"error": "Seat already taken."}
+GET /tickets -> 200 [{"id": 1, "movie_id": 1, "seat": "A1", "user_id": 1}] only the user's own tickets
+'''
+
+ACCESS_COLUMN = r'''# Library API
+Roles: librarian and member. Sign-up has a role.
+| Method | Path | Access | Description |
+|---|---|---|---|
+| POST | /api/register | Public | Sign up with {"username": "ali", "password": "secret12", "role": "member"} |
+| POST | /api/login | Public | Returns {"token": "..."} |
+| GET | /api/books | Member | List books |
+| POST | /api/books | Librarian | Add {"title": "Dune", "author": "Herbert"} |
+| PUT | /api/books/{id} | Librarian | Edit a book |
+| DELETE | /api/books/{id} | Librarian | Delete a book |
+| POST | /api/books/{id}/borrow | Member | Borrow the book |
+| GET | /api/loans | Member | The user's loans |
+Errors: 400 {"error": "Title is required."}, 403 {"error": "You do not have permission."}, 404 {"error": "Book not found."}
+'''
+
+ADMIN_ACCOUNT = r'''Event Platform. Users sign up with POST /auth/register {"email": "a@x.com", "password": "secret12"} and log in with POST /auth/login {"email": "a@x.com", "password": "secret12"} -> 200 {"accessToken": "x"}.
+There is a default admin account: admin@site.com / admin1234.
+Endpoints: GET /events, POST /events {"title": "Expo", "date": "2026-12-20"}, DELETE /events/{id}, POST /events/{id}/join, GET /me/events.
+Only admins can create or delete events. Every user can join events.
+If somebody else tries, the API answers 403 {"message": "Forbidden."}.
+'''

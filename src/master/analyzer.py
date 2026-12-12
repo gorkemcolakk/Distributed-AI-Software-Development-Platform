@@ -398,11 +398,17 @@ class RequirementsAnalyzer:
             if not login and category in ("BACKEND", "FRONTEND", "TESTING"):
                 task["description"] += TOOL_RULES["NO_LOGIN"]
             elif contract.get("spec") and category in SPEC_LOGIN_RULES:  # 12 Dec: the document's own sign-in
-                stated = contract.get("auth") or {}
+                from src.master.contract_completion import own_spelling
+                stated = own_spelling(contract)
                 task["description"] += SPEC_LOGIN_RULES[category].format(
                     register=signing[0], login=signing[1], identity=stated.get("identity") or "username",
                     password=stated.get("password") or "password",
                     fields=", ".join(stated.get("fields") or ["username", "password"]))
+            if contract.get("roles") and category in ("BACKEND", "FRONTEND", "TESTING"):  # 12 Dec
+                from src.master.roles import describe_roles
+                task["description"] += describe_roles(contract["roles"])
+                if category == "FRONTEND":
+                    task["description"] += " Show the server's error text when an action answers 403."
         return tasks
 
     def _call_ollama(self, prompt: str, seed: int = 42) -> str:
