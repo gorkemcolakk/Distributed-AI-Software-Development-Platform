@@ -839,6 +839,14 @@ def _complete_from_spec(contract: Dict[str, Any], spec: Dict[str, Any], requirem
         return None
     open_tables = {(model.endpoint(ep["method"], ep["path"]) or {}).get("table") for ep in endpoints if ep.get("public")}
     # the planner's entities for the tables the document's endpoints use, with the fields the document shows
+    # 12 Dec: the plan's "appointments" next to the document's /randevular took the rules ("en fazla 2 aktif randevu")
+    used = {t for ep in model.endpoints for t in (ep.get("table"), ep.get("link"), ep.get("target")) if t}
+    used |= {t for ep in model.endpoints for _, t, _ in ep.get("children") or []}
+    for _ in range(2):  # and the tables those point to
+        used |= {target for t in used if t in model.tables for target in model.tables[t]["links"].values()}
+    if used & set(model.tables):
+        contract["entities"] = [e for e in contract["entities"] if safe_table(e.get("table") or e.get("name")) in used]
+        model = build_app_model(contract)
     contract["entities"] = [e for e in contract["entities"] if ident(e.get("table") or e.get("name")) in model.tables]
     for table in model.tables:
         entity = _entity(contract, table)

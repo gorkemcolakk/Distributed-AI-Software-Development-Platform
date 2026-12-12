@@ -1017,6 +1017,15 @@ def test_right():
         self.assertNotIn("roles", fallback_contract("Create a task manager with add, edit and delete." + signing))
         self.assertEqual(fallback_contract("Book app." + signing + "Only managers can add books.")["roles"]["name"], "manager")
 
+    def test_the_plans_own_name_for_a_table_takes_no_rules(self):
+        """12 Dec: the plan said "appointments", the document /randevular: the limit of 2 was on the empty table."""
+        contract = fallback_contract(docs.TURKISH_SIGN_IN)
+        self.assertEqual([e["table"] for e in contract["entities"]], ["randevular"])
+        self.assertEqual([(x["table"], x["max"]) for x in contract["limits"]], [("randevular", 2)])
+        for text in (docs.TURKISH_LIBRARY, docs.HOTEL_DATES, docs.BLOG_MARKDOWN, docs.SHOP_STOCK):
+            tables = {e["table"] for e in fallback_contract(text)["entities"]}
+            self.assertFalse(tables & ({"books", "items"} if text is not docs.SHOP_STOCK else {"items"}), tables)
+
     def test_an_edit_takes_only_the_fields_of_the_document(self):
         contract = fallback_contract(docs.ACCESS_COLUMN)  # the fallback plan's books also have a year
         self.assertEqual([e["request"] for e in contract["endpoints"] if e["method"] == "PUT"], [["title", "author"]])
