@@ -290,8 +290,10 @@ class BackendAgent(BaseAgent):
 
         contract = context.get("shared_contract") if isinstance(context.get("shared_contract"), dict) else {}
         # 11 Dec: a written specification (contract "spec") or an app without login has no users / tokens tables
-        has_login = not contract or any(str(ep.get("path") or "").rstrip("/") == "/login"
-                                        for ep in contract.get("endpoints") or [] if isinstance(ep, dict))
+        from src.master.app_model import auth_paths  # 12 Dec: a document may call it /api/auth/login
+        signing = auth_paths(contract) if contract else ("/register", "/login")
+        has_login = signing is not None or any(str(ep.get("path") or "").rstrip("/") == "/login"
+                                               for ep in contract.get("endpoints") or [] if isinstance(ep, dict))
         from src.agents.frontend_agent import FrontendAgent  # the page language rule lives there
         spec_lang = FrontendAgent.spec_language(task)
         if category == "DATABASE":
@@ -349,13 +351,13 @@ class BackendAgent(BaseAgent):
                     "`insert`, `query`, or `GET /` plumbing. This app has NO login: do not add users, tokens, "
                     "/register, /login or current_user.") if not has_login else (
                     "the existing imports, `CORSMiddleware`, `sqlite3` database setup, tables (`users` and domain "
-                    "tables), `/register`, `/login`, `current_user`, `insert`, `query`, or `GET /` plumbing. Do NOT "
+                    f"tables), `{(signing or ('/register', '/login'))[0]}`, `{(signing or ('/register', '/login'))[1]}`, `current_user`, `insert`, `query`, or `GET /` plumbing. Do NOT "
                     "add a separate tokens table; keep token authentication on the `users.token` column as "
                     "implemented in the skeleton.")
             # 11 Dec: the instructor's brief gives statuses, bodies and messages per endpoint
             spec_rule = (
                 "6. FOLLOW THE SPECIFICATION in the description for every endpoint: the exact path, the success "
-                "status (already in the decorator), the response body shape, input clean-up (strip text first: "   " counts as empty) and "
+                "status (already in the decorator), the response body shape, input clean-up (strip text first: text of only spaces counts as empty) and "
                 "every validation / error case with its status and the document's exact message: "
                 "`raise HTTPException(<status>, \"<message>\")` (the skeleton turns it into the document's error "
                 "body). Add nothing the specification does not ask for.\n") if contract.get("spec") else ""

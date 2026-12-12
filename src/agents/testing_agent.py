@@ -43,6 +43,7 @@ from src.agents.api_contract import (  # noqa: F401 (re-exported for existing im
     ALWAYS_ALLOWED_ENDPOINTS, HTTP_METHODS, contract_endpoints, off_contract, path_matches,
 )
 from src.agents.base_agent import BaseAgent, AgentCapabilityProfile
+from src.agents.testing_patterns import LOGIN_RULE, RULES, example_body, example_tests, find_guesses, sign_up_fields
 
 
 class ModelOutputError(ValueError):
@@ -176,6 +177,8 @@ KNOWN_IMPORTS = {
     "TestClient": "from fastapi.testclient import TestClient",
     "date": "from datetime import date",
     "timedelta": "from datetime import timedelta",
+    **{n: f"from pydantic import {n}" for n in ("BaseModel", "Field")},  # 12 Dec: models copied from the document
+    **{n: f"from typing import {n}" for n in ("Optional", "List", "Dict", "Any")},
     "timezone": "from datetime import timezone",  # 11 Dec: datetime.now(timezone.utc) in the library run
 }
 # `datetime.now()` needs the class, `datetime.date.today()` the module
@@ -472,7 +475,13 @@ def endpoint_body_schemas(context: Optional[Dict[str, Any]]) -> Dict[Tuple[str, 
             continue
         found = next((s for (m, p), s in from_code.items() if m == method and path_matches(p, path)), None)
         if found is not None:
-            schemas[(method, path)] = dict(found, source="code")
+            # 12 Dec (real model run): the code's "taskname" / task_name is what a client sends as "taskName"
+            own = {re.sub(r"[\W_]+", "", str(n)).lower(): str(n) for n in ep.get("request") or [] if isinstance(n, str)}
+
+            def spelled(name: str) -> str:
+                return own.get(re.sub(r"[\W_]+", "", name).lower(), name)
+            schemas[(method, path)] = dict(found, source="code", fields={spelled(n): k for n, k in found["fields"].items()},
+                                           required=[spelled(n) for n in found["required"]])
             continue
         names = [str(n) for n in ep.get("request") or [] if str(n) and str(n) != "id"]
         if names:
@@ -491,7 +500,7 @@ def sample_value(name: str, kind: str) -> Any:
     if "email" in lowered:
         return "user@example.com"
     if "date" in lowered:
-        return "2026-12-01"
+        return "2030-12-01"  # a day that has not passed
     if "password" in lowered:
         return "secret123"
     return f"test {lowered}"
@@ -660,21 +669,53 @@ def auth_paths(endpoints: List[Tuple[str, str]]) -> Optional[Tuple[str, str]]:
     return (register, login) if register and login else None
 
 
+def _stated_answer(ep: Dict[str, Any]) -> str:
+    """"  -> 201" / "  -> status_code in (200, 201, 204), answer: a plain JSON list" for an endpoint of a document."""
+    status = ep.get("status")
+    out = f"  -> {status}" if isinstance(status, int) else "  -> status_code in (200, 201, 204)"
+    if str(ep.get("response") or "").lower().startswith("list of"):
+        key = (ep.get("envelope") or {}).get("list")
+        out += f", the list is r.json()[{key!r}]" if key else ", r.json() is a plain list"
+    return out
+
+
+def task_auth(task: Dict[str, Any], endpoints: List[Tuple[str, str]]) -> Dict[str, Any]:
+    """
+    12 Dec: sign-in as the contract describes it: {paths, identity, fields, status}. A written specification
+    may sign in with an email at /api/auth/signup, so the names come from the contract, not from this file.
+    """
+    contract = (task.get("context_artifacts") or {}).get("shared_contract")
+    contract = contract if isinstance(contract, dict) else {}
+    from src.master.app_model import auth_paths as contract_auth_paths
+    paths = (contract_auth_paths(contract) if contract.get("spec") else None) or auth_paths(endpoints)
+    stated = contract.get("auth") if isinstance(contract.get("auth"), dict) else {}
+    identity = str(stated.get("identity") or "username")
+    secret = str(stated.get("password") or "password")
+    fields = [str(x) for x in stated.get("fields") or []] or [identity, secret]
+    status = next((ep.get("status") for ep in contract.get("endpoints") or [] if isinstance(ep, dict) and paths
+                   and str(ep.get("method") or "").upper() == "POST"
+                   and str(ep.get("path") or "").rstrip("/") == paths[0]), None)
+    return {"paths": paths, "identity": identity, "password": secret, "fields": fields, "status": status if isinstance(status, int) else 201,
+            "token": [str(x) for x in stated.get("token") or []]}
+
+
 def _is_auth_or_public(path: str, paths: Tuple[str, str]) -> bool:
     return any(path_matches(p, path) for p in paths) or path in PUBLIC_PATHS
 
 
-def find_auth_problems(code: str, endpoints: List[Tuple[str, str]]) -> List[str]:
+def find_auth_problems(code: str, endpoints: List[Tuple[str, str]], auth: Optional[Dict[str, Any]] = None) -> List[str]:
     """
     For a contract with sign-up and log-in: protected calls without an Authorization header (unless that
     test checks for 401/403), a token used without logging in or without registering first, a sign-up
     expected to answer exactly 200 (it answers 201) and one constant username registered by several tests
     (the second sign-up answers 409).
     """
-    paths = auth_paths(endpoints)
+    auth = auth or {"paths": auth_paths(endpoints), "identity": "username", "status": 201}
+    paths = auth["paths"]
     if not paths:
         return []
     register_path, login_path = paths
+    created = auth["status"]
     tree = ast.parse(code)
     global_headers = bool(_GLOBAL_HEADERS_RE.search(code))
     problems: List[str] = []
@@ -705,14 +746,14 @@ def find_auth_problems(code: str, endpoints: List[Tuple[str, str]]) -> List[str]
                 problems.append(f"{func.name}: {info['method']} {info['path']} token olmadan çağrılıyor "
                                 f"(headers={{'Authorization': 'Bearer ' + token}} gönder)")
             body = info["body"] if isinstance(info["body"], dict) else {}
-            name = body.get("username")
+            name = body.get(auth["identity"])
             if info["method"] == "POST" and path_matches(register_path, info["path"]) and isinstance(name, str):
                 usernames.setdefault(name, []).append(func.name)
         if is_test:
             for info, codes in _status_assertions(func):
                 if (info["method"] == "POST" and path_matches(register_path, info["path"])
-                        and all(200 <= c < 300 for c in codes) and 201 not in codes):
-                    problems.append(f"{func.name}: POST {register_path} 201 döner ama test "
+                        and all(200 <= c < 300 for c in codes) and created not in codes):
+                    problems.append(f"{func.name}: POST {register_path} {created} döner ama test "
                                     f"{'/'.join(str(c) for c in sorted(codes))} bekliyor (in (200, 201) kullan)")
 
     test_names = {f.name for f in ast.walk(tree) if isinstance(f, ast.FunctionDef) and f.name.startswith("test")}
@@ -910,10 +951,13 @@ class TestingAgent(BaseAgent):
                     if wrong_expectations:
                         raise ModelOutputError(
                             "Testlerin durum kodu beklentisi sözleşmeye uymuyor: " + "; ".join(wrong_expectations))
-                    auth_problems = find_auth_problems(code, endpoints)
+                    auth_problems = find_auth_problems(code, endpoints, task_auth(task, endpoints))
                     if auth_problems:
                         raise ModelOutputError(
                             "Testler giriş akışına uymuyor (kayıt -> giriş -> Bearer token): " + "; ".join(auth_problems))
+                    guesses = find_guesses(code, _status_assertions, task_auth(task, endpoints)["paths"])
+                    if guesses and attempt == 1 < total_attempts:  # asked once more; its other tests still count
+                        raise ModelOutputError("Testler tahmine dayanıyor: " + "; ".join(guesses))
             except ModelOutputError as exc:
                 if attempt < total_attempts:
                     logs.append(f"[{self.name}] Test doğrulama hatası (deneme {attempt}/{total_attempts}): {exc} "
@@ -1016,27 +1060,37 @@ class TestingAgent(BaseAgent):
         if not endpoints:
             return ""
         schemas = endpoint_body_schemas(task.get("context_artifacts"))
+        contract = (task.get("context_artifacts") or {}).get("shared_contract")
+        contract = contract if isinstance(contract, dict) else {}
+        stated = {}
+        if is_spec(task):  # 12 Dec: the model guessed 204 for a delete and {"books": [...]} for a plain list
+            for ep in ((task.get("context_artifacts") or {}).get("shared_contract") or {}).get("endpoints") or []:
+                if isinstance(ep, dict):
+                    stated[(str(ep.get("method") or "").upper(), str(ep.get("path") or "").strip())] = _stated_answer(ep)
         lines = []
         for m, p in endpoints:
             schema = schemas.get((m, p))
             if schema:
-                example = {f: sample_value(f, schema["fields"].get(f, "any")) for f in schema["fields"]
-                           if f in schema["required"] or f != "id"}
-                lines.append(f"  - {m} {p}  valid body: json={json.dumps(example, ensure_ascii=False)}")
+                example = example_body(contract, m, p, {f: schema["fields"].get(f, "any") for f in schema["fields"]
+                                                       if f in schema["required"] or f != "id"}, sample_value)
+                lines.append(f"  - {m} {p}  valid body: json={json.dumps(example, ensure_ascii=False)}{stated.get((m, p), '')}")
             else:
-                lines.append(f"  - {m} {p}")
+                lines.append(f"  - {m} {p}{stated.get((m, p), '')}")
         rules = (
             "\nAPI CONTRACT — the tests may call ONLY these endpoints (plus GET /health), with exactly this\n"
             "method and path; replace {param} parts with an id created earlier in the same test:\n"
             + "\n".join(lines) + "\n"
             "Do not invent other paths, versions (/api/v1/...) or methods.\n"
         )
-        paths = auth_paths(endpoints)
+        auth = task_auth(task, endpoints)
+        paths = auth["paths"]
+        unique = sign_up = token = ""
         domain = {k: s for k, s in schemas.items() if not (paths and _is_auth_or_public(k[1], paths))}
         if schemas and is_spec(task):
             rules += (
                 "STATUS CODES AND BODIES: follow the API SPECIFICATION in the task description exactly - the\n"
-                "success status it gives (e.g. 201 on create), each error case it lists with its status and\n"
+                "success status it gives (e.g. 201 on create; where it gives none, the status in (200, 201, 204)\n"
+                "written above: never guess one), each error case it lists with its status and\n"
                 "error body, and the response shape of lists (e.g. data['books'] and data['count']).\n"
                 "Use a unique value (uuid) in each created record so a duplicate check does not fail other tests.\n"
                 "Each test creates the records it checks itself (e.g. add 3 records before expecting a list of 3);\n"
@@ -1065,21 +1119,40 @@ class TestingAgent(BaseAgent):
             )
         if paths:
             register_path, login_path = paths
+            identity, secret = auth["identity"], auth["password"]
+            unique = "'user_' + uuid.uuid4().hex[:8]" + (" + '@example.com'" if "mail" in identity or "posta" in identity else "")
+            sign_up = ", ".join(x for x in (f"'{identity}': {identity}", f"'{secret}': 'secret123'",
+                                            sign_up_fields(contract, auth, sample_value)) if x)
+            # 12 Dec: the document's own answer ({"accessToken": ...}, {"data": {"token": ...}})
+            token = "".join(f"[{x!r}]" for x in auth.get("token") or [])
+            token = f"data{token}" if token else "(data.get('token') or data.get('access_token'))"
+            shared = (task.get("context_artifacts") or {}).get("shared_contract")
+            roles = (shared.get("roles") if isinstance(shared, dict) else None) or {}
             rules += (
                 "AUTH — this API needs a logged-in user. Every endpoint except "
                 f"{register_path}, {login_path} and /health answers 401 without a token.\n"
                 "Put this helper at the top of the file and call it in every test that uses those endpoints:\n"
                 "    import uuid\n"
                 "    def auth_headers():\n"
-                "        username = 'user_' + uuid.uuid4().hex[:8]  # a new user per test: a second sign-up answers 409\n"
-                f"        r = client.post('{register_path}', json={{'username': username, 'password': 'secret123'}})\n"
-                "        assert r.status_code in (200, 201)  # sign-up answers 201\n"
-                f"        data = client.post('{login_path}', json={{'username': username, 'password': 'secret123'}}).json()\n"
-                "        return {'Authorization': 'Bearer ' + (data.get('token') or data.get('access_token'))}\n"
+                f"        {identity} = {unique}  # a new user per test: a second sign-up answers 409\n"
+                f"        r = client.post('{register_path}', json={{{sign_up}}})\n"
+                f"        assert r.status_code in (200, 201)  # sign-up answers {auth['status']}\n"
+                f"        data = client.post('{login_path}', json={{'{identity}': {identity}, '{secret}': 'secret123'}}).json()\n"
+                f"        return {{'Authorization': 'Bearer ' + {token}}}\n"
                 "- Send headers=headers (headers = auth_headers()) on EVERY other request.\n"
                 "- The only auth error test: the same request without headers answers 401.\n"
             )
-        return rules
+            if roles.get("only") and roles.get("assign") != "sent":  # 12 Dec: "only admins can add books"
+                chief = ("ADMIN = auth_headers()  # the first user who signs up is the " + roles["name"] if roles["assign"] == "first" else
+                         f"ADMIN = {{'Authorization': 'Bearer ' + client.post('{login_path}', json={{'{identity}': '{roles['seed']['identity']}', "
+                         f"'{secret}': '{roles['seed']['password']}'}}).json(){token[4:] if token.startswith('data[') else '[' + repr('token') + ']'}}}")
+                rules += ("ROLES — right after the helper, outside every test, write:\n"
+                          f"    {chief}\n"
+                          "- Send headers=ADMIN (not auth_headers()) to: " + ", ".join(f"{x['method']} {x['path']}" for x in roles["only"])
+                          + f". Any other user gets {roles['status']} there.\n")
+            rules += LOGIN_RULE.format(identity=identity, password=secret)
+        return rules + RULES + example_tests(contract, lambda m, p: (schemas.get((m, p)) or {}).get("fields"), sample_value, auth,
+                                             unique, sign_up, token)
 
     def build_retry_prompt(self, task: Dict[str, Any], previous_output: str, error: str) -> str:
         """Follow-up prompt asking the model to fix a rejected reply (e.g. calls outside the contract)."""
@@ -1113,11 +1186,15 @@ class TestingAgent(BaseAgent):
 
     def _call_ollama(self, prompt: str) -> str:
         """POSTs the prompt to Ollama /api/generate and returns the 'response' text."""
+        # 12 Dec: Ollama reads 4096 tokens unless told otherwise and drops the start of a longer prompt (the rules,
+        # the document); a test file for a document with many endpoints was cut at 1024 tokens
+        num_predict = 1800
+        num_ctx = 4096 if len(prompt) / 3 + num_predict <= 4096 else 8192
         body = json.dumps({
             "model": self.model_name,
             "prompt": prompt,
             "stream": False,
-            "options": {"temperature": 0.1, "seed": 42, "num_predict": 1024}
+            "options": {"temperature": 0.1, "seed": 42, "num_predict": num_predict, "num_ctx": num_ctx}
         }).encode("utf-8")
         req = urllib.request.Request(f"{self.ollama_host}/api/generate", data=body,
                                      headers={"Content-Type": "application/json"})

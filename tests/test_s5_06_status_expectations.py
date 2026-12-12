@@ -156,7 +156,7 @@ class TestBodySchemas(unittest.TestCase):
     def test_sample_values_pass_validation(self):
         self.assertEqual(sample_value("capacity", "number"), 1)
         self.assertEqual(sample_value("event_id", "any"), 1)
-        self.assertEqual(sample_value("date", "str"), "2026-12-01")
+        self.assertEqual(sample_value("date", "str"), "2030-12-01")
 
 
 class TestStatusExpectations(unittest.TestCase):
@@ -187,7 +187,7 @@ class TestAgentRetriesWrongExpectations(unittest.TestCase):
 
     def test_prompt_shows_valid_bodies_and_the_422_rule(self):
         prompt = TestingAgent(use_ollama=True, llm_client=scripted(FIXED)).build_prompt(TASK)
-        self.assertIn('POST /events  valid body: json={"name": "test name", "date": "2026-12-01", "capacity": 1}', prompt)
+        self.assertIn('POST /events  valid body: json={"name": "test name", "date": "2030-12-01", "capacity": 1}', prompt)
         self.assertIn("LEAVES OUT a required field", prompt)
         self.assertIn("Never expect 400/422 for empty strings", prompt)
 

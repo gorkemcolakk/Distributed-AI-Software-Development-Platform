@@ -28,7 +28,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from src.agents.base_agent import TaskCategory
 from src.master import contract_completion
-from src.master.app_model import is_account_entity
+from src.master.app_model import auth_paths, is_account_entity
 
 MAX_LLM_TASKS = 10  # raw model tasks accepted (same-category tasks are merged afterwards)
 # One task per worker role: every agent writes one file, all from the same contract.
@@ -144,6 +144,16 @@ SPEC_RULES = {
                 "endpoints of the API SPECIFICATION: the success case and the error cases it lists, with the status "
                 "codes, messages and response shapes it gives. Make test data unique (uuid) so tests do not collide; each "
                 "test adds the records it checks itself (never relies on another test's records)."),
+}
+SPEC_LOGIN_RULES = {
+    "BACKEND": (" POST {register} and POST {login} are already written in the skeleton: keep them. Call "
+                "current_user(authorization) in every other endpoint and store / filter by its \"id\" as user_id."),
+    "FRONTEND": (" The app has sign-in: first show Log in and Sign up forms (POST {register} with {fields}; POST {login} "
+                 "with {identity} and {password}, sent as JSON); keep the returned token in localStorage and send "
+                 "Authorization: 'Bearer ' + token with every other request."),
+    "TESTING": (" The app has sign-in: each test first registers its own unique user with POST {register} ({fields}) and "
+                "logs in with POST {login} ({identity}, {password}), then sends headers={{'Authorization': 'Bearer ' + token}} "
+                "with every other call."),
 }
 LANGUAGE_NAMES = {"en": "English", "tr": "Turkish"}
 
@@ -366,7 +376,8 @@ class RequirementsAnalyzer:
         if not contract:
             return tasks
         tool = contract.get("kind") == "tool"
-        login = any(str(ep.get("path") or "").rstrip("/") == "/login" for ep in contract.get("endpoints") or [])
+        signing = auth_paths(contract)
+        login = signing is not None
         language = (LANGUAGE_NAMES.get(contract.get("lang") or "tr", "Turkish")
                     if contract.get("spec") or contract.get("kind") != "tool" else "Turkish")
         for task in tasks:
@@ -386,6 +397,18 @@ class RequirementsAnalyzer:
                 task["description"] = task["description"].replace(rule, new)
             if not login and category in ("BACKEND", "FRONTEND", "TESTING"):
                 task["description"] += TOOL_RULES["NO_LOGIN"]
+            elif contract.get("spec") and category in SPEC_LOGIN_RULES:  # 12 Dec: the document's own sign-in
+                from src.master.contract_completion import own_spelling
+                stated = own_spelling(contract)
+                task["description"] += SPEC_LOGIN_RULES[category].format(
+                    register=signing[0], login=signing[1], identity=stated.get("identity") or "username",
+                    password=stated.get("password") or "password",
+                    fields=", ".join(stated.get("fields") or ["username", "password"]))
+            if contract.get("roles") and category in ("BACKEND", "FRONTEND", "TESTING"):  # 12 Dec
+                from src.master.roles import describe_roles
+                task["description"] += describe_roles(contract["roles"])
+                if category == "FRONTEND":
+                    task["description"] += " Show the server's error text when an action answers 403."
         return tasks
 
     def _call_ollama(self, prompt: str, seed: int = 42) -> str:

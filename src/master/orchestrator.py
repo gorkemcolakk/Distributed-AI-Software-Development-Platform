@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, Any, List, Optional, Tuple
 from src.master.analyzer import RequirementsAnalyzer
+from src.master.app_model import auth_paths
 from src.master.capability_eval import CapabilityEvaluator
 from src.master.scheduler import TaskScheduler, DagValidationError  # noqa: F401 (re-exported for callers)
 from src.master.workspace import (
@@ -206,7 +207,7 @@ RUN_NOTE = "NASIL_CALISTIRILIR.md"
 
 
 def run_note(project_title: str, backend: Optional[str], tests: List[str], auth: bool = True,
-             tool: bool = False) -> str:
+             tool: bool = False, roles: Optional[Dict[str, Any]] = None) -> str:
     """3 Dec: how to start the delivered app (the team opened the HTML file directly and saw errors).
     4 Dec: a game / tool has no sign-up unless it asked for one; the note says what the user does first."""
     if tool:
@@ -217,6 +218,11 @@ def run_note(project_title: str, backend: Optional[str], tests: List[str], auth:
         first = "Kayıt olun, giriş yapın ve uygulamayı kullanın."
     else:
         first = "Uygulamayı kullanın."
+    if auth and roles:  # 12 Dec: "only admins can add books"
+        seed = roles.get("seed") or {}
+        first += {"first": f" İlk kayıt olan kullanıcı {roles['name']} olur, sonrakiler normal kullanıcıdır.",
+                  "sent": f" Kayıt formunda rol seçilir ({roles['name']} / {roles['other']}).",
+                  "seed": f" Hazır {roles['name']} hesabı: {seed.get('identity')} / {seed.get('password')}."}[roles["assign"]]
     from src.master.app_model import short_title
     lines = [f"# {short_title(project_title) or project_title}", "",
              "Bu klasör Distributed AI Software Development Platform tarafından üretildi.", "",
@@ -1321,7 +1327,7 @@ class MasterOrchestrator:
         for round_no in range(1, smoke_repair_rounds() + 1):
             failures = _smoke_failures(best)
             fix_task = dict(original)
-            auth = page_scaffold.has_auth(contract)
+            auth = auth_paths(contract)
             # 11 Dec: the repair of a specification's backend gets the document again (exact statuses / messages)
             document = spec_block(TaskCategory.BACKEND, contract, getattr(self, "_run_requirement", ""))
             fix_task.update({
@@ -1334,7 +1340,7 @@ class MasterOrchestrator:
                     + "YOUR FILE FAILED THE AUTOMATIC SMOKE TEST (a real client "
                     + ("registered, logged in and called" if auth else "called")
                     + " every endpoint). Return the COMPLETE corrected file. Keep the Master's plumbing (imports, "
-                    + ("CORS, database setup, /register, /login, current_user, GET /" if auth
+                    + (f"CORS, database setup, {auth[0]}, {auth[1]}, current_user, GET /" if auth
                        else "CORS, database setup, error format, GET /")
                     + ") exactly as it is and fix:\n- "
                     + "\n- ".join(failures)
@@ -1440,7 +1446,7 @@ class MasterOrchestrator:
                                     "content": run_note(project_title,
                                                         backend.relative_to(root).as_posix() if backend else None,
                                                         tests, auth=page_scaffold.has_auth(contract),
-                                                        tool=is_tool)}], owner="master-note")
+                                                        tool=is_tool, roles=(contract or {}).get("roles"))}], owner="master-note")
             return result
         except Exception as exc:  # the page check must never break the run report
             logger.warning("Page check failed: %s", exc)

@@ -39,8 +39,8 @@ def _endpoints(contract: Optional[Dict[str, Any]]) -> List[Tuple[str, str]]:
 
 
 def has_auth(contract: Optional[Dict[str, Any]]) -> bool:
-    paths = {p.rstrip("/") for m, p in _endpoints(contract) if m == "POST"}
-    return all(a in paths for a in AUTH_PATHS)
+    from src.master.app_model import auth_paths
+    return auth_paths(contract) is not None
 
 
 def _json_keys_near(html: str, path: str) -> List[set]:
@@ -70,17 +70,22 @@ def check_page(html: Optional[str], contract: Optional[Dict[str, Any]]) -> List[
         return []  # 11 Dec: the Master's own specification page, built from this contract (paths come from data)
     endpoints = _endpoints(contract)
     problems: List[str] = []
-    if has_auth(contract):
-        for path in AUTH_PATHS:
+    from src.master.app_model import auth_paths
+    signing = auth_paths(contract)
+    if signing:
+        from src.master.contract_completion import own_spelling
+        stated = own_spelling(contract)
+        identity, secret = str(stated.get("identity") or "username"), str(stated.get("password") or "password")
+        for path in signing:
             if path not in html:
-                problems.append(f"sayfa {path} çağırmıyor (kullanıcı {'kayıt olamaz' if path == '/register' else 'giriş yapamaz'})")
+                problems.append(f"sayfa {path} çağırmıyor (kullanıcı {'kayıt olamaz' if path == signing[0] else 'giriş yapamaz'})")
                 continue
             for keys in _json_keys_near(html, path):
-                if not {"username", "password"} <= keys:
-                    problems.append(f"{path} isteği username/password yerine {sorted(keys) or 'boş gövde'} gönderiyor (422)")
+                if not {identity, secret} <= keys:
+                    problems.append(f"{path} isteği {identity}/{secret} yerine {sorted(keys) or 'boş gövde'} gönderiyor (422)")
         if not re.search(r"Authorization", html) or "Bearer" not in html:
             problems.append("sayfa token'ı Authorization: Bearer başlığıyla göndermiyor (korumalı uçlar 401 döner)")
-    domain = [(m, p) for m, p in endpoints if p.rstrip("/") not in AUTH_PATHS]
+    domain = [(m, p) for m, p in endpoints if p.rstrip("/") not in (signing or AUTH_PATHS)]
     if domain and not find_fetch_calls(html):
         problems.append("sayfa hiçbir uç noktayı çağırmıyor")
     else:
@@ -221,7 +226,8 @@ def _page_model(contract: Dict[str, Any]) -> Dict[str, Any]:
         eps[f"{ep['method']} {ep['path']}"] = {"role": role, "table": ep.get("table"), "home": home,
                                                "link": ep.get("link"), "label": endpoint_label(model, ep),
                                                "done": done, "exclusive": exclusive, "fk": ep.get("fk")}
-    return {"tables": tables, "eps": eps, "fields": fields, "kind": contract.get("kind") or "data",
+    totals = [dict(t, label=("Toplam: " if t["op"] == "sum" else "Ortalama: ")) for t in contract.get("totals") or []]
+    return {"tables": tables, "eps": eps, "fields": fields, "totals": totals, "kind": contract.get("kind") or "data",
             "inactive": list(INACTIVE_STATES)}
 
 
@@ -514,6 +520,11 @@ function showList(list, rows, query) {
     return;
   }
   list.ul.replaceChildren(...rows.map(r => rowView(r, list.actions, list.home)));
+  for (const t of (MODEL.totals || []).filter(t => t.table === list.home && rows.length)) {  // "harcamaların toplamı"
+    const all = rows.map(r => r[t.field]).filter(v => v !== null && v !== undefined && v !== "").map(Number);
+    const sum = all.reduce((a, b) => a + b, 0);
+    list.ul.append(el("li", { className: "total", textContent: t.label + Math.round((t.op === "sum" ? sum : sum / (all.length || 1)) * 100) / 100 }));
+  }
   if (!rows.length) list.ul.append(el("li", { className: "meta", textContent: query ? "Sonuç yok." : "Henüz kayıt yok." }));
 }
 async function loadList(list, query) { showList(list, await fetchList(list, query), query); }

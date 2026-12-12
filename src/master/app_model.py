@@ -74,6 +74,13 @@ STATE_VERBS = {
 INACTIVE_STATES = ("iade edildi", "iptal edildi", "ayrıldı", "kaldırıldı", "reddedildi")
 ACTIVE_STATE = "aktif"
 STATE_FIELD = "durum"
+# 12 Dec: an English specification gets an English state column and values
+EN_VALUES = {"aktif": "active", "tamamlandı": "done", "iade edildi": "returned", "iptal edildi": "cancelled",
+             "ayrıldı": "left", "kaldırıldı": "removed", "kapatıldı": "closed", "onaylandı": "approved",
+             "reddedildi": "rejected", "ödendi": "paid", "kargolandı": "shipped", "teslim edildi": "delivered",
+             "arşivlendi": "archived", "yayınlandı": "published", "başladı": "started", "etkin": "active",
+             "pasif": "inactive", "çözüldü": "resolved", "okundu": "read", "değişti": "changed",
+             "işaretlendi": "checked", "işaret kaldırıldı": "unchecked", "kullanımda": "in use"}
 STATE_FIELD_NAMES = ("status", "state", "durum")
 # Word stems a date / boolean field carries when it belongs to a verb (return_date, is_completed...)
 VERB_FIELD_STEMS = {
@@ -90,7 +97,9 @@ VERB_TABLES = {
     "order": "orders", "buy": "orders", "purchase": "orders", "rate": "ratings", "review": "reviews",
     "comment": "comments", "like": "likes", "favorite": "favorites", "favourite": "favorites",
     "follow": "follows", "vote": "votes", "apply": "applications", "subscribe": "subscriptions",
-    "adopt": "adoptions",
+    "adopt": "adoptions", "odunc": "loans", "odunc_al": "loans", "oduncal": "loans", "kirala": "rentals",
+    "katil": "participations", "kaydol": "enrollments", "rezerve": "reservations", "rezervasyon": "reservations",
+    "siparis": "orders", "abone": "subscriptions",
 }
 # What an exclusive link makes of the thing while it is active (shown on the book row)
 HELD_LABELS = (("loan", "ödünçte"), ("borrow", "ödünçte"), ("lend", "ödünçte"), ("odunc", "ödünçte"),
@@ -143,7 +152,9 @@ FIELD_LABELS = {
     "return_date": "İade tarihi", "created_at": "Eklenme", "updated_at": "Güncellenme", "time": "Saat",
     "start_time": "Başlangıç saati", "end_time": "Bitiş saati", "location": "Yer", "place": "Yer",
     "capacity": "Kapasite", "status": "Durum", "state": "Durum", "durum": "Durum", "rating": "Puan",
-    "score": "Skor", "comment": "Yorum", "note": "Not", "notes": "Notlar", "completed": "Tamamlandı",
+    "score": "Skor", "grade": "Not", "class_name": "Sınıf", "class_level": "Sınıf", "group_name": "Grup", "order_no": "Sıra",
+    "from_place": "Nereden", "to_place": "Nereye", "number": "Numara", "student_number": "Öğrenci numarası", "subject": "Ders",
+    "plate_number": "Plaka", "comment": "Yorum", "note": "Not", "notes": "Notlar", "completed": "Tamamlandı",
     "is_completed": "Tamamlandı", "done": "Tamamlandı", "priority": "Öncelik", "species": "Tür", "breed": "Cins",
     "age": "Yaş", "weight": "Kilo", "height": "Boy", "gender": "Cinsiyet", "birth_date": "Doğum tarihi",
     "color": "Renk", "size": "Beden", "brand": "Marka", "model": "Model", "plate": "Plaka",
@@ -200,6 +211,29 @@ def ident(name: Any) -> str:
     return re.sub(r"[^a-z0-9_]", "_", str(name or "").strip().lower()).strip("_") or "field"
 
 
+# 12 Dec: a field called "class", "order" or "from" stopped the whole app: it is a word of Python or of SQL there
+RESERVED = frozenset("""and as assert async await break class continue def del elif else except finally for from global if import in is
+lambda nonlocal not or pass raise return try while with yield add all alter autoincrement between case cast check collate commit
+constraint create current_date current_time current_timestamp default deferrable delete distinct drop escape exists foreign group
+having index insert intersect into isnull join limit nothing notnull null on order primary references returning select set table then
+to transaction union unique update using values when where""".split())
+SAFE_FIELDS = {"class": "class_name", "group": "group_name", "order": "order_no", "index": "index_no", "from": "from_place",
+               "to": "to_place", "limit": "limit_value", "table": "table_name", "case": "case_name"}
+
+
+def safe_field(name: Any) -> str:
+    """The column / variable name for a field: "class" becomes class_name, "2fa" f_2fa, the others stay."""
+    name = ident(name)
+    if name in RESERVED:
+        return SAFE_FIELDS.get(name, name + "_value")
+    return "f_" + name if name[:1].isdigit() else name
+
+
+def safe_table(name: Any) -> str:
+    name = ident(name).replace("-", "_")
+    return plural(name) if name in RESERVED else name
+
+
 IDENTITY_FIELDS = {"id", "username", "user_name", "password", "password_hash", "hashed_password", "email",
                    "full_name", "name", "first_name", "last_name", "token", "role", "created_at", "user_id"}
 
@@ -214,6 +248,26 @@ def is_account_entity(table: Any, field_names: Any = ()) -> bool:
         return False
     names = {ident(f) for f in field_names or ()}
     return "password" in names or names <= IDENTITY_FIELDS
+
+
+# Turkish words as field names spell them ("gunluk_ucret" is shown as "Günlük ücret")
+_TR_SPELLING = {
+    "yil": "yıl", "yili": "yılı", "gunluk": "günlük", "ucret": "ücret", "ucreti": "ücreti", "adi": "adı",
+    "soyadi": "soyadı", "kullanici": "kullanıcı", "aciklama": "açıklama", "baslik": "başlık", "icerik": "içerik",
+    "basligi": "başlığı", "baslangic": "başlangıç", "bitis": "bitiş", "dogum": "doğum", "yas": "yaş", "tur": "tür",
+    "turu": "türü", "numarasi": "numarası", "sayisi": "sayısı", "sehir": "şehir", "ulke": "ülke", "ogrenci": "öğrenci",
+    "ogretmen": "öğretmen", "urun": "ürün", "musteri": "müşteri", "calisan": "çalışan", "siparis": "sipariş",
+    "odunc": "ödünç", "oncelik": "öncelik", "olusturma": "oluşturma", "guncelleme": "güncelleme", "sinif": "sınıf",
+    "bolum": "bölüm", "agirlik": "ağırlık", "sure": "süre", "suresi": "süresi", "acik": "açık", "kapali": "kapalı",
+    "tamamlandi": "tamamlandı", "aciklamasi": "açıklaması", "yayinevi": "yayınevi", "basim": "basım", "arac": "araç",
+    "saglik": "sağlık", "maas": "maaş", "eposta": "e-posta", "alis": "alış", "satis": "satış", "cikis": "çıkış", "giris": "giriş", "toplanti": "toplantı", "katilimci": "katılımcı", "sifre": "şifre",
+}
+
+
+def turkish_label(name: Any) -> str:
+    """"Günlük ücret" for gunluk_ucret."""
+    text = " ".join(_TR_SPELLING.get(w, w) for w in str(name or "").replace("_", " ").split())
+    return "İ" + text[1:] if text.startswith("i") else humanize(text)
 
 
 def humanize(name: Any) -> str:
@@ -231,8 +285,8 @@ def field_label(name: str, declared: Optional[str] = None) -> str:
     if key.endswith("_id") and key != "user_id":
         target = TABLE_LABELS.get(plural(key[:-3]))
         if target:
-            return _singular_tr(target)
-    return humanize(key)
+            return singular_tr(target)
+    return turkish_label(key)
 
 
 def table_label(table: str, declared: Optional[str] = None) -> str:
@@ -284,7 +338,7 @@ def short_title(text: Any, limit: int = 60) -> str:
 
 
 def singular_label(label: str) -> str:
-    return _singular_tr(label)
+    return singular_tr(label)
 
 
 def endpoint_label(model: "AppModel", ep: Dict[str, Any]) -> str:
@@ -296,7 +350,7 @@ def endpoint_label(model: "AppModel", ep: Dict[str, Any]) -> str:
             from_verb = next((v for v, t in VERB_TABLES.items() if t == table), None)
             if from_verb:
                 return action_label(from_verb)
-        return f"{_singular_tr(info.get('label') or 'Kayıt')} ekle"
+        return f"{singular_tr(info.get('label') or 'Kayıt')} ekle"
     if role in ("list", "search", "mine", "by_user"):
         return info.get("label") or humanize(table)
     if role == "link":
@@ -314,7 +368,7 @@ def endpoint_label(model: "AppModel", ep: Dict[str, Any]) -> str:
     return str(ep.get("label") or "") or humanize(str(ep.get("path") or "").strip("/").replace("/", " "))
 
 
-def _singular_tr(label: str) -> str:
+def singular_tr(label: str) -> str:
     """'Kitaplar' -> 'Kitap', 'Ödünç aldıklarım' -> unchanged (only a trailing -lar / -ler is dropped)."""
     words = label.split(" ")
     last = words[-1]
@@ -368,6 +422,51 @@ def param_name(segment: str) -> str:
     return ident(segment.strip("{}:"))
 
 
+REGISTER_SEGMENTS = ("register", "signup", "sign-up", "sign_up", "registration", "kayit", "kayit-ol", "uye-ol")
+LOGIN_SEGMENTS = ("login", "log-in", "signin", "sign-in", "sign_in", "token", "session", "sessions", "giris", "giris-yap")
+
+
+# 12 Dec: a Turkish document signs in with "parola" / "sifre"
+PASSWORD_FIELDS = ("password", "parola", "sifre", "passwd", "pwd", "passcode")
+
+
+def password_field(names) -> str:
+    """The field of a sign-up / log-in body that holds the password ("password" when none is named)."""
+    return next((ident(n) for n in names or [] if ident(n) in PASSWORD_FIELDS), "password")
+
+
+def repeats_password(name: Any) -> bool:
+    """password_confirm, confirm_password, parola_tekrar: the password typed a second time."""
+    n = ident(name)
+    return n not in PASSWORD_FIELDS and any(p in n for p in PASSWORD_FIELDS) and any(
+        w in n for w in ("confirm", "repeat", "again", "tekrar", "onay", "2"))
+
+
+def auth_paths(contract: Optional[Dict[str, Any]]) -> Optional[Tuple[str, str]]:
+    """(sign-up path, log-in path) of the contract, or None when the app has no sign-in. The Master's own
+    plans always use /register and /login; a written specification may call them /api/auth/signup (12 Dec)."""
+    posts = [str(ep.get("path") or "").strip().rstrip("/") for ep in (contract or {}).get("endpoints") or []
+             if isinstance(ep, dict) and str(ep.get("method") or "").strip().upper() == "POST"]
+    if "/register" in posts and "/login" in posts:
+        return "/register", "/login"
+    if not (contract or {}).get("spec"):
+        return None
+    stated = (contract or {}).get("auth") or {}
+    if stated.get("register") in posts and stated.get("login") in posts:
+        return stated["register"], stated["login"]
+    register = next((p for p in posts if "{" not in p and p.rsplit("/", 1)[-1].lower() in REGISTER_SEGMENTS), None)
+    login = next((p for p in posts if p.rsplit("/", 1)[-1].lower() in LOGIN_SEGMENTS), None)
+    return (register, login) if register and login else None
+
+
+def is_auth_route(segments: List[str]) -> bool:
+    """/register, /auth/login, /users/{id}/token; not /events/{id}/register, which signs up for an event (12 Dec)."""
+    low = [s.lower() for s in segments]
+    first = next((i for i, s in enumerate(low) if is_param(s)), len(low))
+    plain = low[:first] if low and low[0] not in AUTH_TABLES + AUTH_SEGMENTS else [s for s in low if not is_param(s)]
+    return any(s in AUTH_SEGMENTS for s in plain)
+
+
 def route_key(method: str, path: str) -> Tuple[str, str]:
     """(METHOD, /path/{}) with parameter names removed, so /books/{id} and /books/{book_id} match."""
     parts = ["{}" if is_param(p) else p.lower() for p in str(path or "").strip().strip("/").split("/") if p]
@@ -419,9 +518,9 @@ class AppModel:
                 self._add_entity(entity)
         raw_endpoints = [ep for ep in contract.get("endpoints") or [] if isinstance(ep, dict)
                          and str(ep.get("path") or "").startswith("/")]
-        auth_paths = {route_key("POST", ep["path"])[1] for ep in raw_endpoints
-                      if str(ep.get("method") or "").upper() == "POST"}
-        self.auth = "/register" in auth_paths and "/login" in auth_paths
+        self.auth_paths = auth_paths({"endpoints": raw_endpoints, "spec": contract.get("spec"),
+                                      "auth": contract.get("auth")})
+        self.auth = self.auth_paths is not None
         self._imply_tables(raw_endpoints)
         self._link_tables()
         # Links first: "return" can only find the loans table once "borrow" made sure it exists
@@ -430,11 +529,15 @@ class AppModel:
         classified = {i: self._classify(raw_endpoints[i]) for i in order}
         self.endpoints = [classified[i] for i in range(len(raw_endpoints))]
         self._link_tables()  # tables implied by endpoints (POST /books/{id}/borrow without a loans entity)
+        for raw, ep in zip(raw_endpoints, self.endpoints):  # GET /posts/{id} shows the post with its "comments"
+            if ep["role"] == "get" and raw.get("children"):
+                inside = [(key, self.resolve_table(key)) for key in raw["children"]]
+                ep["children"] = [(key, t, self.fk_for(t, ep["table"])) for key, t in inside if t and self.fk_for(t, ep["table"])]
         self._finish_tables()
 
     # ------------------------------------------------------------------ tables
     def _add_entity(self, entity: Dict[str, Any], implied: bool = False) -> Optional[Dict[str, Any]]:
-        table = ident(entity.get("table") or entity.get("name"))
+        table = safe_table(entity.get("table") or entity.get("name"))
         names = [f.get("name") if isinstance(f, dict) else f for f in entity.get("fields") or []]
         if not table or (table in AUTH_TABLES and (implied or is_account_entity(table, names))):
             return None
@@ -470,10 +573,11 @@ class AppModel:
             while segs and segs[0] in PREFIX_SEGMENTS:
                 segs = segs[1:]
             if (not segs or is_param(segs[0]) or segs[0] in ("health", "users", "user", "profile") + MINE_SEGMENTS
-                    + SEARCH_SEGMENTS or any(s in AUTH_SEGMENTS for s in segs) or self.resolve_table(segs[0])):
+                    + SEARCH_SEGMENTS or is_auth_route(segs)
+                    or str(ep.get("path") or "").rstrip("/") in (self.auth_paths or ()) or self.resolve_table(segs[0])):
                 continue
             if len(segs) == 1 or is_param(segs[1]):
-                table = ident(segs[0]).replace("-", "_")
+                table = safe_table(segs[0])
                 names = fields.setdefault(table, [])
                 if len(segs) > 1 or str(ep.get("method") or "").upper() == "POST":
                     records.add(table)
@@ -499,6 +603,8 @@ class AppModel:
             return seg
         for table, info in self.tables.items():
             names = {table, singular(table), ident(info["name"]), plural(ident(info["name"])), table.replace("_", "")}
+            if re.search(r"...(?:lar|ler)$", table):  # "kitap_id" is about the table "kitaplar"
+                names.add(table[:-3])
             if seg in names or singular(seg) in names or seg.replace("_", "") in names:
                 return table
         return None
@@ -527,6 +633,14 @@ class AppModel:
                 return field
         return None
 
+    def _fk_name(self, target: str) -> str:
+        """The link column to a table: as the document writes it ("kitap_id"), else "book_id"."""
+        for ep in self.contract.get("endpoints") or [] if self.contract.get("spec") else []:
+            for name in list((ep or {}).get("example") or {}) + [r for r in (ep or {}).get("request") or [] if isinstance(r, str)]:
+                if self._fk_target(ident(name)) == target:
+                    return ident(name)
+        return f"{singular(target)}_id"
+
     def _finish_tables(self):
         # 11 Dec: a written specification without login gets exactly its columns (no owner column)
         owners = self.auth or not self.contract.get("spec")
@@ -537,7 +651,11 @@ class AppModel:
             words = " ".join([table, info["name"].lower()] + [ep.get("verb") or "" for ep in self.endpoints
                                                                 if table in (ep.get("table"), ep.get("link"))])
             info["held_label"] = next((label for word, label in HELD_LABELS if word in words), "kullanımda")
-            info["exclusive"] = info["is_link"] and _contains_any(words, EXCLUSIVE_WORDS)
+            # 12 Dec: with start and end dates the car is free again outside the period; the dates decide (guards)
+            # the dates decide, or the number of copies: two copies can be out at once
+            by_dates = any(g.get("kind") in ("overlap", "stock") and g.get("table") == table for g in self.contract.get("guards") or [])
+            info["exclusive"] = info["is_link"] and not by_dates and _contains_any(words, EXCLUSIVE_WORDS)
+            info["lends"] = info["is_link"] and _contains_any(words, EXCLUSIVE_WORDS)
             info["membership"] = info["is_link"] and not info["exclusive"] and _contains_any(words, MEMBERSHIP_WORDS)
             if info["declared_visibility"]:
                 info["visibility"] = info["declared_visibility"]
@@ -545,7 +663,7 @@ class AppModel:
                 info["visibility"] = "shared" if table in PUBLIC_LINK_TABLES else "private"
             else:
                 info["visibility"] = "private" if table in PRIVATE_TABLES else "shared"
-            info["main"] = self._main_field(info)
+            info["main"] = self._main_field(info, self._stated_order(table) if self.contract.get("spec") else None)
             info["label"] = table_label(table, info["label"] or None)
             info["labels"] = {f: field_label(f, info["labels"].get(f)) for f in info["fields"]}
         for table, info in self.tables.items():
@@ -558,16 +676,52 @@ class AppModel:
         for table, info in self.tables.items():
             state = next((f for f in info["fields"] if f in STATE_FIELD_NAMES), None)
             # a review / comment is never returned or cancelled: no state column for public link tables
-            needs_state = (info["is_link"] and table not in PUBLIC_LINK_TABLES) or any(
-                ep.get("role") in ("state", "close") and ep.get("table") == table for ep in self.endpoints)
-            info["state_field"] = state or (STATE_FIELD if needs_state else None)
+            # and a document's plain child records (a student's grades) get only the columns it names
+            plain = self.contract.get("spec") and not info["exclusive"] and not info["membership"]
+            needs_state = (info["is_link"] and table not in PUBLIC_LINK_TABLES and not plain) or any(
+                ep.get("role") in ("state", "close") and ep.get("table") == table and not self._flags_set(ep)
+                for ep in self.endpoints)
+            english = self.contract.get("spec") and self.contract.get("lang") == "en"
+            info["state_field"] = state or (("status" if english else STATE_FIELD) if needs_state else None)
             if info["state_field"]:
                 info["fields"].setdefault(info["state_field"], "TEXT")
-                info["labels"].setdefault(info["state_field"], "Durum")
+                info["labels"].setdefault(info["state_field"], "Status" if english else "Durum")
+
+    def _flags_set(self, ep: Dict[str, Any]) -> List[str]:
+        """The yes / no fields a document's answer shows as true after this action ({"done": true}): they hold
+        the state, so no status column is added next to them."""
+        if not self.contract.get("spec") or ep.get("role") != "state":
+            return []
+        key = route_key(ep["method"], ep["path"])
+        raw = next((e for e in self.contract.get("endpoints") or [] if isinstance(e, dict)
+                    and route_key(e.get("method"), e.get("path")) == key), {})
+        return [ident(k) for k, v in (raw.get("example") or {}).items() if v is True]
+
+    def _stated_order(self, table: str) -> List[str]:
+        """The document's fields of the add request, the one its "... is required" message names first."""
+        for ep in self.contract.get("endpoints") or []:
+            path = str((ep or {}).get("path") or "").rstrip("/")
+            if not isinstance(ep, dict) or str(ep.get("method") or "").upper() != "POST" or "{" in path:
+                continue
+            if self.resolve_table(path.rsplit("/", 1)[-1]) != table:
+                continue
+            fields = [ident(f) for f in ep.get("request") or [] if isinstance(f, str)]
+            said = " ".join(str(m.get("message")) for m in ep.get("messages") or [] if isinstance(m, dict)
+                            and m.get("kind") == "empty").lower()
+            named = [f for f in fields if f.replace("_", " ") in said]
+            return named[:1] + [f for f in fields if f not in named[:1]]
+        return []
 
     @staticmethod
-    def _main_field(info: Dict[str, Any]) -> Optional[str]:
+    def _main_field(info: Dict[str, Any], stated: Optional[List[str]] = None) -> Optional[str]:
         fields = [f for f in info["fields"] if f != "user_id" and f not in info["links"]]
+        if stated:  # 12 Dec: {"book", "rating", "comment"}: the record is named by "book", not its comment
+            for name in MAIN_FIELD_NAMES[:MAIN_FIELD_NAMES.index("headline") + 1]:
+                if name in fields:
+                    return name
+            for name in stated:
+                if name in fields and info["fields"][name] == "TEXT" and name not in STATE_FIELD_NAMES:
+                    return name
         for name in MAIN_FIELD_NAMES:
             if name in fields:
                 return name
@@ -576,7 +730,7 @@ class AppModel:
 
     def _implied_link(self, target: str, verb: str, request: List[str]) -> str:
         table = VERB_TABLES.get(_verb_stem(verb)) or f"{singular(target)}_{ident(verb)}s"
-        fk = f"{singular(target)}_id"
+        fk = self._fk_name(target)
         if table in self.tables:  # e.g. "orders" exists but has no product_id yet
             self.tables[table]["fields"].setdefault(fk, "INTEGER")
             self.tables[table]["links"][fk] = target
@@ -620,7 +774,16 @@ class AppModel:
         if not low:
             out["role"] = "skip"
             return out
-        if low[0] == "health" or any(s in AUTH_SEGMENTS for s in low if not is_param(s)):
+        if low[-1] in ("me", "profile") and (low[0] in AUTH_SEGMENTS or low[0] in ("me", "users", "user", "profile")):
+            out["role"] = "me"
+            return out
+        if path.rstrip("/") in (self.auth_paths or ()):
+            out["role"] = "auth"
+            return out
+        if low[-1] in ("logout", "log-out", "signout", "sign-out", "cikis"):
+            out["role"] = "logout"
+            return out
+        if low[0] == "health" or is_auth_route(low):
             out["role"] = "skip" if low[0] == "health" else "auth"
             return out
         if low in (["me"], ["users", "me"], ["user", "me"], ["profile"]):
@@ -651,6 +814,8 @@ class AppModel:
                 out["role"] = "mine" if method == "GET" else "create"
             elif rest[0] in SEARCH_SEGMENTS:
                 out["role"] = "search" if method == "GET" else "other"
+            elif method == "GET" and rest[0] in ("random", "rastgele") and self.contract.get("spec"):
+                out["role"] = "random"
             else:
                 sub = self.resolve_table(rest[0])
                 if sub and method == "GET":
@@ -671,21 +836,40 @@ class AppModel:
         if sub_table and sub_table != table:
             fk = self.fk_for(sub_table, table)
             if method == "GET":
-                out.update(role="nested", link=sub_table, fk=fk or f"{singular(table)}_id", target=table)
+                out.update(role="nested", link=sub_table, fk=fk or self._fk_name(table), target=table)
                 if not fk:
-                    self.tables[sub_table]["fields"].setdefault(f"{singular(table)}_id", "INTEGER")
-                    self.tables[sub_table]["links"][f"{singular(table)}_id"] = table
+                    self.tables[sub_table]["fields"].setdefault(self._fk_name(table), "INTEGER")
+                    self.tables[sub_table]["links"][self._fk_name(table)] = table
             elif method == "DELETE":
-                out.update(role="unlink", link=sub_table, fk=fk or f"{singular(table)}_id", target=table)
+                out.update(role="unlink", link=sub_table, fk=fk or self._fk_name(table), target=table)
             else:
                 if not fk:
-                    fk = f"{singular(table)}_id"
+                    fk = self._fk_name(table)
                     self.tables[sub_table]["fields"].setdefault(fk, "INTEGER")
                     self.tables[sub_table]["links"][fk] = table
                 out.update(role="link", link=sub_table, fk=fk, target=table, verb=sub)
             return out
         verb = ident(sub_raw).replace("-", "_")
         out["verb"] = verb
+        if self.contract.get("spec") and method != "GET":  # 12 Dec: what the document's own fields say
+            fields = self.tables[table]["fields"]
+            if method in ("PUT", "PATCH", "POST") and verb in fields and request and all(f in fields for f in request):
+                out["role"] = "update"  # PUT /orders/{id}/status {"status": "served"}
+                return out
+            lists = self._list_fields(table)
+            tally = next((n for n in (f"{verb}s", verb, f"{verb}_counts") if n in lists), None)
+            choices = next((x for x in lists if x != tally and len(request) == 1
+                            and request[0].startswith(singular(x))), None)
+            if tally and choices and method != "DELETE":  # POST /polls/{id}/vote {"option": "Tea"}
+                out.update(role="tally", field=tally, choices=choices, by=request[0])
+                return out
+            if any(w in verb for w in ("toggle", "flip", "switch")) and not request:
+                out["role"] = "toggle"
+                return out
+            counter = self._counter(verb, fields)
+            if counter and not request:
+                out.update(role="bump", field=counter, step=-1 if method == "DELETE" else 1)
+                return out
         if method == "GET":
             out["role"] = "get"
             return out
@@ -720,6 +904,19 @@ class AppModel:
         out.update(role="link", link=link, fk=self.fk_for(link, table), target=table)
         return out
 
+    def _list_fields(self, table: str) -> List[str]:
+        return [ident(f.get("name")) for e in self.contract.get("entities") or [] if isinstance(e, dict)
+                and ident(e.get("table") or e.get("name")) == table for f in e.get("fields") or []
+                if isinstance(f, dict) and str(f.get("type") or "").lower() == "list"]
+
+    @staticmethod
+    def _counter(verb: str, fields: Dict[str, str]) -> Optional[str]:
+        """"likes" for POST /quotes/{id}/like: the number this action raises by one."""
+        stem = verb[2:] if verb.startswith("up") and len(verb) > 4 else verb
+        names = [n for v in (verb, stem, re.sub(r"^(?:add|increment|increase)_", "", verb))
+                 for n in (f"{v}s", f"{v}_count", f"{v}s_count", f"{v}_sayisi", f"{v}i", f"{v}i_sayisi", v)]
+        return next((n for n in names if fields.get(n) == "INTEGER"), None)
+
     def _unknown_base(self, out: Dict[str, Any], method: str, request: List[str]) -> Dict[str, Any]:
         if method == "GET":
             out["role"] = "summary"
@@ -737,6 +934,11 @@ class AppModel:
         return out
 
     # ------------------------------------------------------------------ views
+    def say(self, state: Any) -> str:
+        """A state value in the contract's language ("iade edildi" -> "returned" in an English specification)."""
+        english = self.contract.get("spec") and self.contract.get("lang") == "en"
+        return EN_VALUES.get(str(state), str(state)) if english else str(state)
+
     def endpoint(self, method: str, path: str) -> Optional[Dict[str, Any]]:
         key = route_key(method, path)
         return next((ep for ep in self.endpoints if route_key(ep["method"], ep["path"]) == key), None)
@@ -752,12 +954,12 @@ class AppModel:
         tables = {}
         for t, i in self.tables.items():
             tables[t] = {"label": i["label"] or i["name"], "fields": dict(i["fields"]), "main": i["main"],
-                         "visibility": i["visibility"], "links": dict(i["links"]), "exclusive": i["exclusive"],
+                         "visibility": i["visibility"], "links": dict(i["links"]), "exclusive": i["exclusive"], "lends": i.get("lends", False),
                          "membership": i["membership"], "state": i["state_field"], "held": i["held_label"]}
         return {"auth": self.auth, "tables": tables}
 
     def to_dict(self) -> Dict[str, Any]:
-        return {"auth": self.auth, "tables": self.runtime()["tables"],
+        return {"auth": self.auth, "auth_paths": list(self.auth_paths or ()), "tables": self.runtime()["tables"],
                 "endpoints": [{k: v for k, v in ep.items()} for ep in self.endpoints]}
 
     def hint(self, ep: Dict[str, Any]) -> str:
@@ -770,6 +972,15 @@ class AppModel:
                 return f"return every row of {table} (there is no login: do not call current_user)"
             if role == "create":
                 return f"insert into {table}; return the stored row (with id); there is no login"
+        if role == "toggle":
+            return f"flip the true / false value of this {singular(table)} and return the updated row"
+        if role == "tally":
+            return (f"add one to the number in {table}.{ep.get('field')} at the position of the chosen value of "
+                    f"{ep.get('choices')} (400 when it is not one of them) and return the updated row")
+        if role == "random":
+            return f"return ONE random row of {table} (ORDER BY RANDOM() LIMIT 1), 404 when there is none"
+        if role == "bump":
+            return f"change {table}.{ep.get('field')} of this row by {ep.get('step', 1)} and return the updated row"
         if role == "list":
             return (f"return every row of {table} to every logged-in user (shared table: do NOT filter by user_id)"
                     if vis == "shared" else f"return only the logged-in user's rows of {table} (WHERE user_id = ?)")
@@ -791,7 +1002,7 @@ class AppModel:
                      if self.tables.get(link, {}).get("exclusive") else "")
             return (f"insert into {link} ({ep.get('fk')} = the path id, user_id = the logged-in user's id, "
                     f"{STATE_FIELD if not self.tables.get(link, {}).get('state_field') else self.tables[link]['state_field']}"
-                    f" = '{ACTIVE_STATE}'){extra}; any user may do this on any {singular(table or '')}")
+                    f" = '{self.say(ACTIVE_STATE)}'){extra}; any user may do this on any {singular(table or '')}")
         if role == "close":
             state = info.get("state_field") or STATE_FIELD
             verb = _verb_stem(ep.get("verb") or "")
@@ -800,14 +1011,14 @@ class AppModel:
                      and (any(d in f for d in ("date", "tarih", "time", "zaman")) or f.endswith("_at"))]
             dates = (f", {dated[0]} = today" if dated else "")
             return (f"UPDATE this {singular(table or '')} (do not insert a new row): {state} = "
-                    f"'{close_label(ep.get('verb') or '') or 'kapandı'}'{dates}; do not change any other field "
+                    f"'{self.say(close_label(ep.get('verb') or '') or 'kapandı')}'{dates}; do not change any other field "
                     f"(keep its own date/time as it is); only its owner")
         if role == "close_via":
             return (f"find the logged-in user's active row in {ep.get('link')} for this id and UPDATE it "
                     f"({self.tables.get(ep.get('link'), {}).get('state_field') or STATE_FIELD} = "
-                    f"'{close_label(ep.get('verb') or '')}'), do not insert")
+                    f"'{self.say(close_label(ep.get('verb') or ''))}'), do not insert")
         if role == "state":
-            return f"UPDATE this {singular(table or '')}: set its state to '{state_label(ep.get('verb') or '')}'"
+            return f"UPDATE this {singular(table or '')}: set its state to '{self.say(state_label(ep.get('verb') or ''))}'"
         if role == "nested":
             return f"rows of {ep.get('link')} WHERE {ep.get('fk')} = the path id"
         if role == "unlink":
