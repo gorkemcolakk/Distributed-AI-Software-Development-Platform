@@ -652,8 +652,10 @@ class AppModel:
                                                                 if table in (ep.get("table"), ep.get("link"))])
             info["held_label"] = next((label for word, label in HELD_LABELS if word in words), "kullanımda")
             # 12 Dec: with start and end dates the car is free again outside the period; the dates decide (guards)
-            by_dates = any(g.get("kind") == "overlap" and g.get("table") == table for g in self.contract.get("guards") or [])
+            # the dates decide, or the number of copies: two copies can be out at once
+            by_dates = any(g.get("kind") in ("overlap", "stock") and g.get("table") == table for g in self.contract.get("guards") or [])
             info["exclusive"] = info["is_link"] and not by_dates and _contains_any(words, EXCLUSIVE_WORDS)
+            info["lends"] = info["is_link"] and _contains_any(words, EXCLUSIVE_WORDS)
             info["membership"] = info["is_link"] and not info["exclusive"] and _contains_any(words, MEMBERSHIP_WORDS)
             if info["declared_visibility"]:
                 info["visibility"] = info["declared_visibility"]
@@ -952,7 +954,7 @@ class AppModel:
         tables = {}
         for t, i in self.tables.items():
             tables[t] = {"label": i["label"] or i["name"], "fields": dict(i["fields"]), "main": i["main"],
-                         "visibility": i["visibility"], "links": dict(i["links"]), "exclusive": i["exclusive"],
+                         "visibility": i["visibility"], "links": dict(i["links"]), "exclusive": i["exclusive"], "lends": i.get("lends", False),
                          "membership": i["membership"], "state": i["state_field"], "held": i["held_label"]}
         return {"auth": self.auth, "tables": tables}
 

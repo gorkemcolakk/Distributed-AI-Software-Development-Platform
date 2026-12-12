@@ -1321,7 +1321,7 @@ def m_create(table: str, data: Dict[str, Any], authorization: Optional[str]) -> 
                 continue
             if any(w in field for w in ("return", "iade", "cancel", "iptal", "end", "complet", "finish", "done")):
                 continue  # written when the loan is returned / the booking is cancelled
-            if info["exclusive"] and any(w in field for w in ("due", "until", "deadline", "son")):
+            if info.get("lends") and any(w in field for w in ("due", "until", "deadline", "son")):
                 data[field] = (date.today() + timedelta(days=14)).isoformat()
             elif any(w in field for w in ("created", "added", "borrow", "loan", "start", "join", "order", "book", "_at")):
                 data[field] = _m_now(field)
@@ -1369,12 +1369,30 @@ def _m_guards(table: str, data: Dict[str, Any], own_id: Any = None) -> List[Any]
     return spent
 
 
+def _m_stock_moves(table: str, row: Dict[str, Any], sign: int, amounts: Optional[Dict[str, float]] = None):
+    """12 Dec: a cancelled / deleted order puts its products back (+1), a changed quantity moves the difference."""
+    for g in MASTER_APP.get("guards") or []:
+        if g["table"] != table or g["kind"] != "stock" or row.get(g["fk"]) is None:
+            continue
+        amount = (amounts or {}).get(g["amount"]) if amounts is not None else (
+            (_m_number(row.get(g["amount"])) if g.get("amount") else None) or 1)
+        if amount:
+            with DB_LOCK:
+                db.execute(f"UPDATE {g['target']} SET {g['field']} = {g['field']} + ? WHERE id = ?", (sign * amount, row[g["fk"]]))
+                db.commit()
+
+
+def _m_gives_back(word: Any) -> bool:
+    """"cancel" / "iade" undo an order; "complete" / "delivered" do not."""
+    return any(w in str(word or "").lower() for w in ("cancel", "iptal", "iade", "return", "refund", "reject", "redd"))
+
+
 def _m_fill_required(table: str, data: Dict[str, Any]):
     """4 Dec: the Database agent's schema.sql can make a column NOT NULL that the user does not fill (loans.
     return_date NOT NULL in the library run: every borrow answered 500). Such columns get a sensible value."""
     with DB_LOCK:
         columns = db.execute(f"PRAGMA table_info({table})").fetchall()
-    exclusive = _m_info(table).get("exclusive")
+    exclusive = _m_info(table).get("lends")
     for col in columns:
         name, kind, notnull, default, pk = col[1], str(col[2] or "").upper(), col[3], col[4], col[5]
         if not notnull or pk or default is not None or data.get(name) is not None:
@@ -1406,6 +1424,15 @@ def m_update(table: str, row_id: Any, data: Dict[str, Any], authorization: Optio
     _m_check(table, dict(row, **data), data)
     _m_check_unique(table, data, row_id)
     _m_guards(table, dict(row, **data), row["id"])
+    changed = {}
+    for g in MASTER_APP.get("guards") or []:
+        new = _m_number(data.get(g.get("amount") or ""))
+        if g["table"] == table and g["kind"] == "stock" and new is not None:  # 2 pens become 5: three more from the stock
+            changed[g["amount"]] = new - (_m_number(row.get(g["amount"])) or 0)
+            room = _m_number((_m_row(g["target"], row.get(g["fk"])) or {}).get(g["field"]))
+            if room is not None and changed[g["amount"]] > room:
+                raise HTTPException(g["status"], g["message"])
+    state = _m_info(table).get("state")
     _m_totals(table, data, row)
     if data:
         with DB_LOCK:
@@ -1413,6 +1440,10 @@ def m_update(table: str, row_id: Any, data: Dict[str, Any], authorization: Optio
                        [_m_json.dumps(v, ensure_ascii=False) if isinstance(v, (list, dict)) else v
                         for v in data.values()] + [row_id])
             db.commit()
+        if changed:
+            _m_stock_moves(table, row, -1, changed)
+        if state and _m_gives_back(data.get(state)) and not _m_gives_back(row.get(state)):  # PUT {"status": "cancelled"}
+            _m_stock_moves(table, dict(row, **data), 1)
     return m_get(table, row_id, authorization)
 
 
@@ -1432,6 +1463,8 @@ def m_delete(table: str, row_id: Any, authorization: Optional[str]) -> Dict[str,
                     db.execute(f"DELETE FROM {child} WHERE {fk} = ?", (row_id,))
         db.execute(f"DELETE FROM {table} WHERE id = ?", (row_id,))
         db.commit()
+    if _m_active(table, row):
+        _m_stock_moves(table, row, 1)
     said = ((MASTER_APP.get("spec") or {}).get("messages") or {}).get(table) or {}
     return dict(said["deleted"]) if said.get("deleted") else {"deleted": row_id}
 
@@ -1462,6 +1495,8 @@ def _m_set_state(table: str, row: Dict[str, Any], verb: str, label: str, sets: O
             db.execute(f"UPDATE {table} SET {', '.join(k + ' = ?' for k in changes)} WHERE id = ?",
                        list(changes.values()) + [row["id"]])
             db.commit()
+        if _m_gives_back(verb) and not _m_gives_back(row.get(info.get("state") or "")):
+            _m_stock_moves(table, row, 1)
     return _m_present(table, [_m_row(table, row["id"])])[0]
 
 
@@ -1545,6 +1580,9 @@ def m_unlink(table: str, fk: str, target_id: Any, authorization: Optional[str]) 
     with DB_LOCK:
         db.execute(f"DELETE FROM {table} WHERE id IN ({', '.join('?' for _ in rows)})", [r["id"] for r in rows])
         db.commit()
+    for r in rows:
+        if _m_active(table, r):
+            _m_stock_moves(table, r, 1)
     return {"deleted": [r["id"] for r in rows]}
 
 
