@@ -889,7 +889,7 @@ class TestingAgent(BaseAgent):
         super().__init__(agent_id=agent_id, name=name, model_name=model_name, capability_profile=profile)
         self.use_ollama = _env_flag("TESTING_AGENT_USE_OLLAMA", True) if use_ollama is None else use_ollama
         self.ollama_host = (ollama_host or os.getenv("OLLAMA_HOST", "http://localhost:11434")).rstrip("/")
-        self.timeout = float(timeout if timeout is not None else os.getenv("OLLAMA_TIMEOUT", "180"))
+        self.timeout = float(timeout if timeout is not None else os.getenv("OLLAMA_TIMEOUT", "280"))  # 15 Dec: a longer test file took 158-181 s on the Testing PC
         self.output_dir = output_dir if output_dir is not None else (os.getenv("TESTING_AGENT_OUTPUT_DIR") or None)
         self.fallback_enabled = _env_flag("FALLBACK_ENABLED", True) if fallback_enabled is None else fallback_enabled
         try:

@@ -609,6 +609,19 @@ try:
                                + dup.text[:120], kind="behavior", routes=[[method, path]])
                 except Exception:
                     pass
+                if contract.get("ignore_case") and main_field and isinstance(body.get(main_field), str):
+                    try:  # 15 Dec: the instructor's AC-3: "Clean Code" is saved, then "clean code" must be refused
+                        title = "Case Check " + str(len(result["checks"]))
+                        first = client.request(method, url, json=dict(body, **{main_field: title}), headers=headers)
+                        other = client.request(method, url, json=dict(body, **{main_field: title.lower()}), headers=headers) if first.status_code < 300 else first
+                        if other.status_code < 300:
+                            record(ep, other.status_code, False, "aynı kayıt büyük/küçük harf farkıyla ikinci kez eklenebiliyor (belge 409 istiyor)",
+                                   kind="behavior", routes=[[method, path]])
+                        elif other.status_code >= 500:
+                            record(ep, other.status_code, False, "büyük/küçük harf farklı aynı kayıt sunucu hatası verdi: " + other.text[:120],
+                                   kind="behavior", routes=[[method, path]])
+                    except Exception:
+                        pass
             told = [m for m in ep.get("messages") or [] if m.get("status") in (400, 422)]
             asks_for_main = said(ep, "empty") or not told or any(
                 c["table"] == table and c["field"] == main_field and c["kind"] == "required" for c in contract.get("checks") or [])
@@ -1038,7 +1051,7 @@ try:
         try:
             headers = headers_for("A")
             for n in range(int(ep.get("limit") or 1) + 2):
-                word = ("mango", "Apple", "zebra", "banana")[n % 4] + " " + str(len(result["checks"])) + str(n)
+                word = ("mango", "apple", "Zebra", "Banana")[n % 4]  # upper case first would be wrong + " " + str(len(result["checks"])) + str(n)
                 client.request(add["method"], add["path"], json=dict(fit(table, {f: sample(f) for f in add["request"]}), **{main_field: word}), headers=headers)
             resp = client.get(ep["path"], headers=headers)
             rows = rows_of(body_json(resp))

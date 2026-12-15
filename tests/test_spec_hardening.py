@@ -1031,5 +1031,50 @@ def test_right():
         self.assertEqual([e["request"] for e in contract["endpoints"] if e["method"] == "PUT"], [["title", "author"]])
 
 
+class IgnoringCase(SpecCase):
+    """15 Dec (the instructor's sample, AC-3): "Clean Code" then "clean code" must be refused, and an alphabetical list
+    puts "apple" before "Zebra". An agent compared title = lower(title) and sorted with ORDER BY title."""
+
+    DOC = """Recipe Box API. No login.
+POST /api/recipes { "name": "Pancakes" } -> 201 { "id": 1, "name": "Pancakes" }
+409 { "error": "This recipe already exists." } when a recipe with the same name exists (case-insensitive comparison).
+GET /api/recipes -> 200 { "count": 1, "recipes": [ { "id": 1, "name": "Pancakes" } ] }, sorted alphabetically by name.
+"""
+    AGENT = """
+@app.post("/api/recipes", status_code=201)
+def add(body: dict):
+    name = body["name"]
+    if query("SELECT * FROM recipes WHERE name = ?", (name.lower(),)):
+        raise HTTPException(409, "This recipe already exists.")
+    return insert("recipes", {"name": name})
+
+
+@app.get("/api/recipes")
+def recipes():
+    rows = query("SELECT * FROM recipes ORDER BY name")
+    return {"count": len(rows), "recipes": rows}
+"""
+
+    def test_the_mistakes_are_found_and_replaced(self):
+        contract = complete_contract({}, self.DOC)
+        self.assertTrue(contract.get("ignore_case"))
+        master = scaffold.complete_backend(contract)
+        cut = master.index('@app.post("/api/recipes"')
+        end = master.index("\nif __name__")
+        folder = self.folder(contract)
+        (folder / "backend.py").write_text(master[:cut] + self.AGENT + master[end:], encoding="utf-8")
+        result = smoke_test.run_smoke_test(str(folder), contract)
+        errors = " ".join(str(c["error"]) for c in result["checks"] if not c["ok"])
+        self.assertIn("büyük/küçük harf", errors)
+        self.assertIn("alfabetik", errors)
+        routes = smoke_test.failing_routes(result)
+        self.assertEqual(routes, {("POST", "/api/recipes"), ("GET", "/api/recipes")})
+        (folder / "backend.py").write_text(scaffold.swap_endpoints((folder / "backend.py").read_text(encoding="utf-8"), contract, routes), encoding="utf-8")
+        self.assertEqual(smoke_test.run_smoke_test(str(folder), contract)["status"], "PASSED")
+
+    def test_no_flag_without_the_words(self):
+        self.assertNotIn("ignore_case", complete_contract({}, self.DOC.replace(" (case-insensitive comparison)", "")))
+
+
 if __name__ == "__main__":
     unittest.main()

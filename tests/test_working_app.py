@@ -184,7 +184,7 @@ class TestRunDeliversAWorkingPage(unittest.TestCase):
         self.assertEqual(report["page_check"]["source"], "master")
         self.assertTrue((ws / "index.html").exists())
         self.assertTrue((ws / "ui_task_fe_1.html").exists())  # the agent's page stays
-        self.assertIn("python backend_task_be_1.py", (ws / "NASIL_CALISTIRILIR.md").read_text(encoding="utf-8"))
+        self.assertIn("python backend_task_be_1.py", (ws / "HOW_TO_RUN.md").read_text(encoding="utf-8"))
 
     def test_usable_agent_page_is_kept(self):
         report, ws = self.run_engine(GOOD_PAGE)

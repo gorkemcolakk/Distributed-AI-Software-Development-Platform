@@ -288,9 +288,9 @@ class TestToolPageDecision(unittest.TestCase):
         self.assertIn("XOX", page["reason"])
         self.assertIn("function TOOL(root, save)", (ws / "index.html").read_text(encoding="utf-8"))
         self.assertTrue((ws / "ui_task_fe_1.html").exists())  # the agent's game stays in the folder
-        note = (ws / "NASIL_CALISTIRILIR.md").read_text(encoding="utf-8")
-        self.assertIn("Oyun / araç sayfada açılır", note)
-        self.assertNotIn("Kayıt olun", note)
+        note = (ws / "HOW_TO_RUN.md").read_text(encoding="utf-8")
+        self.assertIn("The game / tool opens on the page", note)
+        self.assertNotIn("Sign up", note)
 
     def test_template_can_be_switched_off(self):
         report, ws = run_engine(self, self.xox, "İki kişilik XOX oyunu", "XOX",
@@ -332,9 +332,9 @@ class TestToolPageDecision(unittest.TestCase):
         self.assertEqual((ws / "index.html").read_text(encoding="utf-8"), AGENT_XOX)
 
     def test_run_note_variants(self):
-        self.assertIn("Kayıt olun, giriş yapın ve uygulamayı kullanın.", run_note("Kütüphane", "b.py", []))
-        self.assertIn("Kayıt olun, giriş yapın; oyun / araç", run_note("XOX", "b.py", [], auth=True, tool=True))
-        self.assertIn("Uygulamayı kullanın.", run_note("Not", "b.py", [], auth=False))
+        self.assertIn("Sign up, log in and use the app.", run_note("Kütüphane", "b.py", []))
+        self.assertIn("Sign up, log in; the game / tool", run_note("XOX", "b.py", [], auth=True, tool=True))
+        self.assertIn("Use the app.", run_note("Not", "b.py", [], auth=False))
 
 
 class TestSafetyNet(unittest.TestCase):

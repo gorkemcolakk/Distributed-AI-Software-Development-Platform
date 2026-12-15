@@ -998,6 +998,8 @@ def complete_contract(contract: Optional[Dict[str, Any]], requirement: str = "",
         _english_labels(out)
     if spec["is_spec"]:
         out["spec"] = True
+        if re.search(r"(?i)case[- ]insensitive|ignor\w* (?:upper|lower|the )?(?:/lower )?case|regardless of case|b[üu]y[üu]k.{0,4}k[üu][çc][üu]k harf", requirement):
+            out["ignore_case"] = True  # 15 Dec (instructor's document, AC-3): "clean code" is the same book as "Clean Code"
         if spec["error_key"]:
             out["error_key"] = spec["error_key"]
             if spec.get("error_flags"):
