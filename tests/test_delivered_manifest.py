@@ -87,7 +87,7 @@ class TestManifestAfterTheMastersChanges(unittest.TestCase):
 
         manifest = {m["relative_path"]: m["sha256_hash"] for m in report["artifact_manifest"]["manifests"]}
         self.assertIn("index.html", manifest)
-        self.assertIn("NASIL_CALISTIRILIR.md", manifest)
+        self.assertIn("HOW_TO_RUN.md", manifest)
         for rel, digest in manifest.items():
             self.assertEqual(digest, sha((ws / rel).read_bytes()), rel)
         self.assertNotEqual(manifest["backend_task_be_1.py"], sha(BARE_BACKEND.encode("utf-8")))
