@@ -89,13 +89,18 @@ def find_browser() -> Optional[str]:
 
 
 # Added as the first script of the page: records errors from the first line on, keeps dialogs from blocking
+# (17 Dec: a drop-down left on "Select severity" kept every save from succeeding, so the list code never ran: the
+# probe now also picks the first real option; a TypeError inside a .then() is a bug of the page, "bugs.appendChild is not a function" emptied the
+# recent list and was only a note; a failed fetch stays a note)
 # the headless browser and stops forms that nobody handles from reloading the page (counted instead).
 PROBE_HEAD = """<script id="__master_probe_head">(function(){
 var P=window.__masterProbe={errors:[],notes:[],phase:"load",unhandled_submits:0,clicked:0};
 function add(list,m){var t=P.phase+": "+String(m).slice(0,300);if(list.length<20&&list.indexOf(t)<0)list.push(t);}
 window.addEventListener("error",function(e){if(e&&e.target&&e.target!==window&&e.target.tagName)return;
   add(P.errors,(e&&(e.message||(e.error&&e.error.message)))||"script error");});
-window.addEventListener("unhandledrejection",function(e){var r=e&&e.reason;add(P.notes,"promise: "+(r&&r.message||r));});
+window.addEventListener("unhandledrejection",function(e){var r=e&&e.reason;
+  var bug=r&&/^(TypeError|ReferenceError|SyntaxError|RangeError)$/.test(r.name||"")&&!/fetch|network|load failed/i.test(r.message||"");
+  add(bug?P.errors:P.notes,"promise: "+(r&&r.message||r));});
 document.addEventListener("submit",function(e){if(!e.defaultPrevented){P.unhandled_submits++;e.preventDefault();}},false);
 window.alert=function(){};window.confirm=function(){return true;};window.prompt=function(){return null;};
 var F=window.fetch;if(F){window.fetch=function(u,o){return F.apply(this,arguments).then(function(r){
@@ -117,7 +122,10 @@ var SAMPLE={number:"5",email:"deneme@example.com",password:"Deneme12345",date:"2
 function fill(){all("input,textarea").forEach(function(i){var t=(i.type||"text").toLowerCase();
   if(i.value||i.readOnly||i.disabled||t==="checkbox"||t==="radio"||t==="file"||t==="hidden"||t==="button"||t==="submit")return;
   var v=t in SAMPLE?SAMPLE[t]:"deneme";if(v===""&&t!=="text")return;i.value=v;
-  try{i.dispatchEvent(new Event("input",{bubbles:true}));}catch(err){}});}
+  try{i.dispatchEvent(new Event("input",{bubbles:true}));}catch(err){}});
+  all("select").forEach(function(s){if(s.value||s.disabled)return;
+    for(var k=0;k<s.options.length;k++){if(s.options[k].value&&!s.options[k].disabled){s.selectedIndex=k;break;}}
+    try{s.dispatchEvent(new Event("change",{bubbles:true}));}catch(err){}});}
 function done(){count();P.phase="done";var pre=document.createElement("pre");pre.id="__master_probe";pre.hidden=true;
   pre.textContent=JSON.stringify(P);document.body.appendChild(pre);}
 setTimeout(function(){count();P.load_buttons=P.buttons;P.load_inputs=P.inputs;P.load_text=P.text;

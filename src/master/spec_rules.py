@@ -401,6 +401,12 @@ def read_rules(text: str, contract: Optional[Dict[str, Any]], status: int = 400)
         if rule["kind"] == "required":  # {"error": "Missing required fields."}: one message for all of them
             match = next((i for t, i in said if t == rule["table"] and i.get("kind") == "empty" and not any(
                 p.search(fold(i.get("message"))) for _, p in fields[t].values())), None)
+            if match is None and not rule.get("sentence"):
+                # 17 Dec: "Severity missing or not one of the four values -> Please select a severity level.":
+                # the document's own case for the field, not an invented "Severity is required."
+                named = [i for t, i in said if t == rule["table"] and i.get("kind") not in ("too_long", "duplicate", "not_found")
+                         and pattern.search(fold(f"{i.get('case')} {i.get('message')}"))]
+                match = next((i for i in named if i.get("kind") == "empty"), None) or next(iter(named), None)
         elif rule["kind"] == "unique":
             twice = [i for ep, t in _endpoint_tables(contract) if t == rule["table"] for i in ep.get("messages") or []
                      if i.get("kind") == "duplicate"]

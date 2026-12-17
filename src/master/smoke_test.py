@@ -1042,7 +1042,8 @@ try:
     # 11 Dec: "the 3 most recently added", "sorted alphabetically": with more records than the limit, in mixed order
     for ep in endpoints if SPEC else []:
         table = info(ep).get("table")
-        if str(ep.get("method")).upper() != "GET" or has_param(str(ep.get("path"))) or not (ep.get("limit") or ep.get("order") == "main"):
+        if str(ep.get("method")).upper() != "GET" or has_param(str(ep.get("path"))) or not (
+                ep.get("limit") or ep.get("order") in ("main", "newest") or ep.get("rank")):
             continue
         main_field = (tables.get(table) or {}).get("main")
         add = next((e for e in endpoints if info(e).get("table") == table and info(e).get("role") == "create"), None)
@@ -1051,7 +1052,8 @@ try:
         try:
             headers = headers_for("A")
             for n in range(int(ep.get("limit") or 1) + 2):
-                word = ("mango", "apple", "Zebra", "Banana")[n % 4]  # upper case first would be wrong + " " + str(len(result["checks"])) + str(n)
+                # 17 Dec: each name once (a document that refuses the same name twice kept 6 of 12)
+                word = ("mango", "apple", "Zebra", "Banana")[n % 4] + " " + chr(97 + n)
                 client.request(add["method"], add["path"], json=dict(fit(table, {f: sample(f) for f in add["request"]}), **{main_field: word}), headers=headers)
             resp = client.get(ep["path"], headers=headers)
             rows = rows_of(body_json(resp))
@@ -1063,8 +1065,85 @@ try:
         if ep.get("limit") and len(rows) != int(ep["limit"]):
             record(ep, resp.status_code, False, f"{len(rows)} kayıt döndü (belge {ep['limit']} istiyor)", kind="behavior", routes=route)
         names = [str(r.get(main_field) or "").casefold() for r in rows if isinstance(r, dict)]
-        if ep.get("order") == "main" and names != sorted(names):
+        rank = ep.get("rank") or {}
+        levels = [str(v).lower() for v in rank.get("values") or []]
+        if rank and levels:  # 17 Dec: "by severity (critical, high, normal, trivial), then by name"
+            keys = [(levels.index(str(r.get(rank["field"])).lower()) if str(r.get(rank["field"])).lower() in levels
+                     else len(levels), str(r.get(main_field) or "").casefold()) for r in rows if isinstance(r, dict)]
+            if keys != sorted(keys):
+                record(ep, resp.status_code, False, "liste belgedeki sırada değil (önce " + rank["field"] + ": "
+                       + ", ".join(levels) + ", sonra ada göre)", kind="behavior", routes=route)
+        elif ep.get("order") == "main" and names != sorted(names):
             record(ep, resp.status_code, False, "liste alfabetik sıralı değil (belge istiyor)", kind="behavior", routes=route)
+        if ep.get("order") == "newest" and names and names[0] != word.casefold():
+            # 17 Dec: the "recent bugs" route sorted by severity; the last one added must come first
+            record(ep, resp.status_code, False, "en son eklenen kayıt başta değil (belge en yeniyi önce istiyor)",
+                   kind="behavior", routes=route)
+
+    # 17 Dec (bug reporting run): two filters given together built "WHERE ... WHERE" (500) and a body without
+    # one required field gave 500; the document asks for a combined search and a 400 with its message
+    class _Crash:  # the app raised inside the test client: what a browser would get is a 500
+        def __init__(self, exc):
+            self.status_code, self.text = 500, type(exc).__name__ + ": " + str(exc)[:120]
+
+        def json(self):
+            return None
+
+    def attempt(*args, **kwargs):
+        try:
+            return client.request(*args, **kwargs)
+        except Exception as exc:
+            return _Crash(exc)
+
+    for ep in endpoints if SPEC else []:
+        i = info(ep)
+        table, main_field = i.get("table"), (tables.get(i.get("table")) or {}).get("main")
+        method, path = str(ep.get("method")).upper(), str(ep.get("path"))
+        if has_param(path) or not table or is_link_table(table):
+            continue
+        add = next((e for e in endpoints if info(e).get("table") == table and info(e).get("role") == "create"
+                    and not has_param(str(e.get("path")))), None)
+        if add is None:
+            continue
+        try:
+            headers = headers_for("A")
+            if method == "GET" and len(ep.get("request") or []) >= 2 and main_field in (add.get("request") or []):
+                body = fit(table, {f: sample(f) for f in add["request"]})
+                body[main_field] = "Combo Filter " + str(len(result["checks"]))
+                made = client.request(add["method"], add["path"], json=body, headers=headers)
+                if made.status_code >= 300:
+                    continue
+                ask = {}
+                for q in ep["request"]:
+                    if q in body and q != main_field:
+                        ask[q] = body[q]
+                    elif q in ("search", "q", "query", "keyword", "term", "text", "name", main_field):
+                        ask[q] = "combo filter"
+                if len(ask) < 2:
+                    continue
+                resp = attempt("GET", path, params=ask, headers=headers)
+                found = [r for r in rows_of(body_json(resp)) or [] if isinstance(r, dict)]
+                if resp.status_code >= 500:
+                    record(ep, resp.status_code, False, "filtreler birlikte verilince sunucu hatası ("
+                           + ", ".join(ask) + "): " + resp.text[:100], kind="behavior", routes=[["GET", path]])
+                elif resp.status_code < 300 and not any(str(r.get(main_field)) == body[main_field] for r in found):
+                    record(ep, resp.status_code, False, "filtreler birlikte verilince uyan kayıt gelmedi ("
+                           + ", ".join(ask) + ")", kind="behavior", routes=[["GET", path]])
+            if ep is add and method == "POST":
+                needed = [c["field"] for c in RULES.get(table) or [] if c["kind"] in ("required", "one_of")]
+                for field in dict.fromkeys(f for f in needed if f in (add.get("request") or []) and f != main_field):
+                    body = fit(table, {f: sample(f) for f in add["request"]})
+                    if main_field in body:
+                        body[main_field] = "Missing " + field + " " + str(len(result["checks"]))
+                    body.pop(field, None)
+                    resp = attempt(method, path, json=body, headers=headers)
+                    required = any(c["field"] == field and c["kind"] == "required" for c in RULES.get(table) or [])
+                    if resp.status_code >= 500 or (resp.status_code < 300 and required):  # "one of" alone may be left out
+                        record(ep, resp.status_code, False, field + " gönderilmeyince "
+                               + ("sunucu hatası verdi" if resp.status_code >= 500 else "kayıt yapıldı") + " (belge 400 istiyor)",
+                               kind="behavior", routes=[[method, path]])
+        except Exception:
+            continue
     result["flow"] = flow
 
     # Check whether the backend initialized app.db with the tables from the workspace's schema.sql

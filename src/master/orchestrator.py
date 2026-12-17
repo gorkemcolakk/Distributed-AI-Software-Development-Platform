@@ -132,6 +132,31 @@ def check_testing_output(category: str, agent: Any, raw_files: List[Any],
             f"test yazdı: {problems[0]}")
 
 
+def repair_test_imports(category: str, raw_files: List[Any], context: Optional[Dict[str, Any]] = None) -> List[str]:
+    """
+    S5 (17 Dec, bug reporting run): Berat's test file imported `Bug` from `backend_task_be_1.models`, which
+    does not exist, and never used it; pytest stopped at the ImportError and 0 tests ran. The Master applies
+    the Testing agent's own clean-up to every test file before it is written, so a worker that has not
+    pulled the fix is covered too: unused imports from the backend that cannot work are removed and missing
+    standard imports (uuid, json...) are added. Returns what was changed; files that do not parse are left.
+    """
+    if category != "TESTING" or not raw_files:
+        return []
+    from src.agents.testing_agent import add_missing_imports, backend_defined_names, drop_unused_backend_imports
+    backend_names = backend_defined_names(context or {})
+    changes: List[str] = []
+    for f in raw_files:
+        if not isinstance(f, dict) or not generated_tests.is_test_file(f.get("filename") or f.get("path") or ""):
+            continue
+        code = str(f.get("content") or "")
+        code, dropped = drop_unused_backend_imports(code, backend_names)
+        code, added = add_missing_imports(code)
+        if dropped or added:
+            f["content"] = code
+            changes += [f"silindi: {d}" for d in dropped] + [f"eklendi: {a}" for a in added]
+    return changes
+
+
 SKELETON_HEADER = "BACKEND SKELETON (complete it, keep the plumbing):"
 RULES_HEADER = {
     TaskCategory.BACKEND: "BUSINESS RULES of the requirement (enforce each one in the endpoint logic, raise HTTPException with the given code when it is broken):",
@@ -611,6 +636,11 @@ class MasterOrchestrator:
                         if qa_output_err is not None:
                             is_successful = False
                             error_message = qa_output_err
+                        else:
+                            fixed = repair_test_imports(category, raw_files,
+                                                        dispatch_task.get("context_artifacts") or {})
+                            if fixed:
+                                logger.info("Task %s: Master fixed test imports (%s)", task_id, "; ".join(fixed))
                     if is_successful and category == "BACKEND":
                         # 4 Dec: the agent got the short plumbing; the full one comes from the contract
                         sent_contract = (dispatch_task.get("context_artifacts") or {}).get("shared_contract")
