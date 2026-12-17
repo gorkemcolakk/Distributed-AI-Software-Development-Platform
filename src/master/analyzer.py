@@ -48,16 +48,19 @@ DEFAULT_MODEL = "qwen2.5:7b"
 # S5 (3 Dec): an attached project document can be long. The planner reads up to this many characters of
 # the requirement (MASTER_ANALYZER_MAX_CHARS) and asks Ollama for a context window that fits the prompt
 # and the answer; a short typed requirement keeps Ollama's default window, so the loaded model is reused.
-DEFAULT_MAX_REQUIREMENT_CHARS = 16000
+# 17 Dec: 30,000 (was 16,000) so a long instructor document is read whole; see planner_text
+DEFAULT_MAX_REQUIREMENT_CHARS = 30000
 PLANNER_NUM_PREDICT = 1500
 MAX_RULES = 6
 MAX_RULE_CHARS = 160
 OLLAMA_DEFAULT_CTX = 4096
-MAX_PLANNER_CTX = 16384
+MAX_PLANNER_CTX = 20480  # 30,000 characters / 2 + answer; was 16384
 # On the Master PC (GTX 1650, 4 GB: qwen2.5:7b runs half on the CPU, ~5 tokens/s) a 4.7k-character brief
 # took 174 s and a 2-page scanned brief hit the 180 s default timeout (3 Dec). A prompt with an attached
 # document, or one that needs a larger window, gets at least this long.
 LONG_PROMPT_TIMEOUT = 420
+# a prompt that needs more than a 16k window (a 20-30k character document) gets longer still
+VERY_LONG_PROMPT_TIMEOUT = 720
 # 4 Dec: a typed requirement took 98-147 s to plan and a long one 174 s, so 180 s left almost no margin
 DEFAULT_TIMEOUT = 300
 # One more try when the answer was cut off or unusable (the same prompt with seed 42 gives the same answer)
@@ -253,6 +256,22 @@ def _env_flag(name: str, default: bool) -> bool:
     return value.strip().lower() in ("1", "true", "yes", "on")
 
 
+def planner_text(requirement_text: Any, cut: bool = True) -> str:
+    """
+    17 Dec (bug reporting spec, 18,187 characters): the planner got the first 16,000 characters and lost the
+    last acceptance criteria. PDF text is mostly blank lines and one word per line; when a requirement is
+    over the limit, the out-of-scope part is dropped and the text is condensed first (15,362 characters:
+    all of it fits). Only what is still too long is cut. A larger window is not used: on the Master PC
+    (GTX 1650, 4 GB) a 30k prompt needs a 20k window and up to VERY_LONG_PROMPT_TIMEOUT to plan.
+    """
+    from src.master import spec_reader
+    text = str(requirement_text or "")
+    limit = max_requirement_chars()
+    if len(text) > limit:
+        text = spec_reader.condensed(spec_reader.scope_text(text), 10 ** 9)
+    return text[:limit] if cut else text
+
+
 def _short(text: Any, limit: int) -> str:
     return " ".join(str(text or "").split())[:limit]
 
@@ -329,7 +348,7 @@ class RequirementsAnalyzer:
 
     # ------------------------------------------------------------------ model
     def _plan_with_model(self, requirement_text: str, project_title: str) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
-        requirement = str(requirement_text or "")[:max_requirement_chars()]
+        requirement = planner_text(requirement_text)
         if DOCUMENT_MARKER in requirement:
             requirement = f"{DOCUMENT_HINT}\n{requirement}"
         prompt = PROMPT.format(max_tasks=MAX_LLM_TASKS, title=_short(project_title, 120), requirement=requirement)
@@ -423,6 +442,8 @@ class RequirementsAnalyzer:
         try:
             long_prompt = bool(num_ctx) or DOCUMENT_MARKER in prompt
             timeout = max(self.timeout, LONG_PROMPT_TIMEOUT) if long_prompt else self.timeout
+            if num_ctx and num_ctx > 16384:
+                timeout = max(timeout, VERY_LONG_PROMPT_TIMEOUT)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode("utf-8")).get("response", "")
         except urllib.error.HTTPError as exc:

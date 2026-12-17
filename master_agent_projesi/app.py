@@ -300,7 +300,7 @@ except Exception as _e:  # motor yüklenemezse arayüz DEMO VERİSİ moduna dü�
 
 try:  # S5: gereksinime proje belgesi eklenebilir (PDF, Word, TXT/MD, görsel)
     from src.master import document_reader
-    from src.master.analyzer import max_requirement_chars
+    from src.master.analyzer import max_requirement_chars, planner_text
     DOCS_ERROR = None
 except Exception as _e:  # belge okuyucu yoksa ek alanı gösterilmez, metin girişi aynen çalışır
     document_reader, DOCS_ERROR = None, _e
@@ -1598,7 +1598,7 @@ _note_n = len(requirement_input or "")
 _doc_n = sum(len(d.text) for d in _readable)
 if _readable:
     _limit = max_requirement_chars()
-    _total = len(document_reader.compose_requirement(requirement_input or "", _readable, limit=10 ** 9))
+    _total = len(planner_text(document_reader.compose_requirement(requirement_input or "", _readable, limit=10 ** 9), cut=False))
     _count = (f'{_fmt(_note_n)} karakter not · {len(_readable)} belge, {_fmt(_doc_n)} karakter'
               + (f' · uzun: planlayıcı ilk {_fmt(_limit)} karakteri okur' if _total > _limit else ''))
     _warn = _total > _limit

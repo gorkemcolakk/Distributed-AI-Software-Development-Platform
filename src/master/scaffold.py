@@ -1021,11 +1021,19 @@ def _m_present(table: str, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 def m_list(table: str, authorization: Optional[str], filters: Optional[Dict[str, Any]] = None,
            search: Any = None, mine: bool = False, where: Optional[Dict[str, Any]] = None,
-           all_users: bool = False, order: Optional[str] = None, limit: Optional[int] = None) -> List[Dict[str, Any]]:
+           all_users: bool = False, order: Optional[str] = None, limit: Optional[int] = None,
+           rank: Optional[Dict[str, Any]] = None, search_on: Optional[str] = None,
+           filter_error: Optional[str] = None) -> List[Dict[str, Any]]:
     """Shared tables: every row for every user. Private tables (and "mine"): the user's own rows."""
     user = m_viewer(authorization)
     info = _m_info(table)
     cols = _columns(table)
+    if filter_error:  # 17 Dec: "?severity=urgent -> 400 Severity must be one of: ..." (the document's words)
+        for rule in (MASTER_APP.get("checks") or {}).get(table) or []:
+            value = (filters or {}).get(rule["field"])
+            if rule["kind"] == "one_of" and value not in (None, "") and str(value).strip().lower() not in [
+                    str(v).lower() for v in rule.get("values") or []]:
+                raise HTTPException(400, filter_error)
     sql, args = [], []
     if user is not None and not all_users and (mine or info["visibility"] == "private") and not _m_admin(user, table):
         sql.append("user_id = ?")
@@ -1049,9 +1057,13 @@ def m_list(table: str, authorization: Optional[str], filters: Optional[Dict[str,
         else:
             sql.append(f"{key} = ?")
             args.append(value)
+    if isinstance(search, str):
+        search = search.strip()  # 17 Dec: "it is trimmed"
     if search not in (None, ""):
         text = [c for c, kind in info["fields"].items() if kind == "TEXT" and c in cols and c != info.get("state")
                 and not _m_is_date(c, kind)]
+        if search_on == "main" and info.get("main") in cols:  # "matched ... on the bug name", not the description
+            text = [info["main"]]
         if text:
             sql.append("(" + " OR ".join(f"{c} LIKE ?" for c in text) + ")")
             args += [f"%{search}%"] * len(text)
@@ -1059,6 +1071,10 @@ def m_list(table: str, authorization: Optional[str], filters: Optional[Dict[str,
                  tuple(args))
     if order == "main" and info.get("main"):  # 11 Dec: the order and the length the document asks for
         rows.sort(key=lambda r: str(r.get(info["main"]) or "").casefold())
+    if rank and rank.get("field") in cols:  # 17 Dec: "by severity (critical, high, normal, trivial), then by name"
+        levels = [str(v).lower() for v in rank.get("values") or []]
+        rows.sort(key=lambda r: levels.index(str(r.get(rank["field"])).lower())
+                  if str(r.get(rank["field"])).lower() in levels else len(levels))
     by = str(ask.get("sort") or ask.get("sort_by") or ask.get("order_by") or "")
     down = by.startswith("-") or str(ask.get("order") or ask.get("sort_order") or ask.get("direction") or "").lower() == "desc"
     by = by.lstrip("-")
@@ -1282,8 +1298,8 @@ def m_create(table: str, data: Dict[str, Any], authorization: Optional[str]) -> 
         raise HTTPException(spec.get("invalid", 422), said.get("empty") or next((
             r["message"] for r in (MASTER_APP.get("checks") or {}).get(table) or [] if r["field"] == main and r["kind"] == "required"),
             _m_t(f"{main} boş olamaz", f"{main} cannot be empty")))
-    if main and isinstance(data.get(main), str) and spec:
-        data[main] = data[main].strip()
+    if spec:  # 17 Dec: "spaces are removed from the bug name and from the description" (every text value)
+        data = {k: v.strip() if isinstance(v, str) else v for k, v in data.items()}
     _m_check(table, data)
     limit = said.get("too_long")
     if limit and main and len(str(data.get(main) or "")) > limit[0]:
@@ -1886,7 +1902,11 @@ def _master_function(part: Dict[str, Any], info: Dict[str, Any]) -> str:
     created = info.get("role") in ("create", "link") and part["method"] == "POST"
     status = _status_arg(part["ep"]) or (", status_code=201" if created else "")
     call = _call(part, info)
-    extra = "".join(f", {k}={part['ep'][k]!r}" for k in ("order", "limit") if part["ep"].get(k))
+    extra = "".join(f", {k}={part['ep'][k]!r}" for k in ("order", "limit", "rank", "search_on") if part["ep"].get(k))
+    bad_filter = next((m.get("message") for m in part["ep"].get("messages") or []
+                       if m.get("status") == 400 and m.get("message")), None) if part["method"] == "GET" else None
+    if bad_filter and "filters={" in call and "filters={}" not in call:
+        extra += f", filter_error={bad_filter!r}"
     if extra and call.startswith("return m_list("):
         call = call[:-1] + extra + ")"
     if part["ep"].get("public"):

@@ -175,7 +175,7 @@ Open the browser interface, enter a software requirement (or load `docs/model_te
 ```powershell
 winget install --id UB-Mannheim.TesseractOCR -i   # tick "Additional language data" > Turkish
 ```
-Tesseract is found in its default folder, on `PATH` or through `TESSERACT_CMD`; without it the UI says which pages could not be read. `MASTER_ANALYZER_MAX_CHARS` (default 16000) limits how much of a long document the planner reads. Sample briefs to try it with are in `docs/ornek_belgeler/` (a Word file and a scanned PDF of the same library brief).
+Tesseract is found in its default folder, on `PATH` or through `TESSERACT_CMD`; without it the UI says which pages could not be read. `MASTER_ANALYZER_MAX_CHARS` (default 30000) limits how much of a long document the planner reads; a longer one is condensed (blank lines, out-of-scope part) before it is cut. Sample briefs to try it with are in `docs/ornek_belgeler/` (a Word file and a scanned PDF of the same library brief).
 
 **What the Master checks before it hands over an app.** Every run ends with a folder you can start (`python backend.py`, then `http://127.0.0.1:8000`; see `HOW_TO_RUN.md` in the folder):
 - **Contract completion** (`src/master/contract_completion.py`, `app_model.py`): the planner's contract is completed deterministically. Record apps always get sign-up / login; personal records (tasks, notes, expenses) are private to their owner unless the requirement mentions a team; a "done" flag becomes a *Tamamla* action. Games, calculators and other tools become `kind: "tool"` with a results table. If the planner is unavailable, a fallback contract is built from the requirement's words.

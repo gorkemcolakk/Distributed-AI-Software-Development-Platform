@@ -32,6 +32,9 @@ _ENDPOINT = re.compile(r"(?<![A-Za-z])(GET|POST|PUT|PATCH|DELETE)\s+(/[A-Za-z0-9
 # A numbered heading inside flattened text: '5.2 Search books', '6. Non-Functional Requirements'
 _HEADING = re.compile(r"(?:(?<=\s)|^)\d{1,2}(?:\.\d{1,2})*\.?\s+[A-ZÇĞİÖŞÜ][a-zçğıöşü]")
 _SNIPPET_MAX = 900
+# 17 Dec: a section that explains its filters before its example answer ran past 900 characters and lost the
+# {"count", "bugs"} envelope; the snippet may run on to the next heading up to this length
+_SECTION_MAX = 1500
 _SUCCESS = re.compile(r"\b(20[0-4])\b")
 _ERROR_CODES = re.compile(r"\b(4\d\d)\b")
 _ERROR_KEY = re.compile(r"\{\s*\"(error|message|detail|msg)\"\s*:\s*\"")
@@ -474,14 +477,20 @@ def _snippet_bounds(flat: str, start: int, mentions: List[int]) -> Tuple[int, in
     head = start
     for h in _HEADING.finditer(flat, max(0, start - 80), start):
         head = h.start()
-    end = min(len(flat), start + _SNIPPET_MAX)
+    end = min(len(flat), start + _SECTION_MAX)
     for m in mentions:
         if m > start:
             end = min(end, m)
             break
-    nxt = _HEADING.search(flat, start + 5)
-    if nxt:
+    # 17 Dec (bug reporting spec): '"description": "1. Open the login page. 2. Enter..."' inside the request
+    # example looked like the heading "1. Open" and cut the snippet before the body, the 201 and the response.
+    # A numbered line inside an open {...} is part of the example, not a heading.
+    for nxt in _HEADING.finditer(flat, start + 5):
+        between = flat[start:nxt.start()]
+        if between.count("{") > between.count("}"):
+            continue
         end = min(end, nxt.start())
+        break
     return head, end
 
 
@@ -831,6 +840,9 @@ _DUPLICATE_WORDS = re.compile(r"(?i)\b(?:already|duplicate|exists|zaten|mevcut|a
 
 _NEWEST = re.compile(r"(?i)\b(?:newest|latest|most recent(?:ly)?|en (?:son|yeni)|son eklenen)\b")
 _ALPHABETIC = re.compile(r"(?i)\balphabetic\w*|\balfabe\w*|\b(?:sorted|ordered) by (?:name|title)\b")
+_RANKED = re.compile(r"(?i)\b(?:sorted|ordered|sort)\s+by\s+([a-z_]{2,30})\s*\(([^()]{3,120})\)")
+# "matched as a case-insensitive 'contains' on the bug name", "name contains", "search in the title"
+_SEARCH_ON_NAME = re.compile(r"(?i)\b(?:contains\W{0,3}\s+(?:on|in)\s+the\s+(?:\w+\s+)?(?:name|title)|matched\b[^.]{0,60}\bon the (?:\w+ )?(?:name|title))\b")
 _NUMBER_WORDS = {"three": 3, "five": 5, "ten": 10, "\u00fc\u00e7": 3, "be\u015f": 5, "on": 10}
 _NUMBER = r"(\d{1,3}|three|five|ten|\u00fc\u00e7|be\u015f|on)"
 _LIMIT = re.compile(rf"(?i)\b{_NUMBER}\s+(?:most recent|newest|latest|last)\w*|"
@@ -849,6 +861,14 @@ def _order_and_limit(text: str) -> Dict[str, Any]:
         out["order"] = "main"
     elif m or _NEWEST.search(words):
         out["order"] = "newest"
+    # 17 Dec: "sorted by severity (critical, high, normal, trivial) and then alphabetically by name"
+    rank = _RANKED.search(words)
+    if rank:
+        values = [v.strip().lower() for v in re.split(r",|\bor\b|\band\b", rank.group(2)) if v.strip()]
+        if len(values) >= 2 and all(re.fullmatch(r"[a-z_]{1,30}", v) for v in values):
+            out["rank"] = {"field": rank.group(1).lower(), "values": values}
+    if _SEARCH_ON_NAME.search(words):
+        out["search_on"] = "main"
     return out
 
 

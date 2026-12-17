@@ -274,12 +274,63 @@ def find_duplicate_tests(tree: ast.AST) -> List[str]:
     return found
 
 
+def _backend_submodule(node: ast.AST, known: Dict[str, Any]) -> bool:
+    """`from <backend>.models import X`: the backend is one file, so it has no submodules (17 Dec run)."""
+    if not isinstance(node, ast.ImportFrom) or node.level or not node.module:
+        return False
+    parts = node.module.lower().split(".")
+    return len(parts) > 1 and parts[0] in known
+
+
+def _used_names(tree: ast.AST) -> Set[str]:
+    return {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)} | \
+           {n.value.id for n in ast.walk(tree) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)}
+
+
+def drop_unused_backend_imports(code: str, backend_names: Dict[str, Optional[Set[str]]]) -> Tuple[str, List[str]]:
+    """
+    S5 (17 Dec, bug reporting run): the test file had `from backend_task_be_1.models import Bug`, never used Bug,
+    and pytest stopped at the ImportError: 0 of its 3 tests ran. An import from the backend that cannot work
+    (a submodule of the one-file backend, or a name the backend does not define) and whose names the file
+    never uses is removed without another model call. Returns (code, removed lines). Used names are left to
+    validate_test_code, which rejects them.
+    """
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return code, []
+    known = {module.lower(): names for module, names in (backend_names or {}).items()}
+    if not known:
+        return code, []
+    used = _used_names(tree)
+    lines = code.splitlines()
+    drop: List[Tuple[int, int]] = []
+    for node in tree.body:
+        if not isinstance(node, ast.ImportFrom) or node.level or not node.module:
+            continue
+        names = known.get(node.module.split(".")[-1].lower())
+        bad = _backend_submodule(node, known) or (
+            names is not None and any(a.name != "*" and a.name not in names for a in node.names))
+        bound = [a.asname or a.name for a in node.names]
+        if bad and "*" not in bound and not any(b in used for b in bound):
+            drop.append((node.lineno, node.end_lineno or node.lineno))
+    if not drop:
+        return code, []
+    removed = ["\n".join(lines[a - 1:b]) for a, b in drop]
+    for a, b in reversed(drop):
+        del lines[a - 1:b]
+    return "\n".join(lines) + ("\n" if code.endswith("\n") else ""), removed
+
+
 def find_missing_backend_imports(tree: ast.AST, backend_names: Dict[str, Optional[Set[str]]]) -> List[str]:
     """`from <backend> import a, b` lines that name something the backend file does not define."""
     known = {module.lower(): names for module, names in backend_names.items()}
     missing: List[str] = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.ImportFrom) or node.level or not node.module:
+            continue
+        if _backend_submodule(node, known):
+            missing.append(f"'from {node.module} import ...': backend tek dosya, '{node.module}' diye bir modül yok")
             continue
         module = node.module.split(".")[-1].lower()
         names = known.get(module)
@@ -933,6 +984,10 @@ class TestingAgent(BaseAgent):
                 code, imports_added = add_missing_imports(code)
                 if imports_added:
                     logs.append(f"[{self.name}] Eksik içe aktarmalar eklendi: {', '.join(imports_added)}")
+                code, imports_dropped = drop_unused_backend_imports(
+                    code, backend_defined_names(task.get("context_artifacts")))
+                if imports_dropped:
+                    logs.append(f"[{self.name}] Kullanılmayan bozuk içe aktarma silindi: {'; '.join(imports_dropped)}")
                 test_count, assertion_count = validate_test_code(
                     code, backend_defined_names(task.get("context_artifacts")))
                 client_problems = find_testclient_problems(code, task.get("context_artifacts"))

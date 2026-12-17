@@ -91,6 +91,36 @@ def check_page(html: Optional[str], contract: Optional[Dict[str, Any]]) -> List[
     else:
         problems += [f"liste yüklenmiyor: {x}" for x in missing_list_loads(html, domain)]
         problems += [f"işlem kullanılmıyor: {x}" for x in missing_actions(html, domain)]
+    if (contract or {}).get("spec"):
+        problems += spec_page_problems(html, contract)
+    return problems
+
+
+# a record's text written as HTML: '.innerHTML = `<li>${bug.name}</li>`' or '.innerHTML += "<b>" + x'
+_RAW_HTML = re.compile(r"\.innerHTML\s*\+?=\s*(?:`[^`]*\$\{|[^;\n]*['\"`]\s*\+\s*[A-Za-z_$])")
+
+
+def spec_page_problems(html: str, contract: Optional[Dict[str, Any]]) -> List[str]:
+    """
+    17 Dec (bug reporting run): Kübra's page searched with ?name= where the document's API takes ?search=
+    (every bug came back) and wrote names with innerHTML (the document's AC-16: <script> must show as text).
+    Only for a written specification, whose query names and display rule are stated.
+    """
+    problems: List[str] = []
+    for ep in (contract or {}).get("endpoints") or []:
+        if str(ep.get("method") or "").upper() != "GET" or not ep.get("request"):
+            continue
+        path, allowed = str(ep.get("path") or ""), {str(x) for x in ep["request"]}
+        for m in re.finditer(re.escape(path) + r"""\?([^'"`\s)]*)""", html):
+            sent = set(re.findall(r"(?:^|&)([A-Za-z_][\w]*)=", m.group(1)))
+            wrong = sorted(sent - allowed)
+            if wrong:
+                problems.append(f"{path} sorgusu {', '.join('?' + w + '=' for w in wrong)} gönderiyor, belge "
+                                f"{', '.join('?' + a + '=' for a in sorted(allowed))} istiyor")
+                break
+    if _RAW_HTML.search(html):
+        problems.append("kayıt metni innerHTML ile basılıyor (belge düz metin istiyor: <script> çalışabilir); "
+                        "textContent ya da createTextNode kullan")
     return problems
 
 
